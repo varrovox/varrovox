@@ -1,0 +1,716 @@
+"""Fast unit tests covering pipeline hardening, TTS alignment, rendering, packaging, and Readaloud."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import soundfile as sf
+from lxml import etree
+
+from varrovox import epub as epub_mod
+from varrovox import package as pkg_mod
+from varrovox import phonemes as ph_mod
+from varrovox import readaloud as ra_mod
+from varrovox import render as render_mod
+from varrovox import roman as roman_mod
+from varrovox import scan as scan_mod
+from varrovox import segment as seg_mod
+from varrovox import text as text_mod
+from varrovox import tts as tts_mod
+from varrovox import worker as worker_mod
+from varrovox.book import Book
+
+
+class TestRomanAndTextHardening(unittest.TestCase):
+    def test_monarch_v_vi_x_xv_and_heading_inline_link(self):
+        cases = [
+            ("Henry VI and George VI ruled.", "Henry the sixth and George the sixth ruled."),
+            ("Pope Paul V issued a decree.", "Pope Paul the fifth issued a decree."),
+            ("King Olaf V of Norway.", "King Olaf the fifth of Norway."),
+            ("Baldwin V of Jerusalem met Baldwin VI of Hainaut.", "Baldwin the fifth of Jerusalem met Baldwin the sixth of Hainaut."),
+            ("Philip VI of France and Louis XV of France.", "Philip the sixth of France and Louis the fifteenth of France."),
+            ("King François I patronized the arts.", "King François the first patronized the arts."),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(roman_mod.normalize_roman_numerals(raw), expected, raw)
+
+        # Heading prefix must still normalize when an inline [word](/ph/) link appears later
+        self.assertEqual(
+            roman_mod.normalize_roman_numerals("IV: The Reign of [Darius](/dəɹˈIəs/) in Persia.", is_heading=True),
+            "4: The Reign of [Darius](/dəɹˈIəs/) in Persia.",
+        )
+
+    def test_lexicon_cs_ci_no_nested_links_and_unicode_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "lex.toml"
+            p.write_text(
+                """
+["St. Andrews"]
+ph = "sənt ˈandɹuːz"
+case = true
+
+[Andrews]
+ph = "ˈandɹuːz"
+
+["O’Brien"]
+say = "Oh-Bryan"
+""",
+                encoding="utf-8",
+            )
+            lex = text_mod.Lexicon([p], "b")
+            applied = lex.apply("Played St. Andrews with O'Brien.")
+            self.assertEqual(applied, "Played [St. Andrews](/sənt ˈandɹuːz/) with Oh-Bryan.")
+            self.assertNotIn("[[", applied)
+
+        self.assertEqual(text_mod.clean("extra\u00adordinary ﬁrst ﬂight word\u200bbreak"), "extraordinary first flight wordbreak")
+
+    def test_us_vocab_allows_flap_T(self):
+        self.assertEqual(ph_mod.validate_misaki("wˈɔTəɹ", "a"), [])
+        self.assertEqual(ph_mod.validate_misaki("pˈʊTɪŋ", "a"), [])
+
+
+class TestSegmentAndEpubHardening(unittest.TestCase):
+    def test_sentence_splitter_no_false_merges(self):
+        cases = [
+            ("He said no. She walked away.", 2),
+            ("He made a par. The crowd cheered.", 2),
+            ("That was a bad miss. Next hole was better.", 2),
+            ("It is pure art. Everyone agreed.", 2),
+            ("See No. 5 and Fig. 3 in Art. IV. Next sentence.", 2),
+            ("Martin Luther King Jr. spoke. Then the crowd applauded.", 2),
+            ("Gen. Grant met Rev. King. They talked.", 2),
+        ]
+        for txt, expected in cases:
+            spans = seg_mod.split_sentences(txt)
+            sents = [txt[a:b] for a, b in spans]
+            self.assertEqual(len(sents), expected, f"Expected {expected} for {txt!r}, got {sents}")
+
+    def test_nested_blocks_table_headers_pagebreaks_and_dtd(self):
+        raw = b"""<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html [ <!ENTITY nbsp "&#160;"> ]>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <ul>
+    <li>Main point with &LT;angle&gt;.<ul><li>Sub point.</li></ul></li>
+  </ul>
+  <table><caption>Scores</caption><tr><th>Player</th><td>Alice</td></tr></table>
+  <p>Before break <span epub:type="pagebreak" id="pg42">42</span> after break.</p>
+</body>
+</html>"""
+        tagged, blocks = seg_mod.segment_xhtml(raw, 1, "OEBPS/ch1.xhtml")
+        root = etree.fromstring(tagged, parser=etree.XMLParser(recover=False))
+        spoken_all = [s.spoken_text for b in blocks for s in b.segments]
+        self.assertTrue(any("Main point" in s for s in spoken_all), spoken_all)
+        self.assertTrue(any("Sub point" in s for s in spoken_all), spoken_all)
+        self.assertTrue(any("Scores" in s for s in spoken_all), spoken_all)
+        self.assertTrue(any("Player" in s for s in spoken_all), spoken_all)
+        page_sent = next(s for s in spoken_all if "Before break" in s)
+        self.assertNotIn("42", page_sent)
+        # Pagebreak span remains intact in display DOM
+        self.assertIsNotNone(root.xpath(".//*[@id='pg42']"))
+
+    def test_chapter_number_and_leading_zero_date(self):
+        self.assertIsNone(epub_mod.chapter_number("Ill"))
+        self.assertIsNone(epub_mod.chapter_number("Liv"))
+        self.assertEqual(epub_mod.chapter_number("IV"), 4)
+        self.assertEqual(epub_mod.chapter_number("xii"), 12)
+        self.assertEqual(epub_mod.display_title("Ill: A Memoir"), "Ill: A Memoir")
+        self.assertEqual(epub_mod.display_title("Liv - A Story"), "Liv - A Story")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            books = tmp_p / "books"
+            books.mkdir()
+            ep = tmp_p / "zero-date.epub"
+            with zipfile.ZipFile(ep, "w") as z:
+                z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+                z.writestr("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Zero Date</dc:title><dc:date>0000-01-01</dc:date><dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="Table%20of%20Contents.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="ch1.html" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="ch1"/></spine>
+</package>""")
+                z.writestr("OEBPS/Table of Contents.ncx", """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap><navPoint id="n1" playOrder="1"><navLabel><text>Intro</text></navLabel><content src="ch1.html"/></navPoint></navMap>
+</ncx>""")
+                z.writestr("OEBPS/ch1.html", '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello world.</p></body></html>')
+
+            orig = epub_mod.BOOKS
+            epub_mod.BOOKS = books
+            try:
+                bdir = epub_mod.extract(ep, slug="zero-date", force=True)
+            finally:
+                epub_mod.BOOKS = orig
+            b = Book.load(bdir)
+            self.assertEqual(b.meta["year"], 0)
+
+    def test_gutenberg_multi_chapter_fragment_splitting_and_license_skip(self):
+        """Oversized multi-chapter spine files (like Project Gutenberg EPUBs) split along
+        TOC #fragment anchors, disambiguate colliding Part/Chapter titles, skip the PG license,
+        and leave dotted subsection TOCs (e.g. 1.1, 1.2) unsplit."""
+        filler = " ".join(["word"] * 600) + "."
+        h1 = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body><div class="chapter" id="p1">'
+            '<h2><a id="chap01"/>PART ONE</h2>'
+            '<h3 id="p1c1">Chapter 1</h3>' + (f'<p>First chapter text. {filler}</p>' * 10)
+            + '<h3 id="p1c2">Chapter 2</h3>' + (f'<p>Second chapter text. {filler}</p>' * 10)
+            + '</div></body></html>'
+        )
+        h2 = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body><div class="chapter" id="p2">'
+            '<h2>PART TWO</h2>'
+            '<h3 id="p2c1">Chapter 1</h3><p>Part two first chapter.</p>'
+            '</div></body></html>'
+        )
+        h3 = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body><div class="chapter" id="p2b">'
+            '<h3 id="p2c2">Chapter 2</h3><p>Part two second chapter.</p>'
+            '</div></body></html>'
+        )
+        h4 = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body><div id="pg-footer">'
+            '<h2 id="pg-footer-heading">THE FULL PROJECT GUTENBERG™ LICENSE</h2>'
+            '<p>Legal boilerplate.</p></div></body></html>'
+        )
+        # Commercial-style chapter with dotted 1.1 / 1.2 subsections should NOT split even if long
+        h5 = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            '<h1>Chapter 14 Putting</h1>' + (f'<p>Intro text. {filler}</p>' * 8)
+            + '<h2 id="s1">14.1 First Sub</h2>' + (f'<p>Sub one. {filler}</p>' * 8)
+            + '<h2 id="s2">14.2 Second Sub</h2>' + (f'<p>Sub two. {filler}</p>' * 8)
+            + '</body></html>'
+        )
+        nav = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><nav epub:type="toc"><ol>
+  <li><a href="h-1.xhtml#p1">PART ONE</a>
+    <ol>
+      <li><a href="h-1.xhtml#p1c1">Chapter 1</a></li>
+      <li><a href="h-1.xhtml#p1c2">Chapter 2</a></li>
+    </ol>
+  </li>
+  <li><a href="h-2.xhtml#p2">PART TWO</a>
+    <ol>
+      <li><a href="h-2.xhtml#p2c1">Chapter 1</a></li>
+      <li><a href="h-3.xhtml#p2c2">Chapter 2</a></li>
+    </ol>
+  </li>
+  <li><a href="h-5.xhtml">Chapter 14 Putting</a></li>
+  <li><a href="h-5.xhtml#s1">14.1 First Sub</a></li>
+  <li><a href="h-5.xhtml#s2">14.2 Second Sub</a></li>
+  <li><a href="h-4.xhtml#pg-footer-heading">THE FULL PROJECT GUTENBERG™ LICENSE</a></li>
+</ol></nav></body></html>"""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            books = tmp_p / "books"
+            books.mkdir()
+            ep = tmp_p / "pg-novel.epub"
+            with zipfile.ZipFile(ep, "w") as z:
+                z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+                z.writestr("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>PG Novel</dc:title><dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="toc.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="h1" href="h-1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="h2" href="h-2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="h3" href="h-3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="h5" href="h-5.xhtml" media-type="application/xhtml+xml"/>
+    <item id="h4" href="h-4.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="h1"/><itemref idref="h2"/><itemref idref="h3"/>
+    <itemref idref="h5"/><itemref idref="h4"/>
+  </spine>
+</package>""")
+                z.writestr("OEBPS/toc.xhtml", nav)
+                z.writestr("OEBPS/h-1.xhtml", h1)
+                z.writestr("OEBPS/h-2.xhtml", h2)
+                z.writestr("OEBPS/h-3.xhtml", h3)
+                z.writestr("OEBPS/h-4.xhtml", h4)
+                z.writestr("OEBPS/h-5.xhtml", h5)
+
+            orig = epub_mod.BOOKS
+            epub_mod.BOOKS = books
+            try:
+                bdir = epub_mod.extract(ep, slug="pg-novel", force=True)
+            finally:
+                epub_mod.BOOKS = orig
+
+            b = Book.load(bdir)
+            titles = [ch["title"] for ch in b.chapters]
+            self.assertEqual(titles, [
+                "Part One: Chapter 1",
+                "Part One: Chapter 2",
+                "Part Two: Chapter 1",
+                "Part Two: Chapter 2",
+                "Chapter 14 Putting",
+            ])
+            ch1_md = b.script(b.chapters[0]).read_text(encoding="utf-8")
+            ch2_md = b.script(b.chapters[1]).read_text(encoding="utf-8")
+            self.assertIn("Part One.", ch1_md)
+            self.assertIn("First chapter text.", ch1_md)
+            self.assertNotIn("Second chapter text.", ch1_md)
+            self.assertIn("Chapter 2.", ch2_md)
+            self.assertIn("Second chapter text.", ch2_md)
+            self.assertNotIn("First chapter text.", ch2_md)
+
+    def test_upload_cleanup_pg_boilerplate_pagenum_ornaments_metadata_and_degenerate_toc(self):
+        # 1. DOM cleanup: pg-boilerplate header/footer, class="pagenum", and pure-ornament scene breaks
+        raw = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+  <header class="pg-boilerplate pgheader" id="pg-header">
+    <h2>The Project Gutenberg eBook</h2>
+    <p>This eBook is for the use of anyone anywhere.</p>
+  </header>
+  <h1>Chapter 1</h1>
+  <p><span class="pagenum">[Pg 12]</span>Opening sentence.</p>
+  <p class="pagenum">[Pg 13]</p>
+  <p>\xc2\xb7 \xc2\xb7 \xc2\xb7</p>
+  <p>After scene break.</p>
+  <footer class="pg-boilerplate" id="pg-footer"><p>END OF PROJECT GUTENBERG</p></footer>
+</body>
+</html>"""
+        tagged, blocks = seg_mod.segment_xhtml(raw, 1, "OEBPS/ch1.xhtml")
+        root = etree.fromstring(tagged, parser=etree.XMLParser(recover=False))
+        # Display XHTML keeps boilerplate & pagenum untouched
+        self.assertIsNotNone(root.xpath(".//*[@id='pg-header']"))
+        self.assertIsNotNone(root.xpath(".//*[@id='pg-footer']"))
+        self.assertIn("[Pg 12]", "".join(root.itertext()))
+        # Spoken segments exclude boilerplate, pagenum, and ornament text; ornament becomes blank (-> ---)
+        spoken = [s.spoken_text for b in blocks for s in b.segments]
+        self.assertEqual(spoken, ["Chapter 1", "Opening sentence.", "After scene break."])
+        md = epub_mod.chapter_markdown(blocks, ["ch1.xhtml"])
+        self.assertIn("\n\n---\n\n", md)
+        self.assertNotIn("Project Gutenberg", md)
+        self.assertNotIn("Pg 12", md)
+
+        # 2. Author & genre metadata cleanup (including multi-author preservation)
+        self.assertEqual(epub_mod.clean_author("graf Leo Tolstoy", is_gutenberg=True), "Leo Tolstoy")
+        self.assertEqual(epub_mod.clean_author("Tolstoy, Leo, 1828-1910", is_gutenberg=True), "Leo Tolstoy")
+        self.assertEqual(epub_mod.clean_author("Stockton, Dave"), "Dave Stockton")
+        self.assertEqual(epub_mod.clean_author("Benjamin Bikman, Jason Fung"), "Benjamin Bikman, Jason Fung")
+        self.assertEqual(epub_mod.clean_genre("Adultery -- Fiction", is_gutenberg=True), "Fiction")
+        self.assertEqual(epub_mod.clean_genre("History", is_gutenberg=False), "History")
+
+        # 3. Degenerate 1-entry TOC fallback + Gutenberg digitization date guard + inline Contents truncation
+        filler = " ".join(["word"] * 800) + "."
+        h0 = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            '<header class="pg-boilerplate" id="pg-header"><p>PG boilerplate</p></header>'
+            '<h1 id="t0">My Classic</h1><h2 id="c0">Contents</h2><table><tr><td>Chapter 1</td></tr></table>'
+            '</body></html>'
+        )
+        h1 = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            '<h2>Chapter 1</h2>' + (f'<p>First part prose. {filler}</p>' * 10)
+            + '<h2>Chapter 2</h2>' + (f'<p>Second part prose. {filler}</p>' * 10)
+            + '</body></html>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            books = tmp_p / "books"
+            books.mkdir()
+            ep = tmp_p / "degenerate.epub"
+            with zipfile.ZipFile(ep, "w") as z:
+                z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+                z.writestr("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>My Classic</dc:title>
+    <dc:creator>graf Leo Tolstoy</dc:creator>
+    <dc:subject>Adultery -- Fiction</dc:subject>
+    <dc:date>1998-07-01</dc:date>
+    <dc:identifier id="uid">http://www.gutenberg.org/1399</dc:identifier>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="toc.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="h0" href="h-0.xhtml" media-type="application/xhtml+xml"/>
+    <item id="h1" href="h-1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="h0"/><itemref idref="h1"/></spine>
+</package>""")
+                z.writestr("OEBPS/toc.xhtml", """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><nav epub:type="toc"><ol>
+  <li><a href="h-0.xhtml#t0">My Classic</a></li>
+  <li><a href="h-0.xhtml#c0">Contents</a></li>
+  <li><a href="h-1.xhtml">Full Text</a></li>
+</ol></nav></body></html>""")
+                z.writestr("OEBPS/h-0.xhtml", h0)
+                z.writestr("OEBPS/h-1.xhtml", h1)
+
+            orig = epub_mod.BOOKS
+            epub_mod.BOOKS = books
+            try:
+                bdir = epub_mod.extract(ep, slug="my-classic", force=True)
+            finally:
+                epub_mod.BOOKS = orig
+
+            b = Book.load(bdir)
+            self.assertEqual(b.meta["author"], "Leo Tolstoy")
+            self.assertEqual(b.meta["year"], 0)
+            self.assertEqual(b.meta["genre"], "Fiction")
+            self.assertEqual([c["title"] for c in b.chapters], ["My Classic", "Chapter 1", "Chapter 2"])
+            intro_md = b.script(b.chapters[0]).read_text(encoding="utf-8")
+            self.assertNotIn("Contents", intro_md)
+            self.assertNotIn("PG boilerplate", intro_md)
+
+
+class TestTTSAndRenderAlignment(unittest.TestCase):
+    def test_canonical_voice_cache_name_and_audio_mastering(self):
+        self.assertEqual(tts_mod.canonical_voice_cache_name("bm_lewis"), "bm_lewis")
+        self.assertEqual(
+            tts_mod.canonical_voice_cache_name("bm_george=60,am_onyx=40"),
+            tts_mod.canonical_voice_cache_name("am_onyx=40,bm_george=60"),
+        )
+        self.assertEqual(
+            tts_mod.canonical_voice_cache_name("bm_george=60,am_onyx=40"),
+            tts_mod.canonical_voice_cache_name("bm_george=3,am_onyx=2"),
+        )
+
+        # Edge fade ramps endpoints to 0 and preserves middle
+        sig = np.ones(4000, dtype=np.float32) * 0.5
+        faded = tts_mod.apply_edge_fade(sig)
+        self.assertAlmostEqual(float(faded[0]), 0.0, places=5)
+        self.assertAlmostEqual(float(faded[-1]), 0.0, places=5)
+        self.assertAlmostEqual(float(faded[2000]), 0.5, places=5)
+
+        # Soft limiter leaves normal audio bit-exact and bounds hot peaks to ceiling (~0.98, strictly < 1.0)
+        hot = np.array([-1.5, -0.5, 0.5, 1.5], dtype=np.float32)
+        lim = tts_mod.soft_limit(hot)
+        self.assertAlmostEqual(float(lim[1]), -0.5, places=6)
+        self.assertAlmostEqual(float(lim[2]), 0.5, places=6)
+        self.assertLessEqual(float(np.max(np.abs(lim))), float(np.float32(0.98)))
+        self.assertLess(float(np.max(np.abs(lim))), 0.99)
+
+    def test_balanced_packing_avoids_tiny_tail(self):
+        # 5 pieces of 110 chars -> total 554 (> 510), minimum 2 chunks: balanced is 3 + 2 (332 & 221) instead of 4 + 1 (443 & 110)
+        pieces = [(f"p001-s000{i}", (), "a" * 110, 110) for i in range(5)]
+        packed = tts_mod._pack_balanced(pieces, space_in_vocab=1, limit=510)
+        self.assertEqual(len(packed), 2)
+        lens = [len(p[0]) for p in packed]
+        self.assertEqual(sorted(lens), [221, 332])
+
+    def test_speak_aligned_pred_dur_onset_clamp_and_cache_self_heal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache = tts_mod.CACHE
+            tts_mod.CACHE = Path(tmp)
+            try:
+                fake_g2p = mock.MagicMock()
+                fake_g2p.g2p.return_value = ("", [])
+                fake_g2p.en_tokenize.side_effect = lambda _toks: [("hello", "həlo", [])]
+
+                k = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, g2p_pipe=fake_g2p)
+                k._vocab = {c: i for i, c in enumerate(" həlo")}
+
+                # Pre-poison cache with corrupt files and verify self-healing
+                a_path, d_path = k._cache_paths("həlo həlo")
+                a_path.parent.mkdir(parents=True, exist_ok=True)
+                a_path.write_bytes(b"corrupt")
+                d_path.write_text("{bad json", encoding="utf-8")
+
+                # 9 vocab tokens ("həlo həlo") -> pred_dur length = 9 + 2 = 11
+                fake_audio = np.ones(24000, dtype=np.float32) * 0.25
+                fake_dur = [1, 4, 4, 4, 4, 2, 4, 4, 4, 4, 1]  # sum=36
+                with mock.patch.object(k, "_infer", return_value=(fake_audio, fake_dur)) as m_inf:
+                    audio, spans = k.speak_aligned([("p001-s0001", "hello", ()), ("p001-s0002", "hello", ())])
+                    m_inf.assert_called_once()
+                self.assertEqual(len(audio), 24000)
+                self.assertEqual(len(spans), 2)
+                self.assertEqual(spans[0].seg_id, "p001-s0001")
+                self.assertEqual(spans[1].seg_id, "p001-s0002")
+                # Non-overlapping monotonic bounds after onset_lead shift
+                self.assertLessEqual(spans[0].end_sample, spans[1].start_sample)
+                # Second call hits regenerated atomic cache
+                with mock.patch.object(k, "_infer") as m_inf2:
+                    k.speak_aligned([("p001-s0001", "hello", ()), ("p001-s0002", "hello", ())])
+                    m_inf2.assert_not_called()
+                    self.assertEqual(k.hits, 1)
+                k.flush_cache_writes()
+            finally:
+                tts_mod.CACHE = orig_cache
+
+    def test_render_chapter_no_doubled_heading_to_subheading_pause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "demo"
+            (bdir / "script").mkdir(parents=True)
+            (bdir / "book.toml").write_text(
+                """
+title = "Demo"
+voice = "bm_lewis"
+lang = "b"
+speed = 1.0
+
+[pauses]
+heading = 1.0
+subheading = 0.8
+paragraph = 0.5
+section = 1.4
+chapter_start = 0.5
+chapter_end = 2.0
+
+[[chapters]]
+title = "Ch 1"
+file = "01.md"
+""",
+                encoding="utf-8",
+            )
+            (bdir / "script" / "01.md").write_text(
+                "# [p001-s0001] Chapter One.\n\n## [p001-s0002] Subheading.\n\n[p001-s0003] Body.\n",
+                encoding="utf-8",
+            )
+            book = Book.load(bdir)
+            lex = text_mod.Lexicon([], "b")
+
+            class _StubTTS:
+                def speak_aligned(self, items):
+                    return np.zeros(2400, dtype=np.float32), [tts_mod.AlignedSpan(items[0][0], 0, 2400)]
+
+            audio, aligned = render_mod.render_chapter(book, book.chapters[0], _StubTTS(), lex)
+            # Heading ends at 500 + 100 = 600ms; subheading should start after 1.4s (section) at 2000ms, NOT 3000ms (1.0+1.4)!
+            self.assertEqual(aligned[0]["start_ms"], 500)
+            self.assertEqual(aligned[1]["start_ms"], 2000)
+
+    def test_render_chapter_reports_intra_block_chunk_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "demo"
+            (bdir / "script").mkdir(parents=True)
+            (bdir / "book.toml").write_text(
+                'title = "Demo"\nvoice = "bm_lewis"\nlang = "b"\nspeed = 1.0\n'
+                '[[chapters]]\ntitle = "Part One"\nfile = "01.md"\n',
+                encoding="utf-8",
+            )
+            # Single multi-sentence block that synthesizes across 4 chunks (total 40 chars)
+            (bdir / "script" / "01.md").write_text(
+                "[p001-s0001] Alpha one.\n[p001-s0002] Bravo two.\n"
+                "[p001-s0003] Delta six.\n[p001-s0004] Gamma ten.\n",
+                encoding="utf-8",
+            )
+            book = Book.load(bdir)
+            lex = text_mod.Lexicon([], "b")
+
+            class _MultiChunkTTS:
+                def speak_aligned(self, items, on_chunk=None):
+                    for idx in range(1, 5):
+                        if on_chunk:
+                            on_chunk(idx, 4)
+                    return np.zeros(4800, dtype=np.float32), [
+                        tts_mod.AlignedSpan(it[0], i * 1200, (i + 1) * 1200) for i, it in enumerate(items)
+                    ]
+
+            seen: list[tuple[int, int]] = []
+            render_mod.render_chapter(book, book.chapters[0], _MultiChunkTTS(), lex, on_chunk=lambda d, t: seen.append((d, t)))
+            # Must report progressive intra-block increments strictly before reaching 100%
+            self.assertEqual(len(seen), 4)
+            pcts = [int(d * 100 / t) for d, t in seen]
+            self.assertEqual(pcts, [25, 50, 75, 100])
+
+
+class TestPackageReadaloudScanAndWorker(unittest.TestCase):
+    def test_package_safe_name_concat_and_cover_codec(self):
+        self.assertEqual(pkg_mod.safe_name(".."), "book")
+        self.assertEqual(pkg_mod.safe_name("..."), "book")
+        self.assertEqual(pkg_mod.safe_name("a/b\\c"), "a-b-c")
+        self.assertEqual(ra_mod._safe_name(".."), "book")
+        self.assertIn(r"'\''", pkg_mod._concat_line(Path("/tmp/O'Brien/01.wav")))
+        self.assertEqual(pkg_mod._cover_video_codec(Path("cover.jpg")), "copy")
+        self.assertEqual(pkg_mod._cover_video_codec(Path("cover.png")), "copy")
+        self.assertEqual(pkg_mod._cover_video_codec(Path("cover.webp")), "mjpeg")
+
+    def test_readaloud_xxe_blocked_and_url_encoded_ncx(self):
+        xxe_xml = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "EXPANDED">]><root>&xxe;</root>'
+        parsed = etree.fromstring(xxe_xml, parser=ra_mod._safe_xml_parser())
+        self.assertNotIn("EXPANDED", parsed.text or "")
+
+        # URL-encoded NCX href in OPF builds real nav entries instead of "Section 1"
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = Path(tmp) / "enc.epub"
+            with zipfile.ZipFile(zp, "w") as z:
+                z.writestr("OEBPS/Table of Contents.ncx", """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap><navPoint id="n1" playOrder="1"><navLabel><text>Opening</text></navLabel><content src="ch1.html"/></navPoint></navMap>
+</ncx>""")
+            opf = etree.fromstring(b"""<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ncx" href="Table%20of%20Contents.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="ch1.html" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="ch1"/></spine>
+</package>""")
+            with zipfile.ZipFile(zp, "r") as z:
+                nav_bytes = ra_mod._build_nav_xhtml(opf, "OEBPS", z, "Demo")
+            self.assertIn(b"Opening", nav_bytes)
+            self.assertNotIn(b"Section 1", nav_bytes)
+
+    def test_scan_restores_fallback_on_exception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "broken"
+            (bdir / "script").mkdir(parents=True)
+            (bdir / "book.toml").write_text(
+                'title = "Broken"\nvoice = "bm_lewis"\nlang = "b"\n[[chapters]]\ntitle = "Ch1"\nfile = "missing.md"\n',
+                encoding="utf-8",
+            )
+            book = Book.load(bdir)
+            orig_fb = object()
+            fake_tts = mock.MagicMock()
+            fake_tts.g2p_pipe.g2p.fallback = orig_fb
+            with self.assertRaises(FileNotFoundError):
+                scan_mod.scan(book, tts=fake_tts)
+            self.assertIs(fake_tts.g2p_pipe.g2p.fallback, orig_fb)
+
+    def test_worker_say_with_unsaved_ipa_override_and_sync_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "demo"
+            (bdir / "out").mkdir(parents=True)
+            (bdir / "book.toml").write_text('title = "Demo"\nvoice = "bm_lewis"\nlang = "b"\nspeed = 1.0\n', encoding="utf-8")
+
+            captured_spoken = []
+
+            class _CapTTS:
+                def __init__(self, fail=False):
+                    self.fail = fail
+                    self.model = object()
+                    self.pack = object()
+                    self.voice = "bm_lewis"
+
+                def phonemize(self, text):
+                    captured_spoken.append(text)
+                    return [], [(text, "nˈɪkləs")]
+
+                def synth(self, ps):
+                    if self.fail:
+                        raise RuntimeError("boom")
+                    return np.zeros(2400, dtype=np.float32)
+
+            pool = mock.MagicMock()
+            pool.get_tts.return_value = _CapTTS(fail=False)
+            res = worker_mod._handle(
+                {
+                    "cmd": "say",
+                    "book": str(bdir),
+                    "text": "Jack Nicklaus putted.",
+                    "override": {"word": "Nicklaus", "ipa": {"b": "ˈnɪkləs"}},
+                    "out": str(bdir / "out" / "ov.wav"),
+                },
+                pool,
+                lambda _: None,
+            )
+            self.assertEqual(res["duration_ms"], 100)
+            self.assertIn("[Nicklaus](/nˈɪkləs/)", captured_spoken[0])
+            pool.sync_after.assert_called_once()
+
+            # Even on synthesis error, sync_after is called so loaded GPU model isn't leaked
+            pool.reset_mock()
+            pool.get_tts.return_value = _CapTTS(fail=True)
+            with self.assertRaises(RuntimeError):
+                worker_mod._handle(
+                    {"cmd": "say", "book": str(bdir), "text": "Hello", "out": str(bdir / "out" / "err.wav")},
+                    pool,
+                    lambda _: None,
+                )
+            pool.sync_after.assert_called_once()
+
+            # Invalid speed rejected
+            with self.assertRaises(ValueError):
+                worker_mod._handle(
+                    {"cmd": "say", "book": str(bdir), "text": "Hello", "speed": -1.0},
+                    pool,
+                    lambda _: None,
+                )
+
+    def test_async_cache_writer_in_place_soft_limit_and_lru_pruning(self):
+        import os
+
+        # 1. soft_limit(in_place=True) mutates caller's array without allocating a copy
+        hot = np.array([-1.4, 0.3, 1.4], dtype=np.float32)
+        out = tts_mod.soft_limit(hot, in_place=True)
+        self.assertIs(out, hot)
+        self.assertLess(float(np.max(np.abs(out))), 0.99)
+
+        # 2. Async cache writer serves immediate pending hits and flushes atomically to disk
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_cache = tts_mod.CACHE
+            tts_mod.CACHE = root
+            try:
+                fake_g2p = mock.MagicMock()
+                k = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, g2p_pipe=fake_g2p)
+                fake_audio = np.ones(4800, dtype=np.float32) * 0.2
+                fake_dur = [2, 2, 2]
+                with mock.patch.object(k, "_infer", return_value=(fake_audio, fake_dur)) as m_inf:
+                    a1, d1 = k.synth_with_dur("həlo")
+                    a2, d2 = k.synth_with_dur("həlo")
+                    m_inf.assert_called_once()
+                self.assertEqual(k.hits, 1)
+                self.assertEqual(len(a1), 4800)
+                self.assertEqual(len(a2), 4800)
+                self.assertEqual(d1, fake_dur)
+                self.assertEqual(d2, fake_dur)
+                k.flush_cache_writes()
+                a_path, d_path = k._cache_paths("həlo")
+                self.assertTrue(a_path.exists())
+                self.assertTrue(d_path.exists())
+            finally:
+                tts_mod.CACHE = orig_cache
+
+            # 3. LRU pruning removes oldest chunks down to ~85% limit while sparing hf/ and prep/
+            (root / "hf").mkdir(exist_ok=True)
+            hf_file = root / "hf" / "weights.bin"
+            hf_file.write_bytes(b"W" * 50000)
+            (root / "prep").mkdir(exist_ok=True)
+            prep_file = root / "prep" / "ipa_dict.sqlite"
+            prep_file.write_bytes(b"P" * 50000)
+
+            shard = root / "am_puck" / "ab"
+            shard.mkdir(parents=True)
+            now = 1700000000.0
+            for idx in range(5):
+                fp = shard / f"00000{idx}.flac"
+                dp = shard / f"00000{idx}.dur.json"
+                fp.write_bytes(b"X" * 10000)
+                dp.write_text("[1,2]", encoding="utf-8")
+                os.utime(fp, (now + idx * 100, now + idx * 100))
+
+            # Total chunks under root is ~50 KB (+ bm_lewis chunk); cap at 30 KB -> prunes oldest!
+            stats = tts_mod.prune_tts_cache(root, max_bytes=30000)
+            self.assertGreaterEqual(stats["pruned_chunks"], 2)
+            self.assertLessEqual(stats["remaining_bytes"], int(30000 * 0.85))
+            # Oldest chunks deleted, newest kept, reserved dirs untouched
+            self.assertFalse((shard / "000000.flac").exists())
+            self.assertFalse((shard / "000000.dur.json").exists())
+            self.assertTrue((shard / "000004.flac").exists())
+            self.assertTrue(hf_file.exists())
+            self.assertTrue(prep_file.exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,221 @@
+# Varrovox
+
+Self-hosted EPUB & synced audiobook library, narration studio, and Readaloud EPUB3 publisher ([varrovox.com](https://varrovox.com)).
+
+Varrovox unifies DRM-free ebooks, human-narrated audiobooks, and locally synthesized [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) AI audiobooks on one shelf—backed by a lean pure-Go + SQLite server (~25–40 MB idle RAM), an embedded Svelte 5 PWA ("Quiet Shelf"), and an on-demand Python worker for TTS, forced alignment, and Auto-Prep.
+
+> **Project status & scope:** Built and proven for personal/family self-hosting. English-first TTS and forced alignment; **DRM-free files only** (Varrovox never includes or documents DRM removal tools). Best-effort maintenance—bug reports and PRs are welcome.
+
+---
+
+## Highlights
+
+- **Unified Library & "Quiet Shelf" PWA:** Browse ebooks, human audiobooks, and synced books together across **Library**, **Series** (ordered reading sequences with optional shelf collapse), **Authors** (normalized multi-author entities), **Collections** (universes, catalogs, playlists), and **Genres**, with multi-provider metadata/cover matching, offline downloads, and light/sepia/dark reading themes.
+- **Synced EPUB3 Reader & Audio Player (`foliate-js`):** Paginated or scrolled reading with real-time sentence highlighting synced to chapter audio, seamless switching between reading and listen-only playback, Media Session lock-screen controls, sentence-anchored highlights & audio bookmarks (Markdown export), chapter-first progressive synthesis, and **live tap-to-fix pronunciation** with incremental audio hot-swap.
+- **Drop-In External Libraries (Zero Copy):** Mount existing **Plex**, **Audiobookshelf**, or **Calibre** media folders read-only (`:ro`) for fast in-place indexing, zero-copy HTTP Range 206 streaming, automatic cross-library ebook↔audiobook matching, and safe opt-in provenance-tagged `.m4b` publishing.
+- **Human Audiobook Forced Alignment:** Pair existing DRM-free audiobooks (`.m4b`, `.m4a`, `.mp3`, `.opus`, `.flac`) with matching EPUBs via streaming CTC forced alignment—producing the exact same sentence-level `alignment.json` contract used by TTS books.
+- **Kokoro-82M Synthesis & Narration Studio:** Fast local TTS with `pred_dur` synthesis-time alignment (auto-selecting Apple Silicon **MLX** ~65× RT → **CUDA** → **Intel Arc XPU** → **MPS** → **CPU**), deterministic G2P pre-flight scanning, shared & per-book TOML lexicons, local non-LLM Auto-Prep (WikiPron + Wikipedia/Wiktionary IPA + ModernBERT heteronym disambiguation + optional neural G2P), and optional BYO-key LLM Auto-Prep.
+- **Multi-Format & Public-Domain Ingest:** Upload `.epub`, `.azw3`, `.mobi`, `.fb2`, `.docx`, `.md`, `.txt`, `.html`, `.rtf`, or layout-aware `.pdf` (converted to EPUB3), auto-import via watch folder, or 1-click import from **Project Gutenberg**.
+- **Eject Anywhere & E-Reader Sync:** Original files stay immutable and book state lives in plain files on disk. Export standard `.m4b`, per-chapter `.mp3`, or **Readaloud EPUB3 (Media Overlays / SMIL)** for Thorium and Storyteller; built-in **OPDS**, **KOReader KoSync**, and **selective Kobo Sync**.
+- **Family Multi-User & Automation:** Cloudflare Access RS256 JWT or reverse-proxy header auth, admin vs. reader roles, private per-user progress/annotations, tag-based access shelves (`kids`, `family`), household book requests, and the **`vv` control CLI** backed by scoped Personal API Tokens (`vv_...`).
+
+---
+
+## Quick Start
+
+### Docker Compose (Recommended)
+
+```bash
+docker compose up --build
+# Open http://localhost:8080
+```
+
+- **Default (`local-worker`):** All-in-one Go server + on-demand Python Kokoro/alignment worker (CPU). The Python worker spawns on demand, stays warm across Studio previews (~200 ms), and auto-exits after `VARROVOX_WORKER_IDLE` (default `5m`).
+- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build` (~25–40 MB RAM; ideal for browsing, streaming, or delegating synthesis to a remote `varrovox agent`).
+- **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` and pass `/dev/dri:/dev/dri` (includes Small-BAR-safe Intel Level Zero driver pins).
+
+To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio duplication, uncomment the external library volumes/vars in [docker-compose.yml](docker-compose.yml):
+
+```yaml
+services:
+  varrovox:
+    environment:
+      VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
+      VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"
+      VARROVOX_MEDIA_ROOT: "/media"
+    volumes:
+      - /path/to/books:/media/books:ro
+      - /path/to/audiobooks:/media/audiobooks:ro # or :rw if opting into M4B publishing
+      - ./data:/data
+      - ./books:/data/books
+      - ./lexicons:/data/lexicons
+      - ./cache:/data/cache
+```
+
+### Build from Source
+
+Requires **Go 1.26+**, **Node 22+**, **Python 3.12** ([uv](https://docs.astral.sh/uv/)), **ffmpeg**, and **espeak-ng**.
+
+```bash
+uv sync                          # install Python pipeline dependencies into .venv/
+npm --prefix web ci              # install frontend dependencies
+make build                       # compiles web/ SPA (embedded into Go) -> bin/varrovox-server + bin/vv
+./bin/varrovox-server            # open http://localhost:8080
+```
+
+> **Apple Silicon acceleration:** Installing `mlx` and `mlx-audio` into `.venv/` automatically enables Varrovox's fused Metal MLX Kokoro backend (~65× real time on Apple M4 Pro, ~2× faster than PyTorch MPS). Override any accelerator via `VARROVOX_DEVICE=mlx|cuda|xpu|mps|cpu`.
+
+---
+
+## Remote Render Worker (`varrovox agent`)
+
+Run the always-on server on a low-power NAS or mini-PC and transparently offload Kokoro chapter rendering to a faster workstation or Mac laptop—with automatic fallback to the local worker whenever the remote machine sleeps or disconnects.
+
+1. Set a random secret `VARROVOX_WORKER_TOKEN` on the server (when unset, `/worker/*` stays disabled / `404`).
+2. Start the outbound pull-based agent on the faster machine:
+
+```bash
+uv run varrovox agent \
+  --url http://your-server:8080 \
+  --token "$VARROVOX_WORKER_TOKEN" \
+  --ac-only
+```
+
+- Uses `caffeinate -i` only while actively rendering on macOS, pauses on battery with `--ac-only`, and unloads Kokoro weights after `--idle-timeout` (default `300s`).
+- A ready-to-edit macOS `launchd` template is included at [contrib/com.varrovox.agent.plist](contrib/com.varrovox.agent.plist).
+
+---
+
+## `vv` Control CLI & Scoped API Tokens
+
+`vv` is a zero-Python Go CLI for inspecting and managing a running Varrovox server over HTTP+JSON (designed for operators, scripts, and LLM agents):
+
+```bash
+make install-cli                 # installs bin/vv to ~/.local/bin/vv
+```
+
+Create a revocable `read` or `write` Personal API Token (`vv_...`) in the web UI (**Manage → API tokens**), then initialize a profile:
+
+```bash
+vv config init --profile home --url https://books.example.com --token-stdin
+vv whoami
+vv books list --needs-audio --fields slug,title,author
+vv series ensure "Cradle"
+vv audio prep <slug> --wait
+vv audio render <slug> --only 1 --priority --wait
+vv audio align <slug> --wait
+vv jobs list
+```
+
+- Emits compact JSON automatically when stdout is not a TTY (use `--table` for humans), supports `--dry-run` on mutations, and pairs cleanly with Cloudflare Access Service Tokens (`--cf-client-id` / `--cf-client-secret`).
+- A companion agent skill is included at [contrib/skills/varrovox/SKILL.md](contrib/skills/varrovox/SKILL.md).
+
+---
+
+## Family Multi-User & Auth
+
+By default (`VARROVOX_AUTH_MODE=none`), `varrovox-server` runs in single-user local admin mode. To share one library across a household with private reading progress, private highlights/bookmarks, admin vs. reader roles, and shelf visibility (`kids`, `family`):
+
+```bash
+export VARROVOX_ADDR="127.0.0.1:8080"
+export VARROVOX_CF_ACCESS_TEAM_DOMAIN="your-team.cloudflareaccess.com"
+export VARROVOX_CF_ACCESS_AUD="your-access-application-aud-tag"
+export VARROVOX_ADMIN_USERS="you@example.com,spouse@example.com"
+export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for new non-admin readers
+./bin/varrovox-server
+```
+
+- **Cloudflare Access (`VARROVOX_CF_ACCESS_TEAM_DOMAIN` + `VARROVOX_CF_ACCESS_AUD`):** Cryptographically verifies RS256 `Cf-Access-Jwt-Assertion` / `CF_Authorization` JWTs against Cloudflare's JWKS endpoint.
+- **Reverse-proxy header (`VARROVOX_TRUST_PROXY_USER_HEADER`):** Alternative for Tailscale (`Tailscale-User-Login`), Authelia, or Authentik (`Remote-User`). Accepted from loopback by default; list proxy IPs/CIDRs in `VARROVOX_TRUSTED_PROXIES` (e.g., `172.18.0.0/16`) when running behind Docker/LAN proxies.
+- **Fail-closed startup:** The server refuses to start if Cloudflare Access is half-configured or `VARROVOX_AUTH_MODE` is unrecognized, rather than silently downgrading to single-user admin mode.
+
+---
+
+## Key Environment Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `VARROVOX_ADDR` | `:8080` | HTTP listen address |
+| `VARROVOX_DATA_DIR` | `./data` | Base directory for SQLite DB, `books/`, `lexicons/`, and `cache/` |
+| `VARROVOX_LIBRARY_EBOOK_DIRS` | `""` | External read-only ebook library roots (Plex/Calibre) |
+| `VARROVOX_LIBRARY_AUDIOBOOK_DIRS` | `""` | External audiobook library roots (Plex/Audiobookshelf) |
+| `VARROVOX_LIBRARY_DIRS` | `""` | Mixed external ebook + audiobook library roots |
+| `VARROVOX_AUTO_PUBLISH_M4B` | `false` | Opt-in provenance-tagged `.m4b` publishing for generated audiobooks |
+| `VARROVOX_WATCH_DIR` | `""` | Inbox folder for automatic ebook/document import |
+| `VARROVOX_EXPORT_M4B_DIR` / `VARROVOX_EXPORT_READALOUD_DIR` | `""` | Outbound eject folders for `.m4b` / Readaloud `.epub` |
+| `VARROVOX_DEVICE` | auto | Force TTS/alignment accelerator (`mlx`, `cuda`, `xpu`, `mps`, `cpu`) |
+| `VARROVOX_WORKER_IDLE` | `5m` | Idle timeout before unloading the local Python worker |
+| `VARROVOX_WORKER_TOKEN` | `""` | Shared bearer token enabling `/worker/*` for `varrovox agent` |
+| `VARROVOX_LLM_PROVIDER` / `VARROVOX_LLM_API_KEY` | `local` | Auto-Prep engine (`local`, `anthropic`, `openai`, or `off`) |
+| `VARROVOX_DISCOVER_ENABLED` | `true` | Enable Open Library / Project Gutenberg discovery |
+
+*(Legacy `E2A_*` environment variables remain supported as fallbacks when migrating older deployments.)*
+
+---
+
+## Python Pipeline CLI (`varrovox`) & Book Bundle
+
+The standalone Python CLI works directly on local files without running the Go server:
+
+```bash
+uv run varrovox extract "ebooks/Some Book.epub"              # EPUB/MOBI/AZW3/DOCX/PDF/... -> books/some-book/
+uv run varrovox import-audio "audiobooks/Some Book.m4b"      # standalone DRM-free audiobook
+uv run varrovox align "Some Book.epub" "Some Book.m4b"       # forced-align human audiobook with EPUB
+uv run varrovox scan some-book                               # pre-flight pronunciation report (scan.txt + scan.json)
+uv run varrovox prep some-book                               # local non-LLM Auto-Prep proposals
+uv run varrovox proof some-book --compare                    # proof reel of all lexicon fixes (out/proof.wav)
+uv run varrovox say some-book "One line to check"            # print phonemes and write out/say.wav
+uv run varrovox build some-book --readaloud --mp3            # render + package M4B, Readaloud EPUB3, and MP3
+uv run varrovox build some-book --only 1,4 --readaloud       # quick partial render for specific chapters
+```
+
+### On-Disk Book Folder (`books/<slug>/`)
+
+| Path | What it is |
+| --- | --- |
+| `original.epub` | Immutable copy of the source EPUB (omitted for zero-copy external books) |
+| `book.toml` | Metadata (+ ISBN/identifiers), voice, dialect, speed, pauses, lexicons, chapter list |
+| `xhtml/` | Pre-segmented XHTML5 spine files (`<span id="pXXX-sYYYY">`) |
+| `segments.json` | Spine manifest and deterministic sentence ID index |
+| `source/` | Verbatim ID-tagged extraction (`diff -ru source script` shows narration edits) |
+| `script/` | Spoken narration script (`[pXXX-sYYYY]` anchors edits back to display XHTML) |
+| `lexicon.toml` | Per-book pronunciation fixes (applied after shared `lexicons/*.toml`) |
+| `scan.txt` / `scan.json` | Latest `varrovox scan` report |
+| `out/alignment.json` | Per-sentence `start_ms` / `end_ms` (from Kokoro `pred_dur` or CTC forced alignment) |
+| `out/audio/*.m4a` | Per-chapter AAC audio (`-movflags +faststart`, omitted for zero-copy external audio) |
+
+### Pronunciation Fixes
+
+- **Every occurrence:** Add an entry to `lexicons/<topic>.toml` (shared) or `books/<slug>/lexicon.toml`:
+  - `ipa = { b = "ˈnɪkləs", a = "ˈnɪkləs" }` (or `ipa = "..."`) — compiled automatically to Misaki phonemes with `restress()` and strict `KModel.vocab` validation.
+  - `ph = "..."` or `ph = { b = "...", a = "..." }` — direct Misaki phonemes.
+  - `say = "..."` / `respell = "..."` — replacement text / human-readable respelling.
+  - Possessives (`Geiberger’s`, `Xerxes’`) are handled automatically.
+- **Single occurrence** (heteronyms like *read*, *wound*, or put-sense *putting*): inline override in `script/*.md`, e.g. `[read](/ɹˈiːd/)`. Inline overrides take precedence over lexicons.
+
+---
+
+## Documentation & Specs
+
+- [AGENTS.md](AGENTS.md) — Architecture overview, local test/build commands, and critical codebase invariants.
+- [PRODUCT.md](PRODUCT.md) & [DESIGN.md](DESIGN.md) — Product brief and "Quiet Shelf" design system.
+- [docs/roadmap.md](docs/roadmap.md) — Phased product & technical roadmap.
+- Feature specs: [external-libraries-spec.md](docs/external-libraries-spec.md), [library-organization-spec.md](docs/library-organization-spec.md), [remote-worker-spec.md](docs/remote-worker-spec.md), [cli-api-tokens-spec.md](docs/cli-api-tokens-spec.md), plus Milestones [1](docs/milestone-1-spec.md), [2](docs/milestone-2-spec.md), and [3](docs/milestone-3-spec.md).
+
+---
+
+## Contributing
+
+Varrovox is built and maintained as a side project. Bug reports, hardware/EPUB edge cases, shared pronunciation fixes (`lexicons/*.toml`), and focused pull requests are welcome — please open an issue to discuss larger changes before writing code.
+
+See [AGENTS.md](AGENTS.md) for architecture notes, critical invariants, and the local verification commands (`npm --prefix web run check`, Python unit tests, and `go test -race ./...`). Contributions are licensed under the project's `AGPL-3.0-only` license.
+
+---
+
+## License
+
+Copyright (C) 2026 Varrovox contributors.
+
+Varrovox is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
+
+Built with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), [foliate-js](https://github.com/johnfactotum/foliate-js), [Svelte 5](https://svelte.dev), and [modernc.org/sqlite](https://gitlab.com/cznic/sqlite).

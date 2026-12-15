@@ -1,0 +1,121 @@
+# Golf vocabulary and golfer names, shared by golf books. Phonemes are misaki British ("b").
+# Misaki symbols: A=eɪ  I=aɪ  Q=əʊ  W=aʊ  Y=ɔɪ ; ˈ primary stress, ˌ secondary.
+# "putting" in the put-it-down sense needs an inline override in the script:
+#   [putting](/pˈʊtɪŋ/) a good roll on the ball
+lang = "b"
+
+[putting]
+ph = "pˈʌtɪŋ"
+example = "Good putting comes from the mind. After three-putting the 18th, he worked on his putting stroke."
+note = "golf sense (putt-ing); misaki defaults to put-ting"
+
+# Golfers
+[Nicklaus]
+ph = "nˈɪkləs"
+example = "I played with Jack Nicklaus at the Canadian Open."
+note = "NICK-lus, not NICK-louse"
+
+[Geiberger]
+ph = "ɡˈIbəɡə"
+example = "Al Geiberger shot the first 59 in PGA Tour history."
+note = "GUY-ber-ger"
+
+[Azinger]
+ph = "ˈAzɪŋə"
+example = "Paul Azinger won the PGA Championship."
+note = "AY-zinger"
+
+[McIlroy]
+ph = "mˈakɪlɹˌY"
+example = "Rory McIlroy found out how quickly it can change."
+note = "MACK-il-roy"
+
+[Wie]
+ph = "wˈiː"
+case = true
+example = "Michelle Wie has worked on her putting."
+note = "WEE"
+
+[Hoch]
+ph = "hˈQk"
+case = true
+example = "It happened to Scott Hoch in a playoff at the Masters."
+note = "HOKE"
+
+[Hagen]
+ph = "hˈAɡən"
+example = "He played with greats like Walter Hagen."
+note = "HAY-gen"
+
+[Lietzke]
+ph = "lˈɪtski"
+example = "Bruce Lietzke is the best I've seen with the long putter."
+note = "LITS-key"
+
+[Inkster]
+ph = "ˈɪŋkstə"
+example = "A friend for years, Juli Inkster."
+note = "INK-ster (espeak stressed the second syllable)"
+
+[Finsterwald]
+ph = "fˈɪnstəwˌɔːld"
+example = "Dow Finsterwald and Gary Player."
+
+[Mehlhorn]
+ph = "mˈɛlhɔːn"
+example = "Wild Bill Mehlhorn was a poor putter."
+note = "MEL-horn"
+
+[Duval]
+ph = "duːvˈɑːl"
+example = "Foreword by David Duval."
+note = "doo-VAHL"
+
+[Seve]
+ph = "sˈɛvi"
+case = true
+example = "Seve Ballesteros once explained it."
+note = "SEV-ee, not Seeve"
+
+[Ballesteros]
+ph = "bˌIəstˈɛːɹɒs"
+example = "Seve Ballesteros once explained it."
+note = "bye-uh-STAIR-oss"
+
+[Isao]
+ph = "iːsˈɑːQ"
+example = "Greats such as Isao Aoki and Bobby Locke."
+
+[Aoki]
+ph = "ɑːˈQki"
+example = "Greats such as Isao Aoki and Bobby Locke."
+
+[Padraig]
+ph = "pˈɔːdɹɪɡ"
+example = "Padraig Harrington aims at a spot in front of the ball."
+note = "PAW-drig"
+
+[Mattiace]
+ph = "mˌatiˈɑːʧi"
+example = "Steve Flesch and Len Mattiace."
+note = "mat-ee-AH-chee"
+
+[Kostis]
+ph = "kˈɒstɪs"
+example = "Peter Kostis and Hank Johnson."
+
+["Love III"]
+say = "Love the Third"
+case = true
+example = "My friend Davis Love III is playing."
+
+["Clark II"]
+say = "Clark the Second"
+case = true
+example = "Michael Clark II and I started working together."
+
+# Places
+[Kiawah]
+ph = "kˈiːəwɑː"
+example = "The Ryder Cup at Kiawah Island."
+note = "KEE-a-wah"

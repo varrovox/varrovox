@@ -1,0 +1,58 @@
+services:
+  # All-in-one self-hosted server + on-demand local Kokoro worker
+  # Run: docker compose up --build
+  varrovox:
+    build:
+      context: .
+      target: local-worker
+    ports:
+      - "8080:8080"
+    environment:
+      VARROVOX_ADDR: ":8080"
+      VARROVOX_WORKER_IDLE: "5m"
+      # Optional: Family Multi-User Auth behind Cloudflare Access (JWT verified)
+      # VARROVOX_CF_ACCESS_TEAM_DOMAIN: "your-team.cloudflareaccess.com"
+      # VARROVOX_CF_ACCESS_AUD: "your-cloudflare-access-application-aud"
+      # VARROVOX_ADMIN_USERS: "you@example.com,spouse@example.com"
+      # VARROVOX_DEFAULT_READER_TAGS: "kids,family"
+      # Or trust a reverse-proxy header (e.g. Tailscale / Authelia / Authentik):
+      # VARROVOX_TRUST_PROXY_USER_HEADER: "Cf-Access-Authenticated-User-Email"
+      # VARROVOX_TRUSTED_PROXIES: "172.18.0.0/16" # required with the header above: your proxy's IP/CIDR as seen from this container
+      # Optional: drop-in external libraries (Plex / Jellyfin / Audiobookshelf / Calibre)
+      # Mount your existing media folders (read-only :ro, or :rw for audiobooks if auto-publishing M4Bs):
+      # VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
+      # VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"
+      # VARROVOX_LIBRARY_DIRS: "" # combined ebook+audiobook roots
+      # VARROVOX_MEDIA_ROOT: "/media" # optional sandbox for Admin UI folder browser
+      # VARROVOX_AUTO_PUBLISH_M4B: "false"
+      # Optional: inbound watch folder & outbound eject directories
+      # VARROVOX_WATCH_DIR: "/data/watch"
+      # VARROVOX_EXPORT_M4B_DIR: "/data/exports/m4b"
+      # VARROVOX_EXPORT_READALOUD_DIR: "/data/exports/readaloud"
+      # Auto-Prep defaults to "local" (IPA dictionary + ByT5-tiny G2P + ModernBERT NLI on GPU/CPU).
+      # Set VARROVOX_LLM_PROVIDER to "anthropic", "openai", "local", or "off" to override:
+      # VARROVOX_LLM_PROVIDER: "local" # or "anthropic" | "openai" | "off"
+      # VARROVOX_LLM_API_KEY: ""
+      # VARROVOX_LLM_MODEL: ""
+      # VARROVOX_LLM_BASE_URL: ""
+    volumes:
+      - ./data:/data
+      - ./books:/data/books
+      - ./lexicons:/data/lexicons
+      - ./cache:/data/cache
+    restart: unless-stopped
+
+  # Ultra-lean Go-only profile (~25 MB RAM; for browsing/streaming or future remote cloud worker)
+  # Run: docker compose --profile lean up --build
+  varrovox-lean:
+    profiles: ["lean"]
+    build:
+      context: .
+      target: server-only
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+      - ./books:/data/books
+      - ./lexicons:/data/lexicons
+    restart: unless-stopped

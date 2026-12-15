@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f7f5" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111214" />
+    <title>Varrovox — Self-hosted EPUB &amp; synced audiobook library</title>
+    <meta
+      name="description"
+      content="Self-hosted library for DRM-free ebooks, human audiobooks, and local Kokoro TTS with sentence-level sync and M4B/EPUB3 exports."
+    />
+    <link rel="canonical" href="https://varrovox.com/" />
+    <meta property="og:title" content="Varrovox — One self-hosted library for your ebooks and audiobooks" />
+    <meta
+      property="og:description"
+      content="Self-hosted library for DRM-free ebooks, human audiobooks, and local Kokoro TTS with sentence-level sync and M4B/EPUB3 exports."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://varrovox.com/" />
+    <meta property="og:image" content="https://varrovox.com/assets/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Varrovox library displaying public-domain ebooks and audiobooks in dark mode" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Varrovox — One self-hosted library for your ebooks and audiobooks" />
+    <meta
+      name="twitter:description"
+      content="Self-hosted library for DRM-free ebooks, human audiobooks, and local Kokoro TTS with sentence-level sync and M4B/EPUB3 exports."
+    />
+    <meta name="twitter:image" content="https://varrovox.com/assets/og-image.png" />
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <a class="brand" href="#top" aria-label="Varrovox home">
+          <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <path d="M 10.6 15.5 L 27.1 48.5" stroke="currentColor" stroke-width="7.6" stroke-linecap="round" />
+            <rect x="32.7" y="23.2" width="6.6" height="27.1" rx="3.3" fill="var(--color-ink-secondary)" />
+            <rect x="41.4" y="13.2" width="6.6" height="26.1" rx="3.3" fill="var(--color-ink-secondary)" />
+            <rect x="50.1" y="15.7" width="6.6" height="12.6" rx="3.3" fill="var(--color-ink-secondary)" />
+          </svg>
+          <span>Varrovox</span>
+        </a>
+
+        <nav class="topnav" aria-label="Primary">
+          <a class="nav-link nav-link-secondary" href="#shelf">Library</a>
+          <a class="nav-link nav-link-secondary" href="#capabilities">Features</a>
+          <a class="nav-link" href="#quick-start">Quick start</a>
+          <a
+            class="nav-link"
+            href="https://github.com/varrovox/varrovox"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <span>GitHub</span>
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M14 5h5v5" />
+              <path d="M10 14 19 5" />
+              <path d="M19 14v4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 18V6.5A1.5 1.5 0 0 1 6.5 5H11" />
+            </svg>
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- Hero & Live Reading Room -->
+      <section class="hero" id="top">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <h1 class="hero-title">One self-hosted library for your ebooks and audiobooks</h1>
+            <p class="hero-lead">
+              Mount existing Plex, Audiobookshelf, or Calibre folders, align human-narrated audiobooks with EPUBs, or
+              generate local TTS with Kokoro. Switch between reading and listening at any sentence.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="#quick-start">Get started</a>
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/varrovox/varrovox"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>View on GitHub</span>
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M14 5h5v5" />
+                  <path d="M10 14 19 5" />
+                  <path d="M19 14v4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 18V6.5A1.5 1.5 0 0 1 6.5 5H11" />
+                </svg>
+              </a>
+            </div>
+            <p class="hero-meta">GNU AGPL-3.0 &middot; Go + SQLite &middot; DRM-free files only</p>
+          </div>
+
+          <!-- Live Interactive Quiet Shelf Reader Demo -->
+          <div class="reader-frame" id="reader-demo" role="group" aria-label="Interactive synced reader demo">
+            <div class="reader-chrome-top">
+              <div class="reader-head-row">
+                <div class="reader-book-meta">
+                  <span class="reader-book-title">The Histories &middot; Herodotus</span>
+                  <span class="reader-book-chapter">Book VI &middot; Adapted passage</span>
+                </div>
+                <button
+                  type="button"
+                  class="icon-btn icon-btn-primary reader-mobile-play"
+                  id="mobile-play-toggle"
+                  aria-label="Play passage"
+                >
+                  <svg class="icon icon-md" id="mobile-play-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <polygon points="7 4.5 19 12 7 19.5 7 4.5" />
+                  </svg>
+                </button>
+              </div>
+              <div class="theme-switch" role="group" aria-label="Reader theme">
+                <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">Light</button>
+                <button type="button" class="theme-btn" data-theme="sepia" aria-pressed="false">Sepia</button>
+                <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
+              </div>
+            </div>
+
+            <div class="reader-page">
+              <p class="reader-prose" id="reader-prose">
+                <span class="reader-sentence is-active" data-sid="p001-s0001" aria-current="true">At Athens the ten generals were divided in their opinion concerning the battle.</span>
+                <span class="reader-sentence" data-sid="p001-s0002">Among them stood <button type="button" class="word-fix-trigger" id="word-fix-btn" aria-expanded="false" aria-controls="fix-panel">Miltiades</button>, who urged that they should march out and meet the Persians at once.</span>
+                <span class="reader-sentence" data-sid="p001-s0003">If we do not engage, he warned, the spirit of the city will break before the enemy even strikes.</span>
+                <span class="reader-sentence" data-sid="p001-s0004">His counsel prevailed, and the Athenians ran down the plain of Marathon toward the sea.</span>
+              </p>
+              <p class="reader-caption">
+                Press Play or click any sentence to test synced Kokoro-82M narration. Click <strong>Miltiades</strong>
+                to compare a before/after pronunciation fix.
+              </p>
+            </div>
+
+            <div class="reader-transport">
+              <div class="scrubber-wrap">
+                <span class="narrator-mark" aria-hidden="true" title="Narrator position">
+                  <svg class="icon icon-md" viewBox="0 0 24 24">
+                    <path d="M6 10v4" />
+                    <path d="M12 5v14" />
+                    <path d="M18 8v8" />
+                  </svg>
+                </span>
+                <div class="scrubber-track-box">
+                  <div class="scrubber-visual" aria-hidden="true">
+                    <div class="scrubber-fill" id="scrubber-fill"></div>
+                  </div>
+                  <input
+                    type="range"
+                    id="scrubber"
+                    class="scrubber-range"
+                    min="0"
+                    max="22575"
+                    step="1000"
+                    value="0"
+                    aria-label="Narration position"
+                    aria-valuetext="0:00 of 0:23"
+                  />
+                </div>
+                <span class="time-readout" id="time-readout">0:00 / 0:23</span>
+              </div>
+
+              <div class="transport-row">
+                <div class="transport-controls">
+                  <button type="button" class="icon-btn icon-btn-primary" id="play-toggle" aria-label="Play passage">
+                    <svg class="icon icon-md" id="play-icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <polygon points="7 4.5 19 12 7 19.5 7 4.5" />
+                    </svg>
+                  </button>
+                  <button type="button" class="icon-btn" id="prev-sentence" aria-label="Previous sentence">
+                    <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M6 5v14" />
+                      <polygon points="18 5.5 10 12 18 18.5 18 5.5" />
+                    </svg>
+                  </button>
+                  <button type="button" class="icon-btn" id="next-sentence" aria-label="Next sentence">
+                    <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true">
+                      <polygon points="6 5.5 14 12 6 18.5 6 5.5" />
+                      <path d="M18 5v14" />
+                    </svg>
+                  </button>
+                  <span class="transport-status" id="transport-status" aria-live="polite">Sentence 1 of 4</span>
+                </div>
+
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-compact"
+                  id="fix-toggle"
+                  aria-expanded="false"
+                  aria-controls="fix-panel"
+                >
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M4 20h4l10.5-10.5a2 2 0 0 0-2.8-2.8L5.2 17.2 4 20Z" />
+                  </svg>
+                  <span>Hear pronunciation fix</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="fix-panel" id="fix-panel" hidden>
+              <div class="fix-panel-head">
+                <h2 class="fix-panel-title">Pronunciation fix: Miltiades</h2>
+                <span class="fix-panel-file">lexicon.toml</span>
+              </div>
+              <div class="fix-compare-list">
+                <div class="fix-row">
+                  <div class="fix-row-info">
+                    <span class="fix-row-label">Before</span>
+                    <span class="fix-row-phoneme">&ldquo;MIL-shee-aydz&rdquo;</span>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-compact" data-clip="before" aria-pressed="false">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                      <polygon points="7 4.5 19 12 7 19.5 7 4.5" />
+                    </svg>
+                    <span>Play before</span>
+                  </button>
+                </div>
+                <div class="fix-row">
+                  <div class="fix-row-info">
+                    <span class="fix-row-label">After</span>
+                    <span class="fix-row-phoneme">&ldquo;mil-TYE-uh-deez&rdquo;</span>
+                  </div>
+                  <button type="button" class="btn btn-primary btn-compact" data-clip="after" aria-pressed="false">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                      <polygon points="7 4.5 19 12 7 19.5 7 4.5" />
+                    </svg>
+                    <span>Play after</span>
+                  </button>
+                </div>
+              </div>
+              <pre class="fix-rule-snippet"><code>Miltiades = { ipa = "mɪlˈtaɪədiːz" }</code></pre>
+            </div>
+
+            <audio id="passage-audio" preload="metadata" src="assets/demo-passage.mp3"></audio>
+            <audio id="clip-before" preload="none" src="assets/demo-before.mp3"></audio>
+            <audio id="clip-after" preload="none" src="assets/demo-after.mp3"></audio>
+          </div>
+        </div>
+      </section>
+
+      <!-- Real Library Showcase -->
+      <section class="section" id="shelf">
+        <div class="container">
+          <div class="section-header">
+            <h2 class="section-title">Built for reading, not managing a server</h2>
+            <p class="section-lead">
+              Ebooks, human audiobooks, and synced books sit together on one shelf. Metadata editing, folder matching,
+              and pronunciation tools stay behind <strong>Manage</strong> until you need them.
+            </p>
+          </div>
+
+          <figure class="shelf-figure">
+            <div class="shelf-frame">
+              <picture>
+                <source srcset="assets/shelf-dark.webp" media="(prefers-color-scheme: dark)" type="image/webp" />
+                <img
+                  src="assets/shelf-light.webp"
+                  width="1800"
+                  height="982"
+                  loading="lazy"
+                  alt="Varrovox library shelf showing The Histories in the Continue strip above six public-domain books across Synced, Audio, and Text-only states"
+                />
+              </picture>
+            </div>
+            <figcaption class="shelf-caption">
+              Demo library using public-domain books. Light and dark themes follow your system setting.
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- Three Ways In -->
+      <section class="section" id="how-it-works">
+        <div class="container">
+          <div class="section-header">
+            <h2 class="section-title">Existing folders, human narration, or local TTS</h2>
+            <p class="section-lead">
+              Every path gives you the same synced reader without modifying your original files.
+            </p>
+          </div>
+
+          <div class="pillars">
+            <article class="pillar">
+              <div class="pillar-head">
+                <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3.5 6.5h6l2 2h9a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-17a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" />
+                </svg>
+                <h3 class="pillar-title">Mount existing libraries read-only</h3>
+              </div>
+              <p class="pillar-body">
+                Point Varrovox at Plex, Audiobookshelf, or Calibre folders without copying files. It indexes in place,
+                streams directly from disk, and suggests ebook-to-audiobook matches.
+              </p>
+            </article>
+
+            <article class="pillar">
+              <div class="pillar-head">
+                <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M4 15v-3a8 8 0 0 1 16 0v3" />
+                  <rect x="4" y="14" width="3.5" height="6" rx="1.5" />
+                  <rect x="16.5" y="14" width="3.5" height="6" rx="1.5" />
+                </svg>
+                <h3 class="pillar-title">Align human audiobooks</h3>
+              </div>
+              <p class="pillar-body">
+                Pair M4B, M4A, MP3, Opus, or FLAC audiobooks with matching EPUBs via local forced alignment for the same
+                sentence highlighting as synthesized books.
+              </p>
+            </article>
+
+            <article class="pillar">
+              <div class="pillar-head">
+                <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M6 10v4" />
+                  <path d="M12 5v14" />
+                  <path d="M18 8v8" />
+                </svg>
+                <h3 class="pillar-title">Synthesize locally with Kokoro-82M</h3>
+              </div>
+              <p class="pillar-body">
+                Runs on Apple Silicon MLX (~65&times; real time on an M4 Pro), CUDA, Intel Arc, MPS, or CPU. Start
+                listening to the current chapter while the rest renders in the background.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Features -->
+      <section class="section" id="capabilities">
+        <div class="container">
+          <div class="section-header">
+            <h2 class="section-title">Features</h2>
+          </div>
+
+          <div class="ledger">
+            <div class="ledger-item">
+              <h3 class="ledger-title">Pronunciation tools &amp; tap-to-fix</h3>
+              <p class="ledger-desc">
+                Catch unusual names and heteronyms (like lead/read) before rendering via dictionary and Wikipedia
+                lookups, or tap any word while reading to fix and re-render just that paragraph.
+              </p>
+            </div>
+
+            <div class="ledger-item">
+              <h3 class="ledger-title">Installable web app &amp; offline downloads</h3>
+              <p class="ledger-desc">
+                Read paginated or scrolled in Light, Sepia, or Dark mode, switch to listen-only playback with
+                lock-screen controls, save books offline, and export highlights as Markdown.
+              </p>
+            </div>
+
+            <div class="ledger-item">
+              <h3 class="ledger-title">Series, authors, collections &amp; genres</h3>
+              <p class="ledger-desc">
+                Ordered series, multi-author support, custom collections, genre filters, and metadata edits that rescans
+                won&rsquo;t overwrite.
+              </p>
+            </div>
+
+            <div class="ledger-item">
+              <h3 class="ledger-title">Open exports &amp; e-reader sync</h3>
+              <p class="ledger-desc">
+                Original files stay untouched on disk. Export M4B, MP3, or synced EPUB3 (Media Overlays) for Thorium and
+                Storyteller, or sync with OPDS, KOReader, and Kobo.
+              </p>
+            </div>
+
+            <div class="ledger-item">
+              <h3 class="ledger-title">Household accounts &amp; kids shelves</h3>
+              <p class="ledger-desc">
+                Sign family members in with Cloudflare Access or reverse-proxy headers. Each person gets private
+                progress, optional tag-filtered shelves (like kids-only), book requests, and a button to flag
+                mispronounced words.
+              </p>
+            </div>
+
+            <div class="ledger-item">
+              <h3 class="ledger-title">Remote render worker &amp; vv CLI</h3>
+              <p class="ledger-desc">
+                Offload chapter rendering from a low-power server to a faster Mac or GPU host with
+                <code>varrovox agent</code>, or automate library tasks with the <code>vv</code> CLI and read/write API
+                tokens.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- How It's Built -->
+      <section class="section" id="architecture">
+        <div class="container">
+          <div class="section-header">
+            <h2 class="section-title">How it&rsquo;s built</h2>
+            <p class="section-lead">
+              No external database, no telemetry, and no cloud accounts. One Go binary serves the app; Python starts
+              only while narration or alignment runs.
+            </p>
+          </div>
+
+          <ul class="arch-list">
+            <li class="arch-row">
+              <span class="arch-role">Always-on server</span>
+              <span class="arch-stack">Go &amp; SQLite</span>
+              <span class="arch-detail">
+                Single static binary (~25–40 MB idle RAM) handling streaming, library scans, background jobs that survive
+                restarts, and e-reader sync.
+              </span>
+            </li>
+            <li class="arch-row">
+              <span class="arch-role">Reader &amp; player</span>
+              <span class="arch-stack">Svelte 5 &amp; foliate-js</span>
+              <span class="arch-detail">
+                Embedded in the Go binary with a strict CSP blocking EPUB scripts, no external fonts or CDNs, and full
+                offline and LAN support.
+              </span>
+            </li>
+            <li class="arch-row">
+              <span class="arch-role">Audio worker</span>
+              <span class="arch-stack">Python &amp; Kokoro-82M</span>
+              <span class="arch-detail">
+                Starts on demand and unloads when idle, or lets a remote worker pull chapter jobs over HTTP when online.
+              </span>
+            </li>
+            <li class="arch-row">
+              <span class="arch-role">Storage</span>
+              <span class="arch-stack">Plain files on disk</span>
+              <span class="arch-detail">
+                One folder per book with <code>book.toml</code>, <code>script/</code>, <code>lexicon.toml</code>, and
+                <code>alignment.json</code>. Imports EPUB, AZW3, MOBI, FB2, DOCX, Markdown, HTML, RTF, and PDF, plus
+                Project Gutenberg.
+              </span>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- Quick Start -->
+      <section class="section" id="quick-start">
+        <div class="container">
+          <div class="section-header">
+            <h2 class="section-title">Quick start</h2>
+            <p class="section-lead">
+              Start the all-in-one container locally, or switch tabs for existing libraries, remote rendering, and the
+              CLI.
+            </p>
+          </div>
+
+          <div class="tabs-wrap">
+            <div class="tabs" role="tablist" aria-label="Setup options">
+              <button
+                type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-docker"
+                aria-selected="true"
+                aria-controls="panel-docker"
+              >
+                Docker Compose
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-external"
+                aria-selected="false"
+                aria-controls="panel-external"
+                tabindex="-1"
+              >
+                Existing libraries
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-agent"
+                aria-selected="false"
+                aria-controls="panel-agent"
+                tabindex="-1"
+              >
+                Remote worker
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-cli"
+                aria-selected="false"
+                aria-controls="panel-cli"
+                tabindex="-1"
+              >
+                vv CLI
+              </button>
+            </div>
+          </div>
+
+          <div class="code-panel" id="panel-docker" role="tabpanel" aria-labelledby="tab-docker">
+            <p class="code-note">
+              Clone the repo and start the all-in-one container, or add <code>--profile lean</code> for the Go-only
+              server without the local Python worker.
+            </p>
+            <div class="code-shell">
+              <div class="code-bar">
+                <span class="code-label">shell</span>
+                <button type="button" class="btn btn-ghost btn-compact copy-btn" data-copy-target="code-docker">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="9" y="9" width="11" height="11" rx="2" />
+                    <path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 3h9A1.5 1.5 0 0 1 14.5 4.5V6" />
+                  </svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre"><code id="code-docker">git clone https://github.com/varrovox/varrovox.git
+cd varrovox
+docker compose up --build
+# Open http://localhost:8080</code></pre>
+            </div>
+          </div>
+
+          <div class="code-panel" id="panel-external" role="tabpanel" aria-labelledby="tab-external" hidden>
+            <p class="code-note">
+              Mount existing Plex, Audiobookshelf, or Calibre folders read-only for zero-copy streaming and automatic
+              ebook-to-audiobook matching.
+            </p>
+            <div class="code-shell">
+              <div class="code-bar">
+                <span class="code-label">docker-compose.yml</span>
+                <button type="button" class="btn btn-ghost btn-compact copy-btn" data-copy-target="code-external">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="9" y="9" width="11" height="11" rx="2" />
+                    <path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 3h9A1.5 1.5 0 0 1 14.5 4.5V6" />
+                  </svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre"><code id="code-external">services:
+  varrovox:
+    environment:
+      VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
+      VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"
+    volumes:
+      - /path/to/books:/media/books:ro
+      - /path/to/audiobooks:/media/audiobooks:ro
+      - ./data:/data</code></pre>
+            </div>
+          </div>
+
+          <div class="code-panel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent" hidden>
+            <p class="code-note">
+              Keep the server running 24/7 on a NAS or mini-PC and let a faster Mac or GPU machine pull rendering jobs
+              when awake (<code>--ac-only</code> pauses on battery).
+            </p>
+            <div class="code-shell">
+              <div class="code-bar">
+                <span class="code-label">shell</span>
+                <button type="button" class="btn btn-ghost btn-compact copy-btn" data-copy-target="code-agent">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="9" y="9" width="11" height="11" rx="2" />
+                    <path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 3h9A1.5 1.5 0 0 1 14.5 4.5V6" />
+                  </svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre"><code id="code-agent">uv run varrovox agent \
+  --url http://your-server:8080 \
+  --token "$VARROVOX_WORKER_TOKEN" \
+  --ac-only</code></pre>
+            </div>
+          </div>
+
+          <div class="code-panel" id="panel-cli" role="tabpanel" aria-labelledby="tab-cli" hidden>
+            <p class="code-note">
+              Create a revocable <code>read</code> or <code>write</code> API token in
+              <strong>Manage &rarr; API tokens</strong>, then manage your library from your terminal, scripts, or coding
+              agents.
+            </p>
+            <div class="code-shell">
+              <div class="code-bar">
+                <span class="code-label">shell</span>
+                <button type="button" class="btn btn-ghost btn-compact copy-btn" data-copy-target="code-cli">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="9" y="9" width="11" height="11" rx="2" />
+                    <path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 3h9A1.5 1.5 0 0 1 14.5 4.5V6" />
+                  </svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="code-pre"><code id="code-cli">make install-cli
+vv config init --profile home --url https://books.example.com --token-stdin
+vv books list --needs-audio --fields slug,title,author
+vv audio prep some-book --wait
+vv audio render some-book --only 1 --priority --wait</code></pre>
+            </div>
+          </div>
+
+          <p class="copy-feedback" id="copy-feedback" aria-live="polite"></p>
+
+          <p class="requirements-note">
+            <strong>What you need:</strong> Docker (or Go 1.26+, Node 22+, Python 3.12, ffmpeg, and espeak-ng for source
+            builds). The first synthesis run downloads Kokoro-82M weights (~330 MB); CPU rendering works anywhere, and a
+            GPU or Apple Silicon Mac is much faster.
+          </p>
+
+          <div class="quickstart-foot">
+            <p class="quickstart-hint">
+              Intel Arc GPU Docker setup, Cloudflare Access auth, and full CLI docs are in the README.
+            </p>
+            <a
+              class="btn btn-primary"
+              href="https://github.com/varrovox/varrovox#readme"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Read the README on GitHub
+            </a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <span class="brand">
+            <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+              <path d="M 10.6 15.5 L 27.1 48.5" stroke="currentColor" stroke-width="7.6" stroke-linecap="round" />
+              <rect x="32.7" y="23.2" width="6.6" height="27.1" rx="3.3" fill="var(--color-ink-secondary)" />
+              <rect x="41.4" y="13.2" width="6.6" height="26.1" rx="3.3" fill="var(--color-ink-secondary)" />
+              <rect x="50.1" y="15.7" width="6.6" height="12.6" rx="3.3" fill="var(--color-ink-secondary)" />
+            </svg>
+            <span>Varrovox</span>
+          </span>
+          <p class="footer-note">GNU AGPL-3.0 &middot; Personal and household self-hosting &middot; DRM-free files only</p>
+        </div>
+
+        <nav class="footer-links" aria-label="Footer">
+          <a href="https://github.com/varrovox/varrovox" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/varrovox/varrovox/blob/main/docs/roadmap.md" target="_blank" rel="noopener noreferrer">Roadmap</a>
+          <a href="https://github.com/varrovox/varrovox/blob/main/DESIGN.md" target="_blank" rel="noopener noreferrer">Design system</a>
+          <a href="https://github.com/varrovox/varrovox/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
+        </nav>
+      </div>
+    </footer>
+
+    <script src="app.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,669 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/library"
+)
+
+var (
+	uploadSessionIDRe = regexp.MustCompile(`^sess-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	allowedAudioExts = map[string]bool{
+		".m4b": true, ".m4a": true, ".mp3": true, ".opus": true, ".flac": true,
+		".ogg": true, ".oga": true, ".wav": true, ".aac": true, ".wma": true,
+	}
+	allowedCoverExts = map[string]bool{
+		".jpg": true, ".jpeg": true, ".png": true, ".webp": true,
+	}
+)
+
+func (s *Server) uploadSessionDir(id string) (string, error) {
+	if !uploadSessionIDRe.MatchString(id) {
+		return "", fmt.Errorf("invalid upload_id %q", id)
+	}
+	return filepath.Join(s.Cfg.CacheDir, "uploads", id), nil
+}
+
+func sanitizeUploadFilename(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, "\x00/\\") {
+		return "", fmt.Errorf("invalid filename %q", raw)
+	}
+	base := filepath.Base(raw)
+	if base == "" || base == "." || base == ".." || strings.HasPrefix(base, ".") {
+		return "", fmt.Errorf("invalid filename %q", raw)
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	if !library.IsUploadEbookExt(base) && !allowedAudioExts[ext] && !allowedCoverExts[ext] {
+		return "", fmt.Errorf("unsupported file type %q", ext)
+	}
+	return base, nil
+}
+
+func dirTotalBytes(dir string) int64 {
+	var total int64
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+func scanUploadSession(dir string) (epubs []string, audios []string, err error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		ext := strings.ToLower(filepath.Ext(e.Name()))
+		if library.IsUploadEbookExt(e.Name()) {
+			epubs = append(epubs, full)
+		} else if allowedAudioExts[ext] {
+			audios = append(audios, full)
+		}
+	}
+	sort.Slice(epubs, func(i, j int) bool {
+		ri, rj := library.EbookFormatRank(epubs[i]), library.EbookFormatRank(epubs[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return epubs[i] < epubs[j]
+	})
+	sort.Strings(audios)
+	return epubs, audios, nil
+}
+
+func (s *Server) handleUploadInit(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	id := "sess-" + uuid.NewString()
+	dir, err := s.uploadSessionDir(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"upload_id":       id,
+		"max_chunk_bytes": maxChunkBytes,
+	})
+}
+
+func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	dir, err := s.uploadSessionDir(id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("upload session not found"))
+		return
+	}
+
+	safeName, err := sanitizeUploadFilename(r.URL.Query().Get("filename"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var offset int64
+	if rawOff := strings.TrimSpace(r.URL.Query().Get("offset")); rawOff != "" {
+		parsed, err := strconv.ParseInt(rawOff, 10, 64)
+		if err != nil || parsed < 0 || parsed > maxSessionBytes {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid chunk offset"))
+			return
+		}
+		offset = parsed
+	}
+	if dirTotalBytes(dir) > maxSessionBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("upload session exceeds maximum size"))
+		return
+	}
+
+	dstPath := filepath.Join(dir, safeName)
+	flags := os.O_CREATE | os.O_WRONLY
+	if offset == 0 {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(dstPath, flags, 0o644)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			_ = f.Close()
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	written, copyErr := io.Copy(f, r.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		status := http.StatusInternalServerError
+		var tooLarge *http.MaxBytesError
+		if errors.As(copyErr, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeErr(w, status, fmt.Errorf("write upload chunk: %w", copyErr))
+		return
+	}
+	if closeErr != nil {
+		writeErr(w, http.StatusInternalServerError, closeErr)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"filename": safeName,
+		"offset":   offset,
+		"written":  written,
+	})
+}
+
+func (s *Server) handleUploadDelete(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	dir, err := s.uploadSessionDir(id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	_ = os.RemoveAll(dir)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func inferSourceTitle(explicitTitle, sourceTitle string, epubs, audios []string) string {
+	if t := strings.TrimSpace(explicitTitle); t != "" {
+		return t
+	}
+	if t := strings.TrimSpace(sourceTitle); t != "" {
+		return t
+	}
+	stripExt := func(p string) string {
+		base := filepath.Base(p)
+		return strings.TrimSpace(strings.TrimSuffix(base, filepath.Ext(base)))
+	}
+	if len(epubs) > 0 {
+		if t := stripExt(epubs[0]); t != "" {
+			return t
+		}
+	}
+	if len(audios) == 1 {
+		return stripExt(audios[0])
+	}
+	if len(audios) > 1 {
+		first := stripExt(audios[0])
+		if first != "" {
+			return fmt.Sprintf("%s (+%d files)", first, len(audios)-1)
+		}
+		return fmt.Sprintf("%d audio files", len(audios))
+	}
+	return ""
+}
+
+// handleImportAudio finalizes a chunked upload session into either:
+//   - a standalone audio-only book (`import_audio` job) when only audio files were uploaded
+//   - a paired synced book (`align` job) when both an `.epub` and audio files were uploaded
+//   - a regular EPUB extract (`extract` job) when only an `.epub` was uploaded
+func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var req struct {
+		UploadID    string `json:"upload_id"`
+		Slug        string `json:"slug"`
+		Title       string `json:"title"`
+		SourceTitle string `json:"source_title"`
+		Author      string `json:"author"`
+		Narrator    string `json:"narrator"`
+		Force       bool   `json:"force"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Slug != "" {
+		if err := library.ValidateSlug(req.Slug); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	dir, err := s.uploadSessionDir(strings.TrimSpace(req.UploadID))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	epubs, audios, err := scanUploadSession(dir)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("upload session not found"))
+		return
+	}
+	if len(epubs) == 0 && len(audios) == 0 {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("no supported EPUB or audio files found in upload session"))
+		return
+	}
+	srcTitle := inferSourceTitle(req.Title, req.SourceTitle, epubs, audios)
+
+	// Both EPUB + audio uploaded -> 1-step paired extract & forced alignment
+	if len(epubs) > 0 && len(audios) > 0 {
+		params := map[string]any{
+			"epub":        epubs[0],
+			"audio":       []string{dir},
+			"slug":        req.Slug,
+			"narrator":    strings.TrimSpace(req.Narrator),
+			"force":       req.Force,
+			"cleanup_dir": dir,
+		}
+		if srcTitle != "" {
+			params["source_title"] = srcTitle
+		}
+		job, err := s.Jobs.Enqueue(req.Slug, "align", params)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, job)
+		return
+	}
+
+	// Only audio files -> standalone audio-only book import
+	if len(audios) > 0 {
+		params := map[string]any{
+			"audio":       []string{dir},
+			"slug":        req.Slug,
+			"title":       strings.TrimSpace(req.Title),
+			"author":      strings.TrimSpace(req.Author),
+			"narrator":    strings.TrimSpace(req.Narrator),
+			"force":       req.Force,
+			"cleanup_dir": dir,
+		}
+		if srcTitle != "" {
+			params["source_title"] = srcTitle
+		}
+		job, err := s.Jobs.Enqueue(req.Slug, "import_audio", params)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, job)
+		return
+	}
+
+	// Only ebook uploaded through the unified chunked uploader -> normal extract
+	params := map[string]any{
+		"epub":        epubs[0],
+		"slug":        req.Slug,
+		"force":       req.Force,
+		"cleanup_dir": dir,
+	}
+	if srcTitle != "" {
+		params["source_title"] = srcTitle
+	}
+	job, err := s.Jobs.Enqueue(req.Slug, "extract", params)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+// handleStartAlign pairs an uploaded audiobook onto an existing EPUB book OR attaches an uploaded EPUB
+// onto an existing audio-only book, enqueueing a background `align` job.
+func (s *Server) handleStartAlign(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	slug := r.PathValue("slug")
+	if err := library.ValidateSlug(slug); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var req alignRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+
+	s.importMu.Lock()
+	defer s.importMu.Unlock()
+
+	job, status, err := s.enqueueAlignLocked(slug, req)
+	if err != nil {
+		writeErr(w, status, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+type alignRequest struct {
+	UploadID string `json:"upload_id"`
+	Narrator string `json:"narrator"`
+	Force    bool   `json:"force"`
+	UseCache *bool  `json:"use_cache"`
+}
+
+type bulkAlignRequest struct {
+	Slugs    []string `json:"slugs"`
+	AllReady bool     `json:"all_ready"`
+	Force    bool     `json:"force"`
+	UseCache *bool    `json:"use_cache"`
+}
+
+type bulkAlignError struct {
+	Slug  string `json:"slug"`
+	Error string `json:"error"`
+}
+
+func isBookReadyToSync(b db.BookRow) bool {
+	return b.HasEPUB && b.HasExternalAudio && !b.HasAlignment && !b.Missing && !b.Hidden
+}
+
+// handleBulkAlign enqueues background forced-alignment jobs for either an explicit list
+// of book slugs or all Ready-to-sync books (`all_ready: true`). Books that are already
+// synced (unless `force: true`), already have an active job, or are not eligible are
+// counted and skipped rather than aborting the batch.
+func (s *Server) handleBulkAlign(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var req bulkAlignRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
+		return
+	}
+	if len(req.Slugs) == 0 && !req.AllReady {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide slugs or set all_ready=true"))
+		return
+	}
+
+	var targets []string
+	seen := make(map[string]bool)
+	if len(req.Slugs) > 0 {
+		for _, raw := range req.Slugs {
+			sl := strings.TrimSpace(raw)
+			if sl == "" {
+				continue
+			}
+			if err := library.ValidateSlug(sl); err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid slug %q: %w", sl, err))
+				return
+			}
+			if !seen[sl] {
+				seen[sl] = true
+				targets = append(targets, sl)
+			}
+		}
+		if len(targets) == 0 {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("no valid slugs provided"))
+			return
+		}
+	}
+
+	s.importMu.Lock()
+	defer s.importMu.Unlock()
+
+	if len(targets) == 0 && req.AllReady {
+		allBooks, err := s.DB.ListBooks()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		for _, b := range allBooks {
+			if isBookReadyToSync(b) && !seen[b.Slug] {
+				seen[b.Slug] = true
+				targets = append(targets, b.Slug)
+			}
+		}
+	}
+
+	queuedJobs := make([]db.JobRow, 0, len(targets))
+	errList := make([]bulkAlignError, 0)
+	alreadyActive := 0
+	alreadySynced := 0
+	skipped := 0
+
+	for _, sl := range targets {
+		b, err := s.DB.GetBook(sl)
+		if err != nil {
+			errList = append(errList, bulkAlignError{Slug: sl, Error: err.Error()})
+			continue
+		}
+		if b == nil || b.Missing || b.Hidden {
+			skipped++
+			continue
+		}
+		if !req.Force && b.HasAlignment {
+			alreadySynced++
+			continue
+		}
+		hasAlignableAudio := b.HasExternalAudio || s.hasLocalSourceAudio(sl) || (req.Force && b.AudioSource == "imported")
+		if !b.HasEPUB || !hasAlignableAudio {
+			skipped++
+			continue
+		}
+		if kind := s.hasActiveWorkOnSlug(sl); kind != "" {
+			alreadyActive++
+			continue
+		}
+		job, _, enqErr := s.enqueueAlignLocked(sl, alignRequest{
+			Force:    req.Force,
+			UseCache: req.UseCache,
+		})
+		if enqErr != nil {
+			errList = append(errList, bulkAlignError{Slug: sl, Error: enqErr.Error()})
+			continue
+		}
+		if job != nil {
+			queuedJobs = append(queuedJobs, *job)
+		}
+	}
+
+	status := http.StatusOK
+	if len(queuedJobs) > 0 {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, map[string]any{
+		"ok":             true,
+		"queued":         len(queuedJobs),
+		"already_active": alreadyActive,
+		"already_synced": alreadySynced,
+		"skipped":        skipped,
+		"jobs":           queuedJobs,
+		"errors":         errList,
+	})
+}
+
+func (s *Server) enqueueAlignLocked(slug string, req alignRequest) (*db.JobRow, int, error) {
+	if kind := s.hasActiveWorkOnSlug(slug); kind != "" {
+		return nil, http.StatusConflict, fmt.Errorf("wait for active %s job on %s to finish first", kind, slug)
+	}
+	row, err := s.DB.GetBook(slug)
+	if err != nil || row == nil {
+		row, err = s.Lib.SyncBook(slug)
+		if err != nil || row == nil {
+			return nil, http.StatusNotFound, fmt.Errorf("book %q not found", slug)
+		}
+	}
+
+	params := map[string]any{
+		"book":     slug,
+		"narrator": strings.TrimSpace(req.Narrator),
+		"force":    req.Force,
+	}
+	if req.UseCache != nil {
+		params["use_cache"] = *req.UseCache
+	}
+
+	if strings.TrimSpace(req.UploadID) != "" {
+		dir, err := s.uploadSessionDir(strings.TrimSpace(req.UploadID))
+		if err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+		epubs, audios, err := scanUploadSession(dir)
+		if err != nil {
+			return nil, http.StatusNotFound, fmt.Errorf("upload session not found")
+		}
+		if len(epubs) == 0 && len(audios) == 0 {
+			return nil, http.StatusBadRequest, fmt.Errorf("no supported EPUB or audio files found in upload session")
+		}
+		if len(epubs) > 0 {
+			params["epub"] = epubs[0]
+		}
+		if len(audios) > 0 {
+			params["audio"] = []string{dir}
+		}
+		params["cleanup_dir"] = dir
+	} else {
+		bookDir, err := s.Lib.BookDir(slug)
+		if err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+		srcAudioDir := filepath.Join(bookDir, "source_audio")
+		outAudioDir := filepath.Join(bookDir, "out", "audio")
+		if st, err := os.Stat(srcAudioDir); err == nil && st.IsDir() {
+			params["audio"] = []string{srcAudioDir}
+		} else if extTracks, tErr := s.DB.ListBookAudioTracks(slug); tErr == nil && len(extTracks) > 0 {
+			var validPaths []string
+			var trackIDs []string
+			for _, tr := range extTracks {
+				if ok, _ := s.Lib.IsPathInsideEnabledRoot(tr.SourcePath); ok {
+					validPaths = append(validPaths, tr.SourcePath)
+					trackIDs = append(trackIDs, tr.TrackID)
+				}
+			}
+			if len(validPaths) != len(extTracks) {
+				return nil, http.StatusConflict, fmt.Errorf("%d of %d external audiobook track(s) are currently unavailable (volume may be offline)", len(extTracks)-len(validPaths), len(extTracks))
+			}
+			params["audio"] = validPaths
+			params["track_ids"] = trackIDs
+			params["zero_copy"] = true
+		} else if row.AudioSource == "imported" && row.HasEPUB {
+			if entries, err := os.ReadDir(outAudioDir); err == nil && len(entries) > 0 {
+				// In-place re-align against existing imported chapter audio (staged safely by pair_and_align)
+				params["in_place"] = true
+			} else {
+				return nil, http.StatusBadRequest, fmt.Errorf("upload an audiobook or EPUB to align")
+			}
+		} else {
+			return nil, http.StatusBadRequest, fmt.Errorf("upload an audiobook or EPUB to align")
+		}
+	}
+
+	// If aligning onto an unextracted external ebook, supply its resolved mount path directly (without copying original.epub).
+	if row.HasEPUB && !row.EpubExtracted {
+		if _, hasEPUBUpload := params["epub"]; !hasEPUBUpload {
+			epubPath, epErr := s.Lib.ResolveSourceEbook(slug)
+			if epErr != nil || epubPath == "" {
+				return nil, http.StatusNotFound, fmt.Errorf("external ebook source unavailable")
+			}
+			params["epub"] = epubPath
+			params["slug"] = slug
+			params["copy_epub"] = false
+			delete(params, "book")
+		}
+	}
+	// If pairing an uploaded EPUB onto an external audio-only book (no books/<slug>/book.toml yet), supply its tracks + slug directly (zero-copy).
+	if !row.HasEPUB && row.Origin == "external" {
+		if _, hasAudio := params["audio"]; !hasAudio {
+			extTracks, tErr := s.DB.ListBookAudioTracks(slug)
+			if tErr != nil || len(extTracks) == 0 {
+				return nil, http.StatusNotFound, fmt.Errorf("no external audiobook tracks found for %q", slug)
+			}
+			var validPaths []string
+			var trackIDs []string
+			for _, tr := range extTracks {
+				if ok, _ := s.Lib.IsPathInsideEnabledRoot(tr.SourcePath); ok {
+					validPaths = append(validPaths, tr.SourcePath)
+					trackIDs = append(trackIDs, tr.TrackID)
+				}
+			}
+			if len(validPaths) != len(extTracks) {
+				return nil, http.StatusConflict, fmt.Errorf("%d of %d external audiobook track(s) are currently unavailable (volume may be offline)", len(extTracks)-len(validPaths), len(extTracks))
+			}
+			params["audio"] = validPaths
+			params["track_ids"] = trackIDs
+			params["zero_copy"] = true
+			params["slug"] = slug
+			delete(params, "book")
+		}
+	}
+
+	if !row.HasEPUB {
+		if _, hasEPUBUpload := params["epub"]; !hasEPUBUpload {
+			return nil, http.StatusBadRequest, fmt.Errorf("this is an audio-only book; upload a matching ebook file (%s) to align it", library.SupportedUploadEbookHint)
+		}
+	} else {
+		_, hasAudioUpload := params["audio"]
+		_, inPlace := params["in_place"]
+		if !hasAudioUpload && !inPlace {
+			return nil, http.StatusBadRequest, fmt.Errorf("upload audiobook file(s) to align with this EPUB")
+		}
+	}
+
+	job, err := s.Jobs.Enqueue(slug, "align", params)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	return job, http.StatusAccepted, nil
+}
+
+// handleRevertToTTS removes an imported audiobook from an EPUB-backed book and restores Kokoro TTS mode.
+func (s *Server) handleRevertToTTS(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	slug := r.PathValue("slug")
+	if err := library.ValidateSlug(slug); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if kind := s.hasActiveWorkOnSlug(slug); kind != "" {
+		writeErr(w, http.StatusConflict, fmt.Errorf("wait for or cancel the active %s job for this book first", kind))
+		return
+	}
+	if s.Jobs != nil {
+		s.Jobs.CancelRepublishTimer(slug)
+	}
+	detail, err := s.Lib.RevertBookToTTS(slug)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, http.StatusNotFound, fmt.Errorf("book %q not found", slug))
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.Hub.Publish("library_updated", map[string]string{"slug": slug})
+	writeJSON(w, http.StatusOK, detail)
+}

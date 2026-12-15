@@ -1,0 +1,177 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/varrovox/varrovox/server/internal/api"
+	"github.com/varrovox/varrovox/server/internal/config"
+	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/jobs"
+	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/prep"
+	"github.com/varrovox/varrovox/server/internal/scanner"
+	"github.com/varrovox/varrovox/server/internal/watch"
+	"github.com/varrovox/varrovox/server/internal/worker"
+)
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func main() {
+	cfg := config.Load()
+	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address")
+	flag.StringVar(&cfg.BooksDir, "books", cfg.BooksDir, "Books directory")
+	flag.StringVar(&cfg.LexiconsDir, "lexicons", cfg.LexiconsDir, "Shared lexicons directory")
+	flag.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database path")
+	flag.StringVar(&cfg.WatchDir, "watch", cfg.WatchDir, "Optional inbound EPUB watch folder")
+	flag.Parse()
+
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("invalid configuration: %v", err)
+	}
+	if cfg.AuthMode == "none" && !isLoopbackAddr(cfg.Addr) {
+		log.Printf("[varrovox-server] WARNING: auth is disabled (VARROVOX_AUTH_MODE=none) and %s is not loopback-only: every client that can reach this port is admin.", cfg.Addr)
+	}
+
+	database, err := db.Open(cfg.DBPath)
+	if err != nil {
+		log.Fatalf("open db: %v", err)
+	}
+	defer database.Close()
+
+	lib := &library.Service{
+		BooksDir:     cfg.BooksDir,
+		LexiconsDir:  cfg.LexiconsDir,
+		CacheDir:     cfg.CacheDir,
+		ExportM4BDir: cfg.ExportM4BDir,
+		DB:           database,
+	}
+	if err := lib.SyncAll(); err != nil {
+		log.Printf("initial library sync warning: %v", err)
+	}
+	books, _ := database.ListBooks()
+	log.Printf("[varrovox-server] indexed %d book(s) from %s", len(books), cfg.BooksDir)
+
+	hub := jobs.NewHub()
+	localWorker := worker.NewLocalWorker(cfg.PythonBin, cfg.RootDir, cfg.BooksDir, cfg.LexiconsDir, cfg.CacheDir, cfg.WorkerIdleTimeout)
+	var w worker.ConversionWorker = localWorker
+	if cfg.WorkerToken != "" {
+		broker := worker.NewRemoteBroker(cfg.BooksDir, cfg.LexiconsDir, cfg.WorkerLeaseTimeout)
+		broker.SetStartupGrace(worker.DefaultStartupGrace)
+		broker.SetOnWorkersChanged(func(ws []worker.RemoteWorkerInfo) {
+			hub.Publish("workers_updated", map[string]any{"workers": ws})
+		})
+		w = worker.NewHybridWorker(localWorker, broker)
+	}
+	defer w.Close()
+
+	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database, Worker: w}
+	jm := jobs.NewManager(database, lib, w, prepSvc, hub)
+	jm.AutoPublishM4BDefault = cfg.AutoPublishM4B
+	jm.ProbeM4BSlug = func(ctx context.Context, path string) (string, error) {
+		tr, err := scanner.ProbeAudioFile(ctx, path)
+		if err != nil || tr == nil {
+			return "", err
+		}
+		return scanner.ExtractVarrovoxSlugTag(tr.Tags), nil
+	}
+	jm.OnExport = func(slug string, artifacts map[string]string) {
+		dir, err := lib.BookDir(slug)
+		if err != nil {
+			return
+		}
+		if m4b, ok := artifacts["m4b"]; ok && cfg.ExportM4BDir != "" {
+			if dst, err := watch.ExportArtifact(m4b, filepath.Join(dir, "out", "m4b"), cfg.ExportM4BDir); err == nil {
+				log.Printf("[export] copied M4B -> %s", dst)
+			} else {
+				log.Printf("[export] M4B export failed for %s: %v", slug, err)
+			}
+		}
+		if ra, ok := artifacts["readaloud"]; ok && cfg.ExportReadaloudDir != "" {
+			if dst, err := watch.ExportArtifact(ra, filepath.Join(dir, "out", "readaloud"), cfg.ExportReadaloudDir); err == nil {
+				log.Printf("[export] copied Readaloud EPUB -> %s", dst)
+			} else {
+				log.Printf("[export] Readaloud export failed for %s: %v", slug, err)
+			}
+		}
+	}
+	defer jm.Close()
+
+	watcher := watch.NewWatcher(cfg.WatchDir, database, jm)
+	watcher.Start()
+	defer watcher.Close()
+
+	libScanner := scanner.NewService(database, cfg.BooksDir, cfg.CacheDir, hub, cfg.LibraryScanInterval)
+	libScanner.IsSlugBusy = func(slug string) bool {
+		kind, err := database.ActiveJobKindForSlug(slug)
+		return err == nil && kind != ""
+	}
+	if err := libScanner.SeedEnvRoots(cfg.LibraryEbookDirs, cfg.LibraryAudiobookDirs, cfg.LibraryDirs, cfg.AutoPublishM4B, cfg.ExportM4BDir != ""); err != nil {
+		log.Printf("[scanner] seed env library roots warning: %v", err)
+	}
+	libScanner.Start()
+	defer libScanner.Close()
+
+	srv := api.New(cfg, database, lib, w, jm, prepSvc, hub)
+	srv.SetScanner(libScanner)
+	srv.Discover.StartBackgroundSync()
+	defer srv.Discover.Close()
+	httpSrv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	go func() {
+		displayAddr := cfg.Addr
+		if len(displayAddr) > 0 && displayAddr[0] == ':' {
+			displayAddr = "localhost" + displayAddr
+		}
+		prepMode := prepSvc.Provider()
+		if prepMode == "" {
+			prepMode = "off"
+		}
+		remoteMode := "off"
+		if cfg.WorkerToken != "" {
+			remoteMode = "enabled"
+		}
+		log.Printf("[varrovox-server] listening on http://%s (auth=%s, prep=%s, remote_worker=%s, idle worker timeout=%s)", displayAddr, cfg.AuthMode, prepMode, remoteMode, cfg.WorkerIdleTimeout)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+	log.Printf("[varrovox-server] shutting down gracefully (pausing active jobs for resume)...")
+	watcher.Close()
+	libScanner.Close()
+	srv.Discover.Close()
+	jm.BeginShutdown()
+	hub.Close()
+	jm.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(ctx)
+	_ = w.Close()
+}

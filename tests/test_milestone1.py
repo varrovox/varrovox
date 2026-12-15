@@ -1,0 +1,566 @@
+"""Milestone 1 automated verification suite for Varrovox."""
+from __future__ import annotations
+
+import io
+import json
+import posixpath
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.parse
+import zipfile
+from collections import Counter
+from contextlib import redirect_stderr
+from pathlib import Path
+
+from lxml import etree
+
+from varrovox.book import BOOKS, Book
+from varrovox.epub import Epub, _dedup_toc, book_slug, extract
+from varrovox.phonemes import ipa_to_misaki, restress, validate_misaki
+from varrovox.readaloud import fmt_smil_time, package_readaloud
+from varrovox.render import render
+from varrovox.scan import scan
+from varrovox.segment import find_body, parse_xhtml, segment_xhtml, split_sentences
+from varrovox.text import Lexicon, parse_script, parse_script_blocks
+
+ROOT = Path(__file__).resolve().parents[1]
+EBOOKS = ROOT / "ebooks"
+
+NS = {
+    "c": "urn:oasis:names:tc:opendocument:xmlns:container",
+    "opf": "http://www.idpf.org/2007/opf",
+    "smil": "http://www.w3.org/ns/SMIL",
+    "epub": "http://www.idpf.org/2007/ops",
+}
+
+
+def parse_smil_ms(clock: str) -> int:
+    h, m, rest = clock.split(":")
+    s, ms = rest.split(".")
+    return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms)
+
+
+def assert_valid_readaloud_epub(tc: unittest.TestCase, epub_path: Path, min_smil_files: int = 1):
+    """Strict structural & EPUB3 Media Overlays validator (Thorium / Readium / Storyteller invariants)."""
+    tc.assertTrue(epub_path.exists(), f"Missing Readaloud EPUB: {epub_path}")
+    with zipfile.ZipFile(epub_path) as z:
+        infos = z.infolist()
+        tc.assertEqual(infos[0].filename, "mimetype")
+        tc.assertEqual(infos[0].compress_type, zipfile.ZIP_STORED)
+        tc.assertEqual(z.read("mimetype"), b"application/epub+zip")
+        names = set(z.namelist())
+
+        container = etree.fromstring(z.read("META-INF/container.xml"))
+        opf_path = container.find(".//c:rootfile", NS).get("full-path")
+        opf_base = posixpath.dirname(opf_path)
+        opf = etree.fromstring(z.read(opf_path))
+        tc.assertEqual(opf.get("version"), "3.0")
+
+        mods = opf.findall(".//opf:metadata/opf:meta[@property='dcterms:modified']", NS)
+        tc.assertEqual(len(mods), 1)
+        ac = opf.findall(".//opf:metadata/opf:meta[@property='media:active-class']", NS)
+        tc.assertEqual(len(ac), 1)
+        tc.assertEqual(ac[0].text, "-epub-media-overlay-active")
+
+        manifest = {}
+        nav_hrefs = []
+        for item in opf.findall(".//opf:manifest/opf:item", NS):
+            iid = item.get("id")
+            href = posixpath.normpath(posixpath.join(opf_base, urllib.parse.unquote(item.get("href"))))
+            tc.assertIn(href, names, f"Manifest file missing from zip: {href}")
+            props = item.get("properties", "").split()
+            manifest[iid] = (href, item.get("media-type"), props, item.get("media-overlay"))
+            if "nav" in props:
+                nav_hrefs.append(href)
+            if item.get("media-type") == "audio/mp4":
+                tc.assertEqual(z.getinfo(href).compress_type, zipfile.ZIP_STORED, f"Audio must be ZIP_STORED: {href}")
+
+        tc.assertEqual(len(nav_hrefs), 1, f"Expected exactly 1 EPUB3 nav item, got {nav_hrefs}")
+        nav_doc = etree.fromstring(z.read(nav_hrefs[0]), parser=etree.XMLParser(recover=False))
+        # Verify EPUB3 nav <ol><li> direct <a> child rule (no <span> wrapping <a> inside <nav>)
+        for nav_el in nav_doc.iter():
+            if isinstance(nav_el.tag, str) and nav_el.tag.endswith("}nav"):
+                for li in nav_el.iter():
+                    if isinstance(li.tag, str) and li.tag.endswith("}li"):
+                        for ch in li:
+                            if isinstance(ch.tag, str) and ch.tag.endswith("}span") and ch.get("id", "").startswith("p"):
+                                tc.fail(f"Nav <li> was wrongly wrapped with sentence <span> in {nav_hrefs[0]}")
+
+        xhtml_ids: dict[str, set[str]] = {}
+        for iid, (href, mt, props, mo) in manifest.items():
+            if mt == "application/xhtml+xml":
+                doc = etree.fromstring(z.read(href), parser=etree.XMLParser(recover=False))
+                ids = [el.get("id") for el in doc.iter() if el.get("id")]
+                dups = [k for k, v in Counter(ids).items() if v > 1]
+                tc.assertEqual(dups, [], f"Duplicate IDs in {href}: {dups[:5]}")
+                xhtml_ids[href] = set(ids)
+
+        dur_metas = {
+            m.get("refines"): m.text
+            for m in opf.findall(".//opf:metadata/opf:meta[@property='media:duration']", NS)
+        }
+        smil_count = 0
+        total_smil_ms = 0
+        for iid, (href, mt, props, mo) in manifest.items():
+            if not mo:
+                continue
+            smil_count += 1
+            tc.assertIn(mo, manifest)
+            smil_href, smil_mt, _, _ = manifest[mo]
+            tc.assertEqual(smil_mt, "application/smil+xml")
+            smil_doc = etree.fromstring(z.read(smil_href), parser=etree.XMLParser(recover=False))
+            pars = smil_doc.findall(".//smil:par", NS)
+            tc.assertGreater(len(pars), 0)
+            smil_ms = 0
+            prev_end = None
+            prev_audio = None
+            for par in pars:
+                t_src = par.find("smil:text", NS).get("src")
+                t_file, frag = t_src.split("#", 1)
+                t_abs = posixpath.normpath(posixpath.join(posixpath.dirname(smil_href), urllib.parse.unquote(t_file)))
+                tc.assertIn(t_abs, xhtml_ids, f"SMIL targets missing XHTML {t_abs}")
+                tc.assertIn(frag, xhtml_ids[t_abs], f"SMIL targets missing fragment {t_abs}#{frag}")
+                a_el = par.find("smil:audio", NS)
+                a_abs = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(smil_href), urllib.parse.unquote(a_el.get("src")))
+                )
+                tc.assertIn(a_abs, names, f"SMIL targets missing audio {a_abs}")
+                b_ms = parse_smil_ms(a_el.get("clipBegin"))
+                e_ms = parse_smil_ms(a_el.get("clipEnd"))
+                tc.assertLess(b_ms, e_ms)
+                if prev_audio == a_abs and prev_end is not None:
+                    tc.assertEqual(b_ms, prev_end, f"Non-contiguous SMIL gap in {smil_href}: {prev_end} != {b_ms}")
+                prev_end, prev_audio = e_ms, a_abs
+                smil_ms += (e_ms - b_ms)
+            tc.assertIn(f"#{mo}", dur_metas)
+            tc.assertEqual(parse_smil_ms(dur_metas[f"#{mo}"]), smil_ms)
+            total_smil_ms += smil_ms
+
+        tc.assertGreaterEqual(smil_count, min_smil_files)
+        tc.assertIn(None, dur_metas)
+        tc.assertEqual(parse_smil_ms(dur_metas[None]), total_smil_ms)
+
+
+class TestPhonemesAndLexicon(unittest.TestCase):
+    def test_ipa_to_misaki_uk_and_us(self):
+        # ASCII g -> IPA ɡ, stress moves before vowel
+        self.assertEqual(ipa_to_misaki("/ˈnɪkləs/", "b"), "nˈɪkləs")
+        self.assertEqual(ipa_to_misaki("ˈgaɪbəgə", "b"), "ɡˈIbəɡə")
+        self.assertEqual(ipa_to_misaki("ˈgaɪbɜːrgər", "a"), "ɡˈIbɜɹɡəɹ")
+        # Affricates, diphthongs, dialect vowels, length stripping for US
+        self.assertEqual(ipa_to_misaki("tʃeɪndʒ", "b"), "ʧAnʤ")
+        self.assertEqual(ipa_to_misaki("ˈspɑːtiˌeɪts", "b"), "spˈɑːtiˌAts")
+        self.assertEqual(ipa_to_misaki("ˈhoʊk", "a"), "hˈOk")
+        self.assertEqual(ipa_to_misaki("ˈhəʊk", "b"), "hˈQk")
+        self.assertEqual(ipa_to_misaki("ˈkæt", "b"), "kˈat")
+        self.assertEqual(ipa_to_misaki("ˈkæt", "a"), "kˈæt")
+        self.assertEqual(validate_misaki(ipa_to_misaki("ˈgaɪbəgə", "b"), "b"), [])
+        self.assertEqual(validate_misaki(ipa_to_misaki("ˈgaɪbɜːrgər", "a"), "a"), [])
+
+    def test_validate_catches_bad_chars(self):
+        # ASCII g is missing from KModel.vocab and Misaki vocabs
+        self.assertIn("g", validate_misaki("gˈIbəgə", "b"))
+        # UK length mark and Q are invalid in US
+        self.assertIn("ː", validate_misaki("pˈɔːdɹɪɡ", "a"))
+        self.assertIn("Q", validate_misaki("hˈQk", "a"))
+
+    def test_restress_safe_without_vowels(self):
+        self.assertEqual(restress("ˈʃʃ"), "ˈʃʃ")
+        self.assertEqual(restress("ˈspɑːt"), "spˈɑːt")
+
+    def test_lexicon_dialect_resolution_and_existing_files(self):
+        # Existing repository lexicons must validate cleanly for UK ('b')
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            lex = Lexicon(
+                [ROOT / "lexicons/english.toml", ROOT / "lexicons/golf.toml", ROOT / "lexicons/greek.toml"],
+                "b",
+            )
+        self.assertEqual(buf.getvalue(), "", f"Unexpected warnings on existing lexicons: {buf.getvalue()}")
+        self.assertGreater(len(lex.entries), 200)
+
+        # Test dialect-keyed ipa, ph, respell priority
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "custom.toml"
+            p.write_text(
+                """
+[Geiberger]
+ipa = { b = "ˈgaɪbəgə", a = "ˈgaɪbɜːrgər" }
+respell = "GUY-ber-ger"
+
+[FallbackOnly]
+respell = "FAWL-bak"
+""",
+                encoding="utf-8",
+            )
+            lex_b = Lexicon([p], "b")
+            lex_a = Lexicon([p], "a")
+            self.assertEqual(lex_b.apply("Al Geiberger won."), "Al [Geiberger](/ɡˈIbəɡə/) won.")
+            self.assertEqual(lex_a.apply("Al Geiberger won."), "Al [Geiberger](/ɡˈIbɜɹɡəɹ/) won.")
+            self.assertEqual(lex_b.apply("FallbackOnly works."), "FAWL-bak works.")
+
+
+class TestSegmentation(unittest.TestCase):
+    def test_sentence_splitter_edge_cases(self):
+        cases = [
+            ("Dr. Bob Rotella met Mr. Nicklaus at St. Andrews. They talked golf.", 2),
+            ("Plutarch wrote in c. 120 AD (cf. Hdt. 1.5 and pp. 12–15). Prior to that, little is known.", 2),
+            ("J. K. Rowling and John F. Kennedy were cited. Nor did I. He left early.", 3),
+            ('“Wait!” he said. “Let’s go.” He walked away.', 3),
+            ("I blew a three-footer… hmm, maybe left. Next hole was easier.", 2),
+            ("He shot 3.14 strokes gained on the U.S. Tour. Great round!", 2),
+            ("1. First rule of putting. 2. Second rule.", 2),
+        ]
+        for text, expected in cases:
+            spans = split_sentences(text)
+            sents = [text[a:b] for a, b in spans]
+            self.assertEqual(len(sents), expected, f"Expected {expected} sentences for {text!r}, got {sents}")
+
+    def test_dom_wrapping_preserves_markup_and_unique_ids(self):
+        raw = b"""<span style="color:black"><?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>Test</title></head>
+<body>
+  <nav epub:type="toc"><ol><li><a href="ch1.xhtml">Chapter 1</a></li></ol></nav>
+  <p><a id="page_2"/><span id="outer" class="tx">First sentence in <em>italics</em>.<sup><a href="fn.xhtml#n1">1</a></sup> Second sentence has 2<sup>nd</sup> place and 10<sup>6</sup> meters.</span></p>
+</body>
+</html>"""
+        tagged, blocks = segment_xhtml(raw, 3, "OEBPS/ch1.xhtml")
+        root = etree.fromstring(tagged, parser=etree.XMLParser(recover=False))
+        # No duplicate IDs (outer id must appear once, page_2 once)
+        ids = [el.get("id") for el in root.iter() if el.get("id")]
+        self.assertEqual(len(ids), len(set(ids)), f"Duplicate IDs: {ids}")
+        self.assertIn("page_2", ids)
+        self.assertIn("outer", ids)
+        # Nav must be untouched
+        nav_li = root.xpath(".//*[local-name()='nav']//*[local-name()='li']")[0]
+        self.assertTrue(nav_li[0].tag.endswith("}a"))
+        # Two spoken sentences, footnote `1` stripped, `2nd` and `106` preserved
+        segs = [s for b in blocks for s in b.segments]
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0].id, "p003-s0001")
+        self.assertEqual(segs[0].spoken_text, "First sentence in *italics*.")
+        self.assertEqual(segs[1].id, "p003-s0002")
+        self.assertIn("2nd", segs[1].spoken_text)
+        self.assertIn("106", segs[1].spoken_text)
+        # Zero display text loss (footnote `1` still present in display XHTML)
+        self.assertEqual(
+            "".join(find_body(parse_xhtml(raw)).itertext()).split(),
+            "".join(find_body(root).itertext()).split(),
+        )
+
+    def test_chapter_div_wrapper_not_collapsed_into_single_block(self):
+        """Regression test for lxml ephemeral _Element proxy GC causing container <div>s
+        (like Project Gutenberg's <div class="chapter">) to be misclassified as leaf blocks."""
+        paras = "\n".join(
+            f'<p>Paragraph {i} first sentence. Paragraph {i} <em id="em-{i}">second</em> sentence.</p>'
+            for i in range(1, 201)
+        )
+        raw = f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>PART ONE</title></head>
+<body>
+  <div class="chapter" id="pgepubid00003">
+    <h2><a id="chap01"/>PART ONE</h2>
+    <h3 id="pgepubid00004">Chapter 1</h3>
+    {paras}
+  </div>
+</body>
+</html>""".encode("utf-8")
+
+        tagged, blocks = segment_xhtml(raw, 2, "OEBPS/ch1.xhtml")
+        root = etree.fromstring(tagged, parser=etree.XMLParser(recover=False))
+
+        # 2 headings + 200 paragraphs = 202 distinct blocks (never collapsed into 1 div block)
+        self.assertEqual(len(blocks), 202)
+        self.assertEqual(blocks[0].kind, "heading")
+        self.assertEqual(blocks[1].kind, "heading")
+        self.assertTrue(all(b.kind == "para" for b in blocks[2:]))
+
+        # Sentence spans must sit strictly inside leaf blocks, never wrapping <p> or <h*>
+        block_tags = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "div"}
+        for span in root.xpath(".//*[local-name()='span' and starts-with(@id, 'p002-s')]"):
+            for child in span.iterdescendants():
+                if isinstance(child.tag, str):
+                    self.assertNotIn(child.tag.rsplit("}", 1)[-1].lower(), block_tags)
+
+
+class TestScriptParsingAndLegacyCompat(unittest.TestCase):
+    def test_id_tagged_and_inline_override_parsing(self):
+        md = """<!-- source: ch04.xhtml -->
+
+# [p004-s0001] Chapter Four.
+# [p004-s0002] Your Putting Signature.
+
+[p004-s0003] [Putting](/pˈʌtɪŋ/) is the heart of the game.
+[p004-s0004] When you [read](/ɹˈiːd/) a green, stay calm.
+
+---
+
+# Dedication.
+
+> [p004-s0005] Caption text.
+"""
+        blocks = parse_script_blocks(md)
+        self.assertEqual([b.kind for b in blocks], ["heading", "para", "section", "heading", "para"])
+        self.assertEqual([(l.seg_id, l.text) for l in blocks[0].lines], [
+            ("p004-s0001", "Chapter Four."),
+            ("p004-s0002", "Your Putting Signature."),
+        ])
+        self.assertEqual(blocks[1].lines[0].seg_id, "p004-s0003")
+        self.assertTrue(blocks[1].lines[0].text.startswith("[Putting](/pˈʌtɪŋ/)"))
+        self.assertIsNone(blocks[3].lines[0].seg_id)
+        self.assertEqual(blocks[3].lines[0].text, "Dedication.")
+
+    def test_legacy_untagged_script_and_book_compat(self):
+        md = "# Foreword.\n\n[Putting](/pˈʌtɪŋ/) starts here.\nSecond wrapped line.\n"
+        blocks = parse_script_blocks(md)
+        self.assertEqual(len(blocks), 2)
+        self.assertIsNone(blocks[1].lines[0].seg_id)
+        self.assertEqual(blocks[1].lines[0].text, "[Putting](/pˈʌtɪŋ/) starts here. Second wrapped line.")
+        # Legacy API parse_script still returns (kind, text)
+        self.assertEqual(parse_script(md)[0], ("heading", "Foreword."))
+
+        legacy_dir = BOOKS / "unconscious-putting"
+        if legacy_dir.exists():
+            b = Book.load("unconscious-putting")
+            self.assertEqual(b.pause("sentence"), 0.0)
+            with self.assertRaises(SystemExit) as cm:
+                package_readaloud(b)
+            self.assertIn("Re-extract", str(cm.exception))
+
+    def test_clean_strips_scholarly_bracket_section_and_footnote_numbers(self):
+        from varrovox.text import clean
+
+        self.assertEqual(clean("[1] According to learned Persians."), "According to learned Persians.")
+        self.assertEqual(clean("[113] ‘He sailed to Egypt.’[12]"), "‘He sailed to Egypt.’")
+        self.assertEqual(clean("They arrived in Argos.[4]"), "They arrived in Argos.")
+        # Never strip Misaki inline overrides or code-style array indices
+        self.assertEqual(clean("[Putting](/pˈʌtɪŋ/) starts here."), "[Putting](/pˈʌtɪŋ/) starts here.")
+        self.assertEqual(clean("Read arr[0] from memory."), "Read arr[0] from memory.")
+
+    def test_toml_str_escapes_del_control_char(self):
+        import tomllib
+        from varrovox.epub import toml_str
+
+        raw = "Yet Malachy\x7f-- exasperating\x00and\x1fbeguiling"
+        encoded = f"description = {toml_str(raw)}\n"
+        self.assertNotIn("\x7f", encoded)
+        parsed = tomllib.loads(encoded)
+        self.assertEqual(parsed["description"], raw)
+
+
+class TestUntrustedEpubPaths(unittest.TestCase):
+    """EPUBs are untrusted input: manifest hrefs and titles become on-disk paths."""
+
+    def _write_epub(self, path: Path, title: str, extra_item: str = "", extra_ref: str = "", extra_files: dict | None = None):
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+            z.writestr("OEBPS/content.opf", f"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title><dc:language>en</dc:language></metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="ch1.html" media-type="application/xhtml+xml"/>
+    {extra_item}
+  </manifest>
+  <spine toc="ncx"><itemref idref="ch1"/>{extra_ref}</spine>
+</package>""")
+            z.writestr("OEBPS/toc.ncx", """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap><navPoint id="n1" playOrder="1"><navLabel><text>One</text></navLabel><content src="ch1.html"/></navPoint></navMap>
+</ncx>""")
+            page = '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello there.</p></body></html>'
+            z.writestr("OEBPS/ch1.html", page)
+            for name, data in (extra_files or {}).items():
+                z.writestr(name, data)
+
+    def test_manifest_href_cannot_escape_book_dir(self):
+        import varrovox.epub as epub_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            books = tmp / "books"
+            books.mkdir()
+            abs_target = tmp / "abs-evil.xhtml"
+            epub_path = tmp / "evil.epub"
+            page = '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Pwned.</p></body></html>'
+            self._write_epub(
+                epub_path, "Evil Book",
+                extra_item=f'<item id="up" href="../../../../up-evil.xhtml" media-type="application/xhtml+xml"/>'
+                           f'<item id="abs" href="{abs_target}" media-type="application/xhtml+xml"/>',
+                extra_ref='<itemref idref="up"/><itemref idref="abs"/>',
+                extra_files={"../../../up-evil.xhtml": page, str(abs_target): page},
+            )
+            self.assertEqual([posixpath.basename(h) for h in Epub(epub_path).spine], ["ch1.html"])
+            orig = epub_mod.BOOKS
+            epub_mod.BOOKS = books
+            try:
+                book_dir = extract(epub_path, slug="evil", force=True)
+            finally:
+                epub_mod.BOOKS = orig
+            self.assertTrue((book_dir / "xhtml" / "OEBPS" / "ch1.html").exists())
+            outside = [p for p in tmp.rglob("*evil.xhtml")]
+            self.assertEqual(outside, [], f"extract wrote outside the book dir: {outside}")
+
+    def test_non_ascii_title_and_bad_slug_never_target_books_root(self):
+        import varrovox.epub as epub_mod
+
+        for title in ("三体", "Конец игры", "!!!"):
+            self.assertRegex(book_slug(title), r"^book-[0-9a-f]{10}$")
+        self.assertEqual(book_slug("Tiny Test Book"), "tiny-test-book")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            books = tmp / "books"
+            (books / "xhtml").mkdir(parents=True)  # would be rmtree'd if the slug were empty
+            epub_path = tmp / "cjk.epub"
+            self._write_epub(epub_path, "三体")
+            orig = epub_mod.BOOKS
+            epub_mod.BOOKS = books
+            try:
+                book_dir = extract(epub_path, force=True)
+                self.assertEqual(book_dir.parent, books)
+                self.assertTrue((books / "xhtml").is_dir())
+                for bad in ("../escape", "a/b", ".."):
+                    with self.assertRaises(ValueError):
+                        extract(epub_path, slug=bad, force=True)
+            finally:
+                epub_mod.BOOKS = orig
+            self.assertFalse((tmp / "escape").exists())
+
+
+class TestRealEpubEndToEnd(unittest.TestCase):
+    def test_epub2_multi_spine_and_epub3_readaloud_builds(self):
+        # 1. EPUB 2 with multi-spine chapter (Unconscious Putting: ch 1 Foreword + ch 3 Intro spanning 2 spine files)
+        up_epub = EBOOKS / "Unconscious Putting (Stockton, Dave).epub"
+        if up_epub.exists():
+            slug = "_test-m1-up"
+            try:
+                extract(up_epub, slug=slug, force=True)
+                book = Book.load(slug)
+                self.assertTrue(book.original_epub.exists())
+                self.assertTrue(book.segments_path.exists())
+                # Inject a fake unknown ID to confirm scan.json flags it, then restore
+                ch1_path = book.script(book.chapters[0])
+                orig_ch1 = ch1_path.read_text(encoding="utf-8")
+                ch1_path.write_text(orig_ch1 + "\n[p999-s9999] Bogus line.\n", encoding="utf-8")
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    scan(book)
+                sdata = json.loads(book.scan_json_path.read_text(encoding="utf-8"))
+                self.assertTrue(any(x["id"] == "p999-s9999" for x in sdata["id_issues"]))
+                ch1_path.write_text(orig_ch1, encoding="utf-8")
+
+                # Render ch 1 (Foreword) & ch 3 (multi-spine Introduction) via CLI --json to test pure NDJSON stdout
+                proc = subprocess.run(
+                    [sys.executable, "-m", "varrovox.cli", "build", slug, "--only", "1,3", "--readaloud", "--json"],
+                    cwd=ROOT, capture_output=True, text=True, check=True,
+                )
+                events = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+                self.assertTrue(any(e["event"] == "render_done" for e in events))
+                pkg_ev = next(e for e in events if e["event"] == "package_done" and e["format"] == "readaloud")
+                assert_valid_readaloud_epub(self, Path(pkg_ev["path"]), min_smil_files=3)
+            finally:
+                shutil.rmtree(BOOKS / slug, ignore_errors=True)
+
+        # 2. Native EPUB 3.0 (Why We Get Sick — flattened Parts TOC, existing nav.xhtml, footnotes)
+        wwgs_epub = next(EBOOKS.glob("Why We Get Sick*.epub"), None)
+        if wwgs_epub:
+            slug = "_test-m1-wwgs"
+            try:
+                extract(wwgs_epub, slug=slug, force=True)
+                book = Book.load(slug)
+                self.assertGreater(len(book.chapters), 20, "EPUB3 Parts should be flattened into chapters")
+                self.assertEqual(book.meta["isbn"], "9781950665174")
+                render(book, only={1, 2})
+                ra_path = package_readaloud(book)
+                assert_valid_readaloud_epub(self, ra_path, min_smil_files=2)
+            finally:
+                shutil.rmtree(BOOKS / slug, ignore_errors=True)
+
+
+class TestSyntheticFullPipeline(unittest.TestCase):
+    """Fast self-contained test exercising extract -> scan -> render -> package (M4B + MP3 + Readaloud)."""
+
+    def test_full_m4b_mp3_readaloud_pipeline(self):
+        slug = "_test-m1-synth"
+        with tempfile.TemporaryDirectory() as tmp:
+            epub_path = Path(tmp) / "tiny.epub"
+            with zipfile.ZipFile(epub_path, "w") as z:
+                z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+                z.writestr("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Tiny Test Book</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:isbn:978-0-123456-78-9</dc:identifier>
+    <dc:date>2024</dc:date>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="Chapter%201.html" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="Chapter%202.html" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>""")
+                z.writestr("OEBPS/toc.ncx", """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="n1" playOrder="1"><navLabel><text>Chapter 1: Start</text></navLabel><content src="Chapter%201.html"/></navPoint>
+    <navPoint id="n2" playOrder="2"><navLabel><text>Chapter 2: Finish</text></navLabel><content src="Chapter%202.html"/></navPoint>
+  </navMap>
+</ncx>""")
+                z.writestr("OEBPS/Chapter 1.html", """<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch 1</title></head><body>
+  <h1>Chapter 1</h1>
+  <p>Good putting&nbsp;comes from the mind.<sup><a href="#fn1">1</a></sup> Jack Nicklaus agreed.</p>
+  <p>Skip this line in narration.</p>
+</body></html>""")
+                z.writestr("OEBPS/Chapter 2.html", """<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch 2</title></head><body>
+  <h1>Chapter 2</h1>
+  <p>When you read a putt, trust your line. Then stroke it smoothly.</p>
+</body></html>""")
+
+            try:
+                extract(epub_path, slug=slug, force=True)
+                book = Book.load(slug)
+                self.assertEqual(book.meta["isbn"], "9780123456789")
+                # Edit ch 1: add spoken-only intro, drop the "Skip this line" sentence
+                ch1_p = book.script(book.chapters[0])
+                lines = [ln for ln in ch1_p.read_text(encoding="utf-8").splitlines() if "Skip this line" not in ln]
+                ch1_p.write_text("# Spoken Intro.\n\n" + "\n".join(lines) + "\n", encoding="utf-8")
+
+                # Build all three formats (M4B + MP3 + Readaloud EPUB3) with --json
+                proc = subprocess.run(
+                    [sys.executable, "-m", "varrovox.cli", "build", slug, "--mp3", "--readaloud", "--json"],
+                    cwd=ROOT, capture_output=True, text=True, check=True,
+                )
+                events = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+                formats = {e["format"]: Path(e["path"]) for e in events if e["event"] == "package_done"}
+                self.assertEqual(set(formats), {"m4b", "mp3", "readaloud"})
+                self.assertTrue(formats["m4b"].exists() and formats["m4b"].stat().st_size > 1000)
+                self.assertEqual(len(list(formats["mp3"].glob("*.mp3"))), 2)
+                assert_valid_readaloud_epub(self, formats["readaloud"], min_smil_files=2)
+            finally:
+                shutil.rmtree(BOOKS / slug, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

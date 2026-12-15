@@ -1,0 +1,26 @@
+[project]
+name = "varrovox"
+version = "0.1.0"
+description = "Varrovox: self-hosted EPUB & synced audiobook library, narration studio, and Readaloud EPUB3 publisher"
+license = { text = "AGPL-3.0-only" }
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "kokoro>=0.9",
+    "soundfile",
+    "beautifulsoup4",
+    "lxml",
+    "pillow>=10.0",
+    "mobi>=0.4",
+    "python-docx>=1.1",
+    "markdown-it-py>=3.0",
+    "striprtf>=0.0.29",
+    "pdfminer.six>=20240706",
+    "pypdfium2>=4.30",
+]
+
+[project.scripts]
+varrovox = "varrovox.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

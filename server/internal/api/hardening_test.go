@@ -1,0 +1,389 @@
+package api_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/varrovox/varrovox/server/internal/db"
+)
+
+func TestSecurityHeadersBodyCapAndImportSlug(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	// EPUB script is only blocked by CSP: script-src must allow 'self' and nothing else.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	csp := rec.Header().Get("Content-Security-Policy")
+	var scriptSrc string
+	for _, d := range strings.Split(csp, ";") {
+		if d = strings.TrimSpace(d); strings.HasPrefix(d, "script-src ") {
+			scriptSrc = d
+		}
+	}
+	if scriptSrc != "script-src 'self'" {
+		t.Fatalf("script-src must be exactly 'self', got %q (full CSP: %q)", scriptSrc, csp)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing X-Content-Type-Options: nosniff")
+	}
+
+	// JSON bodies are capped, so a reader cannot post an arbitrarily large annotation.
+	huge := `{"kind":"note","note":"` + strings.Repeat("a", 9<<20) + `"}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/demo-book/annotations", strings.NewReader(huge)))
+	if rec.Code < 400 || rec.Code >= 500 {
+		t.Fatalf("expected 4xx for oversized JSON body, got %d", rec.Code)
+	}
+
+	// Import slug is validated before it reaches the worker (which builds a path from it).
+	for _, slug := range []string{"../../escape", "a/b", ".."} {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("slug", slug)
+		fw, _ := mw.CreateFormFile("file", "book.epub")
+		_, _ = fw.Write([]byte("not really an epub"))
+		_ = mw.Close()
+		req := httptest.NewRequest("POST", "/api/books/import", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("slug %q: expected 400, got %d: %s", slug, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestCrossOriginProtectionBlocksCSRF(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	req := httptest.NewRequest("POST", "/api/books/demo-book/annotations", strings.NewReader(`{"kind":"bookmark","chapter_file":"01-ch1.md","sentence_id":"p001-s0002"}`))
+	req.Host = "varrovox.com"
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.Header.Set("Origin", "https://evil.example")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site POST, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Same-origin POST succeeds.
+	okReq := httptest.NewRequest("POST", "/api/books/demo-book/annotations", strings.NewReader(`{"kind":"bookmark","chapter_file":"01-ch1.md","sentence_id":"p001-s0002"}`))
+	okReq.Host = "varrovox.com"
+	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	okReq.Header.Set("Origin", "https://varrovox.com")
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for same-origin POST, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+}
+
+func TestCreateAnnotationReturnsTimestampsAndColor(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/demo-book/annotations",
+		strings.NewReader(`{"kind":"highlight","chapter_file":"01-ch1.md","sentence_id":"p001-s0002","quote_text":"Stay calm."}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var row db.AnnotationRow
+	if err := json.Unmarshal(rec.Body.Bytes(), &row); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if row.CreatedAt == "" || row.UpdatedAt == "" {
+		t.Fatalf("expected non-empty created_at and updated_at, got %+v", row)
+	}
+	if row.Color != "amber" {
+		t.Fatalf("expected default color=amber, got %q", row.Color)
+	}
+}
+
+func TestSayForwardsUnsavedOverride(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	payload := `{
+		"text": "Adeimantus spoke.",
+		"override": {
+			"word": "Adeimantus",
+			"ipa": {"b": "ˌadɪmˈantəs"},
+			"case": true
+		}
+	}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/demo-book/say", strings.NewReader(payload)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /say, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	fw, ok := srv.Worker.(*fakeWorker)
+	if !ok {
+		t.Fatal("expected *fakeWorker")
+	}
+	fw.mu.Lock()
+	got := fw.lastSay
+	fw.mu.Unlock()
+	if got.Override == nil {
+		t.Fatal("expected override to be forwarded to worker.Say")
+	}
+	if got.Override.Word != "Adeimantus" || got.Override.IPA["b"] != "ˌadɪmˈantəs" || !got.Override.Case {
+		t.Fatalf("unexpected override forwarded: %+v", got.Override)
+	}
+}
+
+func TestDeleteBookAndMP3ZipExport(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Seed exported MP3 chapter files for demo-book.
+	dir, err := srv.Lib.BookDir("demo-book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp3Dir := filepath.Join(dir, "out", "mp3", "Author", "Demo (2024)")
+	if err := os.MkdirAll(mp3Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(mp3Dir, "01-Chapter-1.mp3"), []byte("ID3fake-mp3-ch1"), 0o644)
+	_ = os.WriteFile(filepath.Join(mp3Dir, "02-Chapter-2.mp3"), []byte("ID3fake-mp3-ch2"), 0o644)
+
+	// 1. Download MP3 export returns a valid zip containing both MP3 files.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/demo-book/exports/mp3", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /exports/mp3: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/zip") {
+		t.Fatalf("expected application/zip Content-Type, got %q", ct)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatalf("invalid zip returned: %v", err)
+	}
+	if len(zr.File) != 2 || zr.File[0].Name != "01-Chapter-1.mp3" || zr.File[1].Name != "02-Chapter-2.mp3" {
+		t.Fatalf("unexpected zip entries: %+v", zr.File)
+	}
+
+	// 2. Delete book removes both the directory on disk and the DB row.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("DELETE", "/api/books/demo-book", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/books/demo-book: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected book dir %s to be deleted, stat err=%v", dir, err)
+	}
+	if row, _ := srv.DB.GetBook("demo-book"); row != nil {
+		t.Fatalf("expected DB row to be deleted, got %+v", row)
+	}
+}
+
+func TestLazyEPUBEndpointsSecurityAndGzip(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Replace demo-book's original.epub with a realistic container + OPF + NCX + chapter + JPEG.
+	dir, err := srv.Lib.BookDir("demo-book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var epubBuf bytes.Buffer
+	zw := zip.NewWriter(&epubBuf)
+	add := func(name string, method uint16, data []byte) {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: method})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("mimetype", zip.Store, []byte("application/epub+zip"))
+	add("META-INF/container.xml", zip.Deflate, []byte(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`))
+	add("OPS/book.opf", zip.Deflate, []byte(`<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="pic" href="images/photo.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="ch1"/></spine>
+</package>`))
+	add("OPS/toc.ncx", zip.Deflate, []byte(`<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap/></ncx>`))
+	add("OPS/ch1.xhtml", zip.Deflate, []byte(`<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Original</p></body></html>`))
+	fakeJPG := bytes.Repeat([]byte{0xff, 0xd8, 0xff, 0xe0, 0x12, 0x34, 0x56, 0x78}, 256)
+	add("OPS/images/photo.jpg", zip.Store, fakeJPG)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "original.epub"), epubBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "xhtml", "OPS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	largeXHTML := `<html xmlns="http://www.w3.org/1999/xhtml"><body><p><span id="p001-s0001">` +
+		strings.Repeat("Segmented sentence text for compression test. ", 60) + `</span></p></body></html>`
+	if err := os.WriteFile(filepath.Join(dir, "xhtml", "OPS", "ch1.xhtml"), []byte(largeXHTML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(dir, "out", "segmented.epub"))
+
+	// 1. Manifest returns sizes + inlined bootstrap XMLs (container, OPF, NCX) without inlining chapters/images.
+	req := httptest.NewRequest("GET", "/api/books/demo-book/epub/manifest", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET epub/manifest: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var manifestRaw []byte
+	if rec.Header().Get("Content-Encoding") == "gzip" {
+		gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("gunzip manifest: %v", err)
+		}
+		manifestRaw, err = io.ReadAll(gr)
+		gr.Close()
+		if err != nil {
+			t.Fatalf("read gunzipped manifest: %v", err)
+		}
+	} else {
+		manifestRaw = rec.Body.Bytes()
+	}
+	var manifest struct {
+		Version string            `json:"version"`
+		Sizes   map[string]uint64 `json:"sizes"`
+		Inline  map[string]string `json:"inline"`
+	}
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if manifest.Version == "" {
+		t.Fatal("expected non-empty manifest version")
+	}
+	for _, want := range []string{"META-INF/container.xml", "OPS/book.opf", "OPS/toc.ncx"} {
+		if manifest.Inline[want] == "" {
+			t.Fatalf("expected %q to be inlined in manifest", want)
+		}
+	}
+	if _, ok := manifest.Inline["OPS/ch1.xhtml"]; ok {
+		t.Fatal("chapter XHTML should be fetched lazily, not inlined in manifest")
+	}
+	if _, ok := manifest.Inline["OPS/images/photo.jpg"]; ok {
+		t.Fatal("images should not be inlined in manifest")
+	}
+	if manifest.Sizes["OPS/ch1.xhtml"] != uint64(len(largeXHTML)) {
+		t.Fatalf("unexpected chapter size in manifest: got %d want %d", manifest.Sizes["OPS/ch1.xhtml"], len(largeXHTML))
+	}
+
+	// 2. Fetching segmented XHTML sets sandbox CSP, octet-stream, immutable cache (matching v), and gzip.
+	fileURL := "/api/books/demo-book/epub/file?path=" + url.QueryEscape("OPS/ch1.xhtml") + "&v=" + url.QueryEscape(manifest.Version)
+	req = httptest.NewRequest("GET", fileURL, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET epub/file ch1.xhtml: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("expected application/octet-stream, got %q", ct)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("expected sandbox CSP on raw epub entry, got %q", csp)
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("expected immutable Cache-Control when v matches, got %q", cc)
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip encoding for large XHTML entry, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gunzip epub/file: %v", err)
+	}
+	unzipped, err := io.ReadAll(gr)
+	gr.Close()
+	if err != nil || !strings.Contains(string(unzipped), `id="p001-s0001"`) {
+		t.Fatalf("expected segmented XHTML content, err=%v body=%q", err, string(unzipped))
+	}
+
+	// 3. Stale/missing version falls back to private, no-cache; JPEG images are NOT gzipped.
+	jpgURL := "/api/books/demo-book/epub/file?path=" + url.QueryEscape("OPS/images/photo.jpg")
+	req = httptest.NewRequest("GET", jpgURL, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET epub/file photo.jpg: expected 200, got %d", rec.Code)
+	}
+	if rec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("JPEG should not be gzipped, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("expected private, no-cache without matching v, got %q", cc)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), fakeJPG) {
+		t.Fatal("JPEG bytes mismatch")
+	}
+
+	// 4. Traversal and malformed entry paths are rejected with 400; absent entries return 404.
+	for _, bad := range []string{"", "../book.toml", "OPS/../../etc/passwd", "/OPS/ch1.xhtml", `OPS\ch1.xhtml`} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/demo-book/epub/file?path="+url.QueryEscape(bad), nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("path %q: expected 400, got %d", bad, rec.Code)
+		}
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/demo-book/epub/file?path=OPS/does-not-exist.xml", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing entry: expected 404, got %d", rec.Code)
+	}
+
+	// 5. Alignment endpoint gzips large JSON responses when requested.
+	bigAlign := `{"version":1,"sample_rate":24000,"voice":"bm_lewis","lang":"b","speed":1.0,"chapters":[{"index":1,"title":"Ch 1","file":"01-ch1.md","stem":"01-ch1","audio":"audio/01-ch1.m4a","duration_ms":5000,"segments":[` +
+		strings.TrimSuffix(strings.Repeat(`{"id":"p001-s0001","kind":"para","start_ms":0,"end_ms":1000},`, 40), ",") + `]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "out", "alignment.json"), []byte(bigAlign), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest("GET", "/api/books/demo-book/alignment", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected 200 gzipped alignment, got code=%d enc=%q", rec.Code, rec.Header().Get("Content-Encoding"))
+	}
+	gr, err = gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gunzip alignment: %v", err)
+	}
+	alignOut, err := io.ReadAll(gr)
+	gr.Close()
+	if err != nil || string(alignOut) != bigAlign {
+		t.Fatalf("gunzipped alignment mismatch: err=%v len=%d want=%d", err, len(alignOut), len(bigAlign))
+	}
+}

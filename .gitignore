@@ -1,0 +1,37 @@
+# Local ebooks, extracted book text/scripts, rendered audio, and runtime DB
+ebooks/
+books/
+voices/
+cache/
+data/
+bin/
+
+# Python environment & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Frontend dependencies & compiled bundle assets (built via `make build`)
+web/node_modules/
+server/internal/api/dist/assets/
+
+# Generated media artifacts
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.m4b
+*.epub
+!site/assets/*.mp3
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/
+
+# Local machine, agent tooling & private deployment notes
+.claude/
+AGENTS.local.md

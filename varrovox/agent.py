@@ -1,0 +1,900 @@
+"""Outbound pull-based remote render worker daemon (`varrovox agent`).
+
+Connects outbound to a Varrovox server's `/worker/*` endpoints over LAN/Tailscale (or HTTPS),
+long-polls for single-chapter render leases, synthesizes chapters locally with a warm Kokoro
+`_ModelPool` (MPS/CUDA/XPU/CPU) and local phoneme cache, encodes compact 64 kbps mono AAC
+`.m4a` audio, and uploads audio + alignment metadata atomically back to the server.
+
+macOS ergonomics:
+- Runs `caffeinate -i` ONLY while actively processing a lease (normal sleep when idle).
+- Optional `--ac-only` guard pauses claiming while running on battery (`pmset -g batt`).
+- `--idle-timeout` releases Kokoro weights from unified memory / VRAM after inactivity.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import posixpath
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Callable
+
+import soundfile as sf
+
+from .book import Book, env_get
+from .render import _load_segment_index, encode_chapter_m4a, encode_pcm_to_m4a, render_chapter
+from .text import Lexicon
+from .tts import (
+    SR,
+    clear_device_cache,
+    detect_tts_device,
+    flush_tts_cache_writes,
+    maybe_prune_tts_cache_async,
+)
+from .worker import _ModelPool, format_exception
+
+MAX_BUNDLE_MEMBER_BYTES = 32 * 1024 * 1024
+MAX_BUNDLE_TOTAL_BYTES = 64 * 1024 * 1024
+_SAFE_ARC_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
+
+
+class BundleSecurityError(ValueError):
+    """Raised when a chapter bundle archive contains unsafe paths or non-regular members."""
+
+
+class LeaseCancelledError(Exception):
+    """Raised internally to unwind chapter synthesis promptly on server cancel or agent shutdown."""
+
+
+class AgentHTTPError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+        self.body = message
+
+
+def _log(msg: str):
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] [varrovox-agent] {msg}", file=sys.stderr, flush=True)
+
+
+def default_worker_id() -> str:
+    host = socket.gethostname().split(".")[0].lower()
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", host).strip("-")
+    return cleaned or "varrovox-agent"
+
+
+def default_worker_name() -> str:
+    host = socket.gethostname().split(".")[0].strip()
+    return host or "Varrovox Agent"
+
+
+def detect_capabilities(device: str | None = None) -> list[str]:
+    """Return advertised capabilities for `/worker/claim`, always including `'render'`."""
+    try:
+        dev = detect_tts_device(device)
+    except Exception:
+        dev = "cpu"
+    dev_key = dev.split(":", 1)[0].strip().lower() or "cpu"
+    if dev_key not in ("mlx", "mps", "cuda", "xpu", "cpu"):
+        dev_key = "cpu"
+    return [f"kokoro-{dev_key}", "render"]
+
+
+def is_on_ac_power(pmset_output: str | None = None) -> bool:
+    """Return True when connected to AC power (or on non-macOS / desktop hosts without a battery)."""
+    if pmset_output is None:
+        if sys.platform != "darwin":
+            return True
+        try:
+            r = subprocess.run(
+                ["pmset", "-g", "batt"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode != 0:
+                return True
+            pmset_output = r.stdout
+        except Exception:
+            return True
+    first_line = (pmset_output or "").splitlines()[0].lower() if pmset_output else ""
+    if "battery power" in first_line:
+        return False
+    if "ac power" in first_line:
+        return True
+    return True
+
+
+@contextlib.contextmanager
+def caffeinate_while_active(enabled: bool = True):
+    """Prevent macOS idle sleep strictly while executing inside the context block."""
+    proc = None
+    if enabled and sys.platform == "darwin":
+        caffeinate_bin = shutil.which("caffeinate")
+        if caffeinate_bin:
+            try:
+                proc = subprocess.Popen(
+                    [caffeinate_bin, "-i", "-w", str(os.getpid())],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                proc = None
+    try:
+        yield
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+
+
+def _validate_bundle_member_path(raw_name: str, is_dir: bool) -> str:
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+        raise BundleSecurityError(f"invalid archive path: {raw_name!r}")
+    if raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+        raise BundleSecurityError(f"absolute archive path rejected: {raw_name!r}")
+
+    stripped = raw_name.rstrip("/")
+    parts = [p for p in stripped.split("/") if p != ""]
+    if not parts:
+        raise BundleSecurityError(f"empty archive path: {raw_name!r}")
+    for p in parts:
+        if p in (".", ".."):
+            raise BundleSecurityError(f"path traversal rejected: {raw_name!r}")
+
+    norm = posixpath.normpath(stripped)
+    if norm.startswith("/") or norm in (".", "..") or norm.startswith("../"):
+        raise BundleSecurityError(f"unsafe normalized archive path: {raw_name!r}")
+
+    if is_dir:
+        if norm not in ("lexicons", "script"):
+            raise BundleSecurityError(f"disallowed directory in bundle: {raw_name!r}")
+        return norm
+
+    if norm in ("book.toml", "segments.json", "lexicon.toml"):
+        return norm
+    if len(parts) == 2 and parts[0] == "lexicons" and parts[1].endswith(".toml") and _SAFE_ARC_NAME_RE.match(parts[1]):
+        return norm
+    if len(parts) == 2 and parts[0] == "script" and _SAFE_ARC_NAME_RE.match(parts[1]):
+        return norm
+
+    raise BundleSecurityError(f"file outside allowed bundle layout: {raw_name!r}")
+
+
+def safe_extract_bundle(bundle_bytes: bytes, dest_dir: Path) -> list[str]:
+    """Safely extract a `.tar.gz` chapter bundle into `dest_dir`, rejecting tar-slip and symlinks."""
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    extracted: list[str] = []
+    total_bytes = 0
+
+    try:
+        tf = tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz")
+    except tarfile.TarError as exc:
+        raise BundleSecurityError(f"invalid tar.gz archive: {exc}") from exc
+
+    with tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise BundleSecurityError(f"non-regular archive member rejected: {member.name!r}")
+            if not (member.isfile() or member.isdir()):
+                raise BundleSecurityError(f"unsupported archive member type: {member.name!r}")
+
+            rel = _validate_bundle_member_path(member.name, is_dir=member.isdir())
+            target = (dest_root / rel).resolve()
+            try:
+                target.relative_to(dest_root)
+            except ValueError as exc:
+                raise BundleSecurityError(f"archive member escapes destination: {member.name!r}") from exc
+
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+
+            if member.size < 0 or member.size > MAX_BUNDLE_MEMBER_BYTES:
+                raise BundleSecurityError(f"archive member too large ({member.size} bytes): {member.name!r}")
+
+            src = tf.extractfile(member)
+            if src is None:
+                raise BundleSecurityError(f"unable to read archive member: {member.name!r}")
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            member_read = 0
+            with src, open(target, "wb") as out_f:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    member_read += len(chunk)
+                    total_bytes += len(chunk)
+                    if member_read > MAX_BUNDLE_MEMBER_BYTES or total_bytes > MAX_BUNDLE_TOTAL_BYTES:
+                        raise BundleSecurityError("bundle exceeds maximum extracted size")
+                    out_f.write(chunk)
+            extracted.append(rel)
+
+    return extracted
+
+
+def encode_multipart_formdata(meta: dict, m4a_path: Path) -> tuple[bytes, str]:
+    """Encode `meta` (JSON) and `audio` (binary `.m4a`) as `multipart/form-data`."""
+    boundary = f"----varrovox-{uuid.uuid4().hex}"
+    meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+    audio_bytes = m4a_path.read_bytes()
+    safe_filename = re.sub(r'[^A-Za-z0-9._-]', '_', m4a_path.name) or "chapter.m4a"
+
+    parts = [
+        f"--{boundary}\r\n".encode("ascii"),
+        b'Content-Disposition: form-data; name="meta"\r\n',
+        b"Content-Type: application/json; charset=utf-8\r\n\r\n",
+        meta_bytes,
+        b"\r\n",
+        f"--{boundary}\r\n".encode("ascii"),
+        f'Content-Disposition: form-data; name="audio"; filename="{safe_filename}"\r\n'.encode("ascii"),
+        b"Content-Type: audio/mp4\r\n\r\n",
+        audio_bytes,
+        b"\r\n",
+        f"--{boundary}--\r\n".encode("ascii"),
+    ]
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+class _MultipartFileStream(io.RawIOBase):
+    """Zero-copy streaming multipart/form-data reader for large `.m4a` chapter uploads."""
+
+    def __init__(self, meta: dict, m4a_path: Path):
+        self.boundary = f"----varrovox-{uuid.uuid4().hex}"
+        self.content_type = f"multipart/form-data; boundary={self.boundary}"
+        meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+        safe_filename = re.sub(r'[^A-Za-z0-9._-]', '_', m4a_path.name) or "chapter.m4a"
+        self._preamble = b"".join([
+            f"--{self.boundary}\r\n".encode("ascii"),
+            b'Content-Disposition: form-data; name="meta"\r\n',
+            b"Content-Type: application/json; charset=utf-8\r\n\r\n",
+            meta_bytes,
+            b"\r\n",
+            f"--{self.boundary}\r\n".encode("ascii"),
+            f'Content-Disposition: form-data; name="audio"; filename="{safe_filename}"\r\n'.encode("ascii"),
+            b"Content-Type: audio/mp4\r\n\r\n",
+        ])
+        self._epilogue = f"\r\n--{self.boundary}--\r\n".encode("ascii")
+        self._file = open(m4a_path, "rb")
+        self._file_size = m4a_path.stat().st_size
+        self.content_length = len(self._preamble) + self._file_size + len(self._epilogue)
+        self._stage = 0
+        self._offset = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks = []
+            while True:
+                blk = self.read(65536)
+                if not blk:
+                    break
+                chunks.append(blk)
+            return b"".join(chunks)
+        out = bytearray()
+        while len(out) < size and self._stage < 3:
+            need = size - len(out)
+            if self._stage == 0:
+                chunk = self._preamble[self._offset : self._offset + need]
+                out.extend(chunk)
+                self._offset += len(chunk)
+                if self._offset >= len(self._preamble):
+                    self._stage = 1
+                    self._offset = 0
+            elif self._stage == 1:
+                chunk = self._file.read(need)
+                if chunk:
+                    out.extend(chunk)
+                else:
+                    self._stage = 2
+                    self._offset = 0
+            elif self._stage == 2:
+                chunk = self._epilogue[self._offset : self._offset + need]
+                out.extend(chunk)
+                self._offset += len(chunk)
+                if self._offset >= len(self._epilogue):
+                    self._stage = 3
+        return bytes(out)
+
+    def readinto(self, b) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+    def close(self) -> None:
+        try:
+            self._file.close()
+        finally:
+            super().close()
+
+
+class AgentClient:
+    """Stdlib HTTP client for `/worker/*` endpoints with injectable opener for offline testing."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        worker_id: str,
+        opener: Callable[[urllib.request.Request, float], object] | None = None,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.worker_id = worker_id
+        self._custom_opener = opener is not None
+        self._opener = opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        h = {
+            "Authorization": f"Bearer {self.token}",
+            "X-Worker-Id": self.worker_id,
+            "User-Agent": "varrovox-agent/1.0",
+        }
+        if extra:
+            h.update(extra)
+        return h
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[int, bytes]:
+        if not path.startswith("/"):
+            raise ValueError(f"Expected server-relative path, got {path!r}")
+        url = self.base_url + path
+        req = urllib.request.Request(url, data=data, headers=self._headers(headers), method=method)
+        try:
+            with self._opener(req, timeout) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                body = resp.read()
+                return int(status), body
+        except urllib.error.HTTPError as exc:
+            body_text = ""
+            try:
+                body_text = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            raise AgentHTTPError(exc.code, body_text or str(exc.reason)) from exc
+
+    def claim(self, name: str, capabilities: list[str], wait_sec: int = 25) -> dict | None:
+        wait_clamped = max(1, min(30, int(wait_sec)))
+        payload = json.dumps({
+            "worker_id": self.worker_id,
+            "name": name,
+            "capabilities": capabilities,
+            "wait_sec": wait_clamped,
+        }).encode("utf-8")
+        status, body = self._request(
+            "POST",
+            "/worker/claim",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=float(wait_clamped + 15),
+        )
+        if status == 204 or not body:
+            return None
+        return json.loads(body.decode("utf-8"))
+
+    def download_bundle(self, bundle_url: str) -> bytes:
+        parsed = urllib.parse.urlparse(bundle_url)
+        if parsed.scheme or parsed.netloc:
+            raise BundleSecurityError(f"refusing cross-origin bundle_url: {bundle_url!r}")
+        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        status, body = self._request("GET", path, timeout=60.0)
+        if status != 200:
+            raise AgentHTTPError(status, "unexpected bundle status")
+        return body
+
+    def heartbeat(
+        self,
+        lease_id: str,
+        *,
+        event: str = "chapter_progress",
+        percent: float = 0.0,
+        title: str = "",
+        elapsed_s: float = 0.0,
+    ) -> bool:
+        """Send a lease heartbeat; returns False if the server cancelled/expired the lease."""
+        payload = json.dumps({
+            "event": event,
+            "percent": round(float(percent), 1),
+            "title": title,
+            "elapsed_s": round(float(elapsed_s), 2),
+        }).encode("utf-8")
+        try:
+            status, body = self._request(
+                "POST",
+                f"/worker/leases/{urllib.parse.quote(lease_id, safe='')}/heartbeat",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=15.0,
+            )
+        except AgentHTTPError as exc:
+            if exc.status in (404, 409):
+                return False
+            raise
+        if status != 200:
+            return False
+        data = json.loads(body.decode("utf-8")) if body else {}
+        return not bool(data.get("cancelled", False))
+
+    def upload_result(self, lease_id: str, meta: dict, m4a_path: Path) -> dict:
+        path = f"/worker/leases/{urllib.parse.quote(lease_id, safe='')}/result"
+        if self._custom_opener:
+            body, content_type = encode_multipart_formdata(meta, m4a_path)
+            status, resp_body = self._request(
+                "POST",
+                path,
+                data=body,
+                headers={"Content-Type": content_type},
+                timeout=300.0,
+            )
+        else:
+            with _MultipartFileStream(meta, m4a_path) as stream:
+                status, resp_body = self._request(
+                    "POST",
+                    path,
+                    data=stream,  # type: ignore[arg-type]
+                    headers={
+                        "Content-Type": stream.content_type,
+                        "Content-Length": str(stream.content_length),
+                    },
+                    timeout=300.0,
+                )
+        if status != 200:
+            raise AgentHTTPError(status, resp_body.decode("utf-8", errors="replace"))
+        return json.loads(resp_body.decode("utf-8")) if resp_body else {"ok": True}
+
+    def fail(self, lease_id: str, error: str, retryable: bool = True) -> None:
+        payload = json.dumps({"error": error[:1000], "retryable": bool(retryable)}).encode("utf-8")
+        try:
+            self._request(
+                "POST",
+                f"/worker/leases/{urllib.parse.quote(lease_id, safe='')}/fail",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=15.0,
+            )
+        except AgentHTTPError as exc:
+            if exc.status in (404, 409):
+                return
+            raise
+
+
+class _LeaseHeartbeat:
+    """Background heartbeat/progress reporter that surfaces server cancellation via `cancel_event`."""
+
+    def __init__(
+        self,
+        client: AgentClient,
+        lease_id: str,
+        title: str,
+        lease_ttl_sec: int,
+        cancel_event: threading.Event,
+        *,
+        progress_interval: float = 1.5,
+        keepalive_interval: float | None = None,
+    ):
+        self.client = client
+        self.lease_id = lease_id
+        self.title = title
+        self.cancel_event = cancel_event
+        self.progress_interval = max(0.1, progress_interval)
+        if keepalive_interval is not None:
+            self.keepalive_interval = max(0.1, keepalive_interval)
+        else:
+            self.keepalive_interval = max(1.0, min(15.0, float(lease_ttl_sec) / 3.0))
+
+        self._started_at = time.monotonic()
+        self._lock = threading.Lock()
+        self._percent = 0
+        self._dirty = False
+        self._last_sent = 0.0
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def send_start(self) -> bool:
+        ok = self.client.heartbeat(
+            self.lease_id,
+            event="chapter_start",
+            percent=0,
+            title=self.title,
+            elapsed_s=0.0,
+        )
+        self._last_sent = time.monotonic()
+        if not ok:
+            self.cancel_event.set()
+        return ok
+
+    def start(self):
+        self._thread = threading.Thread(target=self._loop, name=f"hb-{self.lease_id[:8]}", daemon=True)
+        self._thread.start()
+
+    def update_progress(self, percent: int):
+        pct = max(0, min(100, int(percent)))
+        with self._lock:
+            if pct > self._percent:
+                self._percent = pct
+                self._dirty = True
+                now = time.monotonic()
+                if now - self._last_sent >= self.progress_interval or pct == 100:
+                    self._wake.set()
+
+    def _loop(self):
+        while not self._stop.is_set() and not self.cancel_event.is_set():
+            now = time.monotonic()
+            with self._lock:
+                dirty = self._dirty
+                pct = self._percent
+            since_last = now - self._last_sent
+            if dirty and since_last >= self.progress_interval:
+                wait_for = 0.0
+            elif dirty:
+                wait_for = max(0.05, self.progress_interval - since_last)
+            else:
+                wait_for = max(0.05, self.keepalive_interval - since_last)
+
+            if wait_for > 0:
+                self._wake.wait(timeout=wait_for)
+                self._wake.clear()
+            if self._stop.is_set() or self.cancel_event.is_set():
+                break
+
+            now = time.monotonic()
+            with self._lock:
+                dirty = self._dirty
+                pct = self._percent
+                if dirty or (now - self._last_sent) >= self.keepalive_interval:
+                    self._dirty = False
+                else:
+                    continue
+
+            try:
+                ok = self.client.heartbeat(
+                    self.lease_id,
+                    event="chapter_progress",
+                    percent=pct,
+                    title=self.title,
+                    elapsed_s=now - self._started_at,
+                )
+                self._last_sent = time.monotonic()
+                if not ok:
+                    self.cancel_event.set()
+                    break
+            except Exception as exc:
+                _log(f"heartbeat warning for lease {self.lease_id[:8]}: {exc}")
+                self._last_sent = time.monotonic()
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+
+def _bundle_lexicon_paths(work_dir: Path, book: Book) -> list[Path]:
+    paths: list[Path] = []
+    for name in book.meta.get("lexicons", []):
+        candidate = work_dir / "lexicons" / f"{name}.toml"
+        if candidate.exists():
+            paths.append(candidate)
+    own = work_dir / "lexicon.toml"
+    if own.exists():
+        paths.append(own)
+    return paths
+
+
+def _resolve_chapter(book: Book, lease: dict) -> tuple[int, dict]:
+    ch_idx = int(lease.get("chapter") or 0)
+    ch_file = str(lease.get("chapter_file") or "")
+    if 1 <= ch_idx <= len(book.chapters):
+        ch = book.chapters[ch_idx - 1]
+        if not ch_file or ch.get("file") == ch_file:
+            return ch_idx, ch
+    for idx, ch in enumerate(book.chapters, 1):
+        if ch.get("file") == ch_file:
+            return idx, ch
+    raise ValueError(f"Chapter {ch_idx} ({ch_file!r}) not found in book.toml")
+
+
+def process_lease(
+    client: AgentClient,
+    pool: _ModelPool,
+    lease: dict,
+    *,
+    stop_event: threading.Event | None = None,
+    use_caffeinate: bool = True,
+    render_fn=render_chapter,
+    encode_fn=None,
+    progress_interval: float = 1.5,
+    keepalive_interval: float | None = None,
+) -> bool:
+    """Execute one claimed chapter render lease end-to-end. Returns True if uploaded cleanly."""
+    lease_id = str(lease["lease_id"])
+    slug = str(lease.get("slug") or "")
+    title = str(lease.get("title") or "")
+    bundle_url = str(lease.get("bundle_url") or f"/worker/leases/{lease_id}/bundle")
+    lease_ttl = int(lease.get("lease_ttl_sec") or 60)
+    stop_ev = stop_event or threading.Event()
+    cancel_ev = threading.Event()
+
+    _log(f"claimed {slug} ch {lease.get('chapter')} ({title}) [lease {lease_id[:8]}]")
+    hb = _LeaseHeartbeat(
+        client,
+        lease_id,
+        title,
+        lease_ttl,
+        cancel_ev,
+        progress_interval=progress_interval,
+        keepalive_interval=keepalive_interval,
+    )
+
+    with caffeinate_while_active(enabled=use_caffeinate), tempfile.TemporaryDirectory(prefix="varrovox-agent-") as tmp:
+        work_dir = Path(tmp)
+        try:
+            if stop_ev.is_set():
+                raise LeaseCancelledError("agent shutting down")
+
+            bundle_bytes = client.download_bundle(bundle_url)
+            safe_extract_bundle(bundle_bytes, work_dir)
+
+            book = Book.load(str(work_dir))
+            ch_idx, ch = _resolve_chapter(book, lease)
+            stem = book.chapter_stem(ch)
+            seg_index = _load_segment_index(book)
+            m = book.meta
+            lex = Lexicon(_bundle_lexicon_paths(work_dir, book), m["lang"])
+            tts = pool.get_tts(m["voice"], m["lang"], float(m.get("speed", 1.0)), need_model=False)
+
+            if not hb.send_start():
+                _log(f"lease {lease_id[:8]} already cancelled before synthesis started")
+                return False
+            hb.start()
+
+            def on_chunk(done_units: int, total_units: int):
+                if cancel_ev.is_set():
+                    raise LeaseCancelledError("cancelled by server")
+                if stop_ev.is_set():
+                    raise LeaseCancelledError("agent shutting down")
+                if total_units > 0:
+                    hb.update_progress(min(100, int(done_units * 100 / total_units)))
+
+            t0, h0, m0 = time.monotonic(), tts.hits, tts.misses
+            try:
+                audio, segments = render_fn(book, ch, tts, lex, seg_index=seg_index, on_chunk=on_chunk)
+            finally:
+                pool.sync_after(tts)
+                clear_device_cache()
+
+            if cancel_ev.is_set():
+                raise LeaseCancelledError("cancelled by server")
+            if stop_ev.is_set():
+                raise LeaseCancelledError("agent shutting down")
+
+            m4a_path = work_dir / f"{stem}.m4a"
+            wav_ms = round(len(audio) * 1000 / SR)
+            if encode_fn is None:
+                m4a_ms = int(encode_pcm_to_m4a(audio, m4a_path))
+            else:
+                wav_path = work_dir / f"{stem}.wav"
+                sf.write(wav_path, audio, SR, subtype="PCM_16", format="WAV")
+                m4a_ms = int(encode_fn(wav_path, m4a_path))
+            del audio
+
+            # Clamp segment timestamps to actual encoded m4a duration (matches render.py)
+            for seg in segments:
+                if m4a_ms > 0:
+                    seg["start_ms"] = min(seg["start_ms"], m4a_ms)
+                    seg["end_ms"] = min(seg["end_ms"], m4a_ms)
+
+            if cancel_ev.is_set():
+                hb.stop()
+                _log(f"lease {lease_id[:8]} cancelled during encoding; skipping upload")
+                return False
+            if stop_ev.is_set():
+                raise LeaseCancelledError("agent shutting down")
+
+            wall_s = round(time.monotonic() - t0, 2)
+            meta = {
+                "file": ch["file"],
+                "index": ch_idx,
+                "title": ch["title"],
+                "stem": stem,
+                "wav_duration_ms": wav_ms,
+                "duration_ms": m4a_ms,
+                "wall_s": wall_s,
+                "chunks_new": tts.misses - m0,
+                "chunks_cached": tts.hits - h0,
+                "segments": segments,
+            }
+            # Keep lease heartbeats active while uploading multi-hundred-MB chapter files.
+            client.upload_result(lease_id, meta, m4a_path)
+            hb.stop()
+            flush_tts_cache_writes()
+            maybe_prune_tts_cache_async()
+            audio_s = m4a_ms / 1000.0
+            rtx = round(audio_s / wall_s, 1) if wall_s > 0 else 0.0
+            _log(
+                f"uploaded {slug} ch {ch_idx} ({audio_s / 60:.1f} min in {wall_s:.1f}s, {rtx}x RT; "
+                f"{meta['chunks_new']} new, {meta['chunks_cached']} cached)"
+            )
+            return True
+
+        except LeaseCancelledError as exc:
+            hb.stop()
+            if stop_ev.is_set() and not cancel_ev.is_set():
+                _log(f"releasing lease {lease_id[:8]} due to shutdown ({exc})")
+                try:
+                    client.fail(lease_id, str(exc), retryable=True)
+                except Exception:
+                    pass
+            else:
+                _log(f"aborted lease {lease_id[:8]} ({exc})")
+            return False
+
+        except (Exception, SystemExit) as exc:
+            hb.stop()
+            traceback.print_exc(file=sys.stderr)
+            err_msg = format_exception(exc)
+            _log(f"lease {lease_id[:8]} failed: {err_msg}")
+            try:
+                client.fail(lease_id, err_msg, retryable=True)
+            except Exception as fail_exc:
+                _log(f"could not report failure for lease {lease_id[:8]}: {fail_exc}")
+            return False
+
+
+def run_agent(
+    url: str,
+    token: str,
+    *,
+    worker_id: str | None = None,
+    name: str | None = None,
+    ac_only: bool = False,
+    idle_timeout: float = 300.0,
+    wait_sec: int = 25,
+    device: str | None = None,
+    once: bool = False,
+) -> int:
+    """Run the outbound pull-worker loop until SIGINT/SIGTERM (or one cycle if `once=True`)."""
+    if not url:
+        raise SystemExit("--url (or VARROVOX_AGENT_URL) is required")
+    if not token:
+        raise SystemExit("--token, --token-file, or VARROVOX_WORKER_TOKEN is required")
+
+    wid = (worker_id or "").strip() or default_worker_id()
+    wname = (name or "").strip() or default_worker_name()
+    caps = detect_capabilities(device)
+
+    pool = _ModelPool()
+    if device:
+        pool.device = device
+    client = AgentClient(url, token, wid)
+    stop_event = threading.Event()
+
+    def _on_signal(signum, _frame):
+        _log(f"received signal {signum}; shutting down...")
+        stop_event.set()
+
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+
+    _log(
+        f"starting worker_id={wid!r} name={wname!r} url={url.rstrip('/')} "
+        f"caps={caps} ac_only={ac_only} idle_timeout={int(idle_timeout)}s"
+    )
+
+    last_work_at = time.monotonic()
+    backoff_s = 2.0
+    was_on_battery = False
+
+    def maybe_release_idle():
+        if pool.model is not None and idle_timeout > 0 and (time.monotonic() - last_work_at) >= idle_timeout:
+            _log(f"idle for {int(idle_timeout)}s; releasing Kokoro model from memory")
+            pool.release_tts()
+
+    try:
+        while not stop_event.is_set():
+            if ac_only and not is_on_ac_power():
+                if not was_on_battery:
+                    _log("running on battery (--ac-only); pausing chapter claims until plugged in")
+                    was_on_battery = True
+                maybe_release_idle()
+                if once:
+                    break
+                stop_event.wait(timeout=15.0)
+                continue
+            if was_on_battery:
+                _log("AC power restored; resuming chapter claims")
+                was_on_battery = False
+
+            try:
+                lease = client.claim(wname, caps, wait_sec=wait_sec)
+                backoff_s = 2.0
+            except AgentHTTPError as exc:
+                if exc.status in (401, 403, 404):
+                    _log(
+                        f"server rejected /worker/claim ({exc}); check VARROVOX_WORKER_TOKEN "
+                        f"on server and agent token — retrying in 30s"
+                    )
+                    maybe_release_idle()
+                    if once:
+                        return 1
+                    stop_event.wait(timeout=30.0)
+                    continue
+                _log(f"claim HTTP error: {exc}; retrying in {backoff_s:.0f}s")
+                maybe_release_idle()
+                if once:
+                    return 1
+                stop_event.wait(timeout=backoff_s)
+                backoff_s = min(30.0, backoff_s * 2.0)
+                continue
+            except Exception as exc:
+                _log(f"server unreachable ({exc}); retrying in {backoff_s:.0f}s")
+                maybe_release_idle()
+                if once:
+                    return 1
+                stop_event.wait(timeout=backoff_s)
+                backoff_s = min(30.0, backoff_s * 2.0)
+                continue
+
+            if lease is None:
+                maybe_release_idle()
+                if once:
+                    break
+                continue
+
+            process_lease(client, pool, lease, stop_event=stop_event)
+            last_work_at = time.monotonic()
+            if once:
+                break
+    finally:
+        pool.release_tts()
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        _log("stopped cleanly")
+
+    return 0
+
+
+def resolve_agent_token(cli_token: str | None, token_file: str | None) -> str:
+    if cli_token:
+        return cli_token.strip()
+    if token_file:
+        return Path(token_file).expanduser().read_text(encoding="utf-8").strip()
+    return env_get("WORKER_TOKEN", "").strip()

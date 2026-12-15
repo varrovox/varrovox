@@ -1,0 +1,27 @@
+# General English fixes for any book. Phonemes (`ph`) are misaki British ("b").
+# Misaki symbols: A=eɪ  I=aɪ  Q=əʊ  W=aʊ  Y=ɔɪ ; ˈ primary stress, ˌ secondary.
+# Check a fix with: uv run varrovox say <book> "sentence"   (prints phonemes, writes out/say.wav)
+lang = "b"
+
+["Jr."]
+say = "Junior"
+example = "By Dave Stockton Jr. and Ron Stockton."
+note = "misaki reads it as the letters J R"
+
+["per se"]
+ph = "pˌɜː sˈA"
+example = "The problems are not with fast or slow greens per se."
+note = "per SAY, not per see"
+
+["Des Moines"]
+ph = "dəmˈYn"
+example = "He drove across the country to Des Moines, Iowa."
+note = "silent s's: duh-MOYN"
+
+["cf."]
+say = "compare"
+example = "The traditional system (cf. Cleomenes)."
+
+["cc."]
+say = "chapters"
+example = "Solon’s reforms occupy cc. 5–12."

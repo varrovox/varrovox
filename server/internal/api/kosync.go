@@ -1,0 +1,222 @@
+package api
+
+import (
+	"crypto/md5"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/varrovox/varrovox/server/internal/auth"
+	"github.com/varrovox/varrovox/server/internal/db"
+)
+
+// KoSync implements KOReader's Progress Sync Server REST API:
+//   POST /kosync/{token}/users/create
+//   GET  /kosync/{token}/users/auth
+//   PUT  /kosync/{token}/syncs/progress
+//   GET  /kosync/{token}/syncs/progress/{document}
+//
+// Also supports header-based auth (x-auth-key = sync_token or md5(sync_token)) on /kosync/...
+func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, bool) {
+	if tok := strings.TrimSpace(r.PathValue("token")); tok != "" {
+		if u, ok := s.authBySyncToken(tok); ok {
+			return u, true
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
+		return auth.User{}, false
+	}
+
+	// Fallback: header auth (x-auth-user + x-auth-key).
+	// KOReader sends x-auth-key = md5(password); accept either raw sync_token or md5(sync_token).
+	authKey := strings.TrimSpace(r.Header.Get("x-auth-key"))
+	if authKey == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
+		return auth.User{}, false
+	}
+	if u, ok := s.authBySyncToken(authKey); ok {
+		return u, true
+	}
+	authUser := strings.TrimSpace(r.Header.Get("x-auth-user"))
+	if authUser != "" {
+		if row, err := s.DB.GetUser(authUser); err == nil && row != nil && row.SyncToken != "" {
+			sum := md5.Sum([]byte(row.SyncToken))
+			if strings.EqualFold(hex.EncodeToString(sum[:]), authKey) {
+				if u, ok := s.authBySyncToken(row.SyncToken); ok {
+					return u, true
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
+	return auth.User{}, false
+}
+
+func (s *Server) handleKoSyncUsersCreate(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authKoSync(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"username": u.ID})
+}
+
+func (s *Server) handleKoSyncUsersAuth(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authKoSync(w, r); !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authorized": "OK"})
+}
+
+type koSyncProgressPayload struct {
+	Document   string  `json:"document"`
+	Progress   string  `json:"progress"`
+	Percentage float64 `json:"percentage"`
+	Device     string  `json:"device"`
+	DeviceID   string  `json:"device_id"`
+	Timestamp  int64   `json:"timestamp,omitempty"`
+}
+
+func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authKoSync(w, r)
+	if !ok {
+		return
+	}
+	var req koSyncProgressPayload
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON"})
+		return
+	}
+	doc := strings.TrimSpace(req.Document)
+	if doc == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Missing document"})
+		return
+	}
+
+	book, err := s.DB.GetBookByHash(doc)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if book == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": fmt.Sprintf("Document %q not found in library", doc)})
+		return
+	}
+	if !s.canAccessSlug(u, book.Slug) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Forbidden"})
+		return
+	}
+
+	pct := req.Percentage
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 1 {
+		pct = 1
+	}
+	chapterFile, posMS := db.PercentageToChapterPos(book, pct)
+	sentenceID := ""
+	if xpChapter, xpSegID, xpPosMS, ok := s.Lib.KoSyncXPointerToProgress(book.Slug, req.Progress); ok {
+		if xpChapter != "" {
+			chapterFile = xpChapter
+			posMS = xpPosMS
+		}
+		sentenceID = xpSegID
+	}
+	dev := strings.TrimSpace(req.Device)
+	if dev == "" {
+		dev = "KOReader"
+	}
+	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	if req.Timestamp > 0 {
+		updatedAt = time.Unix(req.Timestamp, 0).UTC().Format(time.RFC3339Nano)
+	}
+
+	updated, saved, err := s.DB.UpsertProgressIfNewer(db.ProgressRow{
+		UserID:           u.ID,
+		BookSlug:         book.Slug,
+		ChapterFile:      chapterFile,
+		SentenceID:       sentenceID,
+		PositionMS:       posMS,
+		Percentage:       pct,
+		ExternalProgress: req.Progress,
+		Device:           dev,
+		UpdatedAt:        updatedAt,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if updated && saved != nil && s.Hub != nil {
+		s.Hub.Publish("progress_updated", map[string]any{
+			"user_id":  u.ID,
+			"slug":     book.Slug,
+			"progress": saved,
+		})
+	}
+	ts := time.Now().UTC().Unix()
+	if saved != nil && saved.UpdatedAt != "" {
+		if t, err := time.Parse(time.RFC3339Nano, saved.UpdatedAt); err == nil {
+			ts = t.UTC().Unix()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"document":  doc,
+		"timestamp": ts,
+	})
+}
+
+func (s *Server) handleKoSyncGetProgress(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authKoSync(w, r)
+	if !ok {
+		return
+	}
+	doc := strings.TrimSpace(r.PathValue("document"))
+	if doc == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Missing document"})
+		return
+	}
+	book, err := s.DB.GetBookByHash(doc)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if book == nil {
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
+	if !s.canAccessSlug(u, book.Slug) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Forbidden"})
+		return
+	}
+	prog, err := s.DB.GetProgress(u.ID, book.Slug)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if prog == nil {
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
+	pct := db.ProgressToPercentage(book, prog)
+	progressXP := s.Lib.ProgressToKoSyncXPointer(book.Slug, book, prog)
+	ts := time.Now().UTC().Unix()
+	if prog.UpdatedAt != "" {
+		if t, err := time.Parse(time.RFC3339Nano, prog.UpdatedAt); err == nil {
+			ts = t.UTC().Unix()
+		}
+	}
+	dev := prog.Device
+	if dev == "" {
+		dev = "varrovox"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"document":   doc,
+		"progress":   progressXP,
+		"percentage": pct,
+		"device":     dev,
+		"device_id":  dev,
+		"timestamp":  ts,
+	})
+}

@@ -1,0 +1,512 @@
+"""Unit tests for the pull-based remote render agent (`varrovox.agent`)."""
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+from email.parser import BytesParser
+from email.policy import default as email_policy
+from pathlib import Path
+
+import numpy as np
+
+from varrovox.agent import (
+    AgentClient,
+    BundleSecurityError,
+    detect_capabilities,
+    is_on_ac_power,
+    process_lease,
+    safe_extract_bundle,
+)
+
+
+def _make_tar_gz(entries: list[tuple[str, bytes | None, int, str]]) -> bytes:
+    """Create a .tar.gz from `(name, data, typeflag, linkname)` tuples."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data, typeflag, linkname in entries:
+            ti = tarfile.TarInfo(name=name)
+            ti.type = typeflag
+            if linkname:
+                ti.linkname = linkname
+            if data is not None:
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            else:
+                tf.addfile(ti)
+    return buf.getvalue()
+
+
+def _valid_bundle_bytes() -> bytes:
+    book_toml = (
+        'title = "Demo Book"\n'
+        'author = "Author"\n'
+        'voice = "bm_lewis"\n'
+        'lang = "b"\n'
+        'speed = 1.0\n'
+        'lexicons = ["golf"]\n\n'
+        '[[chapters]]\n'
+        'title = "Chapter One"\n'
+        'file = "01-ch1.md"\n'
+    ).encode("utf-8")
+    segments = json.dumps({
+        "version": 1,
+        "segments": [{"id": "p001-s0001", "spine_index": 0, "spine_href": "ch1.xhtml"}],
+    }).encode("utf-8")
+    book_lex = b'lang = "b"\n\n[Varrovox]\nsay = "Varo-vox"\n'
+    shared_lex = b'lang = "b"\n\n[Nicklaus]\nph = "n\xc9\xaa\x6bl\xc9\x99s"\n'
+    script = b"# [p001-s0001] Chapter One.\n\n[p001-s0002] Jack Nicklaus spoke of Varrovox.\n"
+    return _make_tar_gz([
+        ("book.toml", book_toml, tarfile.REGTYPE, ""),
+        ("segments.json", segments, tarfile.REGTYPE, ""),
+        ("lexicon.toml", book_lex, tarfile.REGTYPE, ""),
+        ("lexicons/golf.toml", shared_lex, tarfile.REGTYPE, ""),
+        ("script/01-ch1.md", script, tarfile.REGTYPE, ""),
+    ])
+
+
+class _FakeHTTPResponse:
+    def __init__(self, status: int, body: bytes):
+        self.status = status
+        self._body = body
+
+    def getcode(self) -> int:
+        return self.status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+class _FakeTTS:
+    def __init__(self):
+        self.hits = 2
+        self.misses = 5
+        self.model = None
+        self.pack = None
+        self.voice = "bm_lewis"
+
+
+class _FakePool:
+    def __init__(self):
+        self.tts = _FakeTTS()
+        self.synced = False
+
+    def get_tts(self, voice: str, lang: str, speed: float = 1.0, need_model: bool = False):
+        self.tts.voice = voice
+        return self.tts
+
+    def sync_after(self, tts):
+        self.synced = True
+
+
+class TestSafeExtractBundle(unittest.TestCase):
+    def test_valid_bundle_extracts_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            extracted = safe_extract_bundle(_valid_bundle_bytes(), dest)
+            self.assertEqual(
+                set(extracted),
+                {"book.toml", "segments.json", "lexicon.toml", "lexicons/golf.toml", "script/01-ch1.md"},
+            )
+            self.assertTrue((dest / "book.toml").is_file())
+            self.assertTrue((dest / "lexicons" / "golf.toml").is_file())
+            self.assertTrue((dest / "script" / "01-ch1.md").is_file())
+
+    def test_rejects_tar_slip_and_unsafe_members(self):
+        bad_cases = [
+            ("absolute", [("/etc/passwd", b"root", tarfile.REGTYPE, "")]),
+            ("dotdot_root", [("../escape.toml", b"x", tarfile.REGTYPE, "")]),
+            ("dotdot_nested", [("script/../../escape.md", b"x", tarfile.REGTYPE, "")]),
+            ("symlink", [("lexicon.toml", None, tarfile.SYMTYPE, "/etc/passwd")]),
+            ("hardlink", [("lexicon.toml", None, tarfile.LNKTYPE, "/etc/passwd")]),
+            ("disallowed_file", [("original.epub", b"PK", tarfile.REGTYPE, "")]),
+            ("nested_script", [("script/sub/01.md", b"hi", tarfile.REGTYPE, "")]),
+            ("non_toml_lexicon", [("lexicons/evil.sh", b"echo hi", tarfile.REGTYPE, "")]),
+            ("backslash", [("script\\01.md", b"hi", tarfile.REGTYPE, "")]),
+        ]
+        for label, entries in bad_cases:
+            with self.subTest(label):
+                bundle = _make_tar_gz(entries)
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(BundleSecurityError):
+                        safe_extract_bundle(bundle, Path(tmp))
+
+    def test_rejects_cross_origin_bundle_url(self):
+        client = AgentClient("http://127.0.0.1:8080", "tok", "mac", opener=lambda *_a: None)
+        with self.assertRaises(BundleSecurityError):
+            client.download_bundle("https://evil.example/worker/leases/1/bundle")
+
+
+class TestMacOSErgonomics(unittest.TestCase):
+    def test_ac_power_parsing(self):
+        ac_out = (
+            "Now drawing from 'AC Power'\n"
+            " -InternalBattery-0 (id=12345)\t100%; charged; 0:00 remaining present: true\n"
+        )
+        batt_out = (
+            "Now drawing from 'Battery Power'\n"
+            " -InternalBattery-0 (id=12345)\t84%; discharging; 6:12 remaining present: true\n"
+        )
+        self.assertTrue(is_on_ac_power(ac_out))
+        self.assertFalse(is_on_ac_power(batt_out))
+        self.assertTrue(is_on_ac_power(""))
+
+    def test_detect_capabilities(self):
+        self.assertEqual(detect_capabilities("mlx"), ["kokoro-mlx", "render"])
+        self.assertEqual(detect_capabilities("mps"), ["kokoro-mps", "render"])
+        self.assertEqual(detect_capabilities("cuda:0"), ["kokoro-cuda", "render"])
+        self.assertEqual(detect_capabilities("xpu"), ["kokoro-xpu", "render"])
+        self.assertEqual(detect_capabilities("cpu"), ["kokoro-cpu", "render"])
+
+
+class TestProcessLeaseEndToEnd(unittest.TestCase):
+    def test_claim_render_heartbeat_and_multipart_upload(self):
+        bundle = _valid_bundle_bytes()
+        recorded: list[tuple[str, str, dict, bytes]] = []
+
+        def fake_opener(req, _timeout):
+            path = req.full_url.removeprefix("http://homeserver:8080")
+            headers = {k.lower(): v for k, v in req.header_items()}
+            self.assertEqual(headers.get("authorization"), "Bearer secret-tok")
+            self.assertEqual(headers.get("x-worker-id"), "mac-m4-pro")
+            body = req.data or b""
+            recorded.append((req.get_method(), path, headers, body))
+
+            if path == "/worker/claim":
+                return _FakeHTTPResponse(204, b"")
+            if path == "/worker/leases/lease-123/bundle":
+                return _FakeHTTPResponse(200, bundle)
+            if path == "/worker/leases/lease-123/heartbeat":
+                return _FakeHTTPResponse(200, json.dumps({"ok": True, "cancelled": False}).encode())
+            if path == "/worker/leases/lease-123/result":
+                return _FakeHTTPResponse(200, json.dumps({"ok": True, "audio": "audio/01-ch1.m4a"}).encode())
+            raise AssertionError(f"unexpected request {req.get_method()} {path}")
+
+        client = AgentClient("http://homeserver:8080", "secret-tok", "mac-m4-pro", opener=fake_opener)
+        self.assertIsNone(client.claim("Mac M4 Pro", ["kokoro-mps", "render"], wait_sec=5))
+
+        seen_lex_words: set[str] = set()
+
+        def fake_render(book, ch, tts, lex, seg_index=None, on_chunk=None):
+            seen_lex_words.update(lex.entries.keys())
+            self.assertIn("p001-s0001", seg_index or {})
+            tts.misses += 3
+            tts.hits += 1
+            if on_chunk:
+                on_chunk(1, 2)
+                on_chunk(2, 2)
+            audio = np.zeros(24000, dtype=np.float32)  # 1.0s
+            segments = [
+                {"id": "p001-s0001", "kind": "heading", "start_ms": 0, "end_ms": 5000, "spine_index": 0, "spine_href": "ch1.xhtml"},
+            ]
+            return audio, segments
+
+        def fake_encode(wav_path: Path, m4a_path: Path) -> int:
+            self.assertTrue(wav_path.exists())
+            m4a_path.write_bytes(b"FAKE-M4A-DATA")
+            return 1020
+
+        pool = _FakePool()
+        lease = {
+            "lease_id": "lease-123",
+            "kind": "render",
+            "slug": "demo-book",
+            "chapter": 1,
+            "chapter_file": "01-ch1.md",
+            "title": "Chapter One",
+            "stem": "01-ch1",
+            "lease_ttl_sec": 60,
+            "bundle_url": "/worker/leases/lease-123/bundle",
+        }
+        ok = process_lease(
+            client,
+            pool,
+            lease,
+            use_caffeinate=False,
+            render_fn=fake_render,
+            encode_fn=fake_encode,
+            progress_interval=0.1,
+            keepalive_interval=0.5,
+        )
+        self.assertTrue(ok)
+        self.assertTrue(pool.synced)
+        # Verify BOTH bundled shared lexicon ("nicklaus") and book lexicon ("varrovox") were loaded!
+        self.assertIn("nicklaus", seen_lex_words)
+        self.assertIn("varrovox", seen_lex_words)
+
+        hb_calls = [json.loads(b.decode()) for m, p, _h, b in recorded if p.endswith("/heartbeat")]
+        self.assertGreaterEqual(len(hb_calls), 1)
+        self.assertEqual(hb_calls[0]["event"], "chapter_start")
+
+        result_calls = [(h, b) for _m, p, h, b in recorded if p.endswith("/result")]
+        self.assertEqual(len(result_calls), 1)
+        res_headers, res_body = result_calls[0]
+        raw_msg = f"Content-Type: {res_headers['content-type']}\r\nMIME-Version: 1.0\r\n\r\n".encode() + res_body
+        msg = BytesParser(policy=email_policy).parsebytes(raw_msg)
+        parts = {part.get_param("name", header="content-disposition"): part for part in msg.iter_parts()}
+        self.assertIn("meta", parts)
+        self.assertIn("audio", parts)
+        self.assertEqual(parts["audio"].get_payload(decode=True), b"FAKE-M4A-DATA")
+        meta = json.loads(parts["meta"].get_payload(decode=True).decode("utf-8"))
+        self.assertEqual(meta["file"], "01-ch1.md")
+        self.assertEqual(meta["index"], 1)
+        self.assertEqual(meta["stem"], "01-ch1")
+        self.assertEqual(meta["duration_ms"], 1020)
+        self.assertEqual(meta["chunks_new"], 3)
+        self.assertEqual(meta["chunks_cached"], 1)
+        # Segment end_ms clamped to actual encoded duration (1020ms)
+        self.assertEqual(meta["segments"][0]["end_ms"], 1020)
+
+    def test_server_cancel_aborts_synthesis_without_upload_or_fail(self):
+        bundle = _valid_bundle_bytes()
+        hb_count = 0
+        uploaded = False
+        failed = False
+
+        def fake_opener(req, _timeout):
+            nonlocal hb_count, uploaded, failed
+            path = req.full_url.removeprefix("http://homeserver:8080")
+            if path.endswith("/bundle"):
+                return _FakeHTTPResponse(200, bundle)
+            if path.endswith("/heartbeat"):
+                hb_count += 1
+                # First heartbeat (chapter_start) succeeds; second heartbeat returns cancelled=true
+                cancelled = hb_count >= 2
+                return _FakeHTTPResponse(200, json.dumps({"ok": True, "cancelled": cancelled}).encode())
+            if path.endswith("/result"):
+                uploaded = True
+                return _FakeHTTPResponse(200, b'{"ok":true}')
+            if path.endswith("/fail"):
+                failed = True
+                return _FakeHTTPResponse(200, b'{"ok":true}')
+            raise AssertionError(f"unexpected {path}")
+
+        client = AgentClient("http://homeserver:8080", "tok", "mac", opener=fake_opener)
+        encoded = False
+
+        def slow_render(book, ch, tts, lex, seg_index=None, on_chunk=None):
+            for i in range(1, 20):
+                if on_chunk:
+                    on_chunk(i, 20)
+                time.sleep(0.05)
+            return np.zeros(100, dtype=np.float32), []
+
+        def fake_encode(wav_path: Path, m4a_path: Path) -> int:
+            nonlocal encoded
+            encoded = True
+            return 100
+
+        lease = {
+            "lease_id": "lease-cancel",
+            "kind": "render",
+            "slug": "demo-book",
+            "chapter": 1,
+            "chapter_file": "01-ch1.md",
+            "title": "Chapter One",
+            "stem": "01-ch1",
+            "lease_ttl_sec": 60,
+            "bundle_url": "/worker/leases/lease-cancel/bundle",
+        }
+        ok = process_lease(
+            client,
+            _FakePool(),
+            lease,
+            use_caffeinate=False,
+            render_fn=slow_render,
+            encode_fn=fake_encode,
+            progress_interval=0.1,
+            keepalive_interval=0.1,
+        )
+        self.assertFalse(ok)
+        self.assertFalse(encoded)
+        self.assertFalse(uploaded)
+        self.assertFalse(failed)
+
+    def test_render_exception_reports_retryable_fail(self):
+        bundle = _valid_bundle_bytes()
+        fail_payloads: list[dict] = []
+
+        def fake_opener(req, _timeout):
+            path = req.full_url.removeprefix("http://homeserver:8080")
+            if path.endswith("/bundle"):
+                return _FakeHTTPResponse(200, bundle)
+            if path.endswith("/heartbeat"):
+                return _FakeHTTPResponse(200, b'{"ok":true,"cancelled":false}')
+            if path.endswith("/fail"):
+                fail_payloads.append(json.loads((req.data or b"{}").decode()))
+                return _FakeHTTPResponse(200, b'{"ok":true}')
+            raise AssertionError(f"unexpected {path}")
+
+        client = AgentClient("http://homeserver:8080", "tok", "mac", opener=fake_opener)
+
+        def boom_render(*_a, **_kw):
+            raise RuntimeError("MPS out of memory")
+
+        lease = {
+            "lease_id": "lease-oom",
+            "kind": "render",
+            "slug": "demo-book",
+            "chapter": 1,
+            "chapter_file": "01-ch1.md",
+            "title": "Chapter One",
+            "stem": "01-ch1",
+            "lease_ttl_sec": 60,
+            "bundle_url": "/worker/leases/lease-oom/bundle",
+        }
+        ok = process_lease(
+            client,
+            _FakePool(),
+            lease,
+            use_caffeinate=False,
+            render_fn=boom_render,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(len(fail_payloads), 1)
+        self.assertTrue(fail_payloads[0]["retryable"])
+        self.assertIn("MPS out of memory", fail_payloads[0]["error"])
+
+    def test_local_shutdown_releases_lease_retryable(self):
+        bundle = _valid_bundle_bytes()
+        fail_payloads: list[dict] = []
+
+        def fake_opener(req, _timeout):
+            path = req.full_url.removeprefix("http://homeserver:8080")
+            if path.endswith("/bundle"):
+                return _FakeHTTPResponse(200, bundle)
+            if path.endswith("/heartbeat"):
+                return _FakeHTTPResponse(200, b'{"ok":true,"cancelled":false}')
+            if path.endswith("/fail"):
+                fail_payloads.append(json.loads((req.data or b"{}").decode()))
+                return _FakeHTTPResponse(200, b'{"ok":true}')
+            raise AssertionError(f"unexpected {path}")
+
+        stop_ev = threading.Event()
+        client = AgentClient("http://homeserver:8080", "tok", "mac", opener=fake_opener)
+
+        def stopping_render(book, ch, tts, lex, seg_index=None, on_chunk=None):
+            stop_ev.set()
+            if on_chunk:
+                on_chunk(1, 5)
+            return np.zeros(100, dtype=np.float32), []
+
+        lease = {
+            "lease_id": "lease-stop",
+            "kind": "render",
+            "slug": "demo-book",
+            "chapter": 1,
+            "chapter_file": "01-ch1.md",
+            "title": "Chapter One",
+            "stem": "01-ch1",
+            "lease_ttl_sec": 60,
+            "bundle_url": "/worker/leases/lease-stop/bundle",
+        }
+        ok = process_lease(
+            client,
+            _FakePool(),
+            lease,
+            stop_event=stop_ev,
+            use_caffeinate=False,
+            render_fn=stopping_render,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(len(fail_payloads), 1)
+        self.assertTrue(fail_payloads[0]["retryable"])
+
+
+class TestHybridM4BPackaging(unittest.TestCase):
+    def test_package_m4b_handles_mixed_remote_m4a_and_local_wav(self):
+        import shutil
+        import soundfile as sf
+
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not available")
+
+        from varrovox.book import Book
+        from varrovox.package import package
+        from varrovox.render import encode_chapter_m4a
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "hybrid-book"
+            (bdir / "out" / "wav").mkdir(parents=True)
+            (bdir / "out" / "audio").mkdir(parents=True)
+            (bdir / "book.toml").write_text(
+                'title = "Hybrid Book"\n'
+                'author = "Author"\n'
+                'year = 2026\n'
+                'voice = "bm_lewis"\n'
+                'lang = "b"\n'
+                'speed = 1.0\n\n'
+                '[[chapters]]\n'
+                'title = "Remote Ch 1"\n'
+                'file = "01-ch1.md"\n\n'
+                '[[chapters]]\n'
+                'title = "Local Ch 2"\n'
+                'file = "02-ch2.md"\n',
+                encoding="utf-8",
+            )
+            tone = (0.1 * np.sin(2 * np.pi * 440.0 * np.arange(12000) / 24000.0)).astype(np.float32)
+            # Chapter 1: remote M4A-only (no WAV)
+            ch1_tmp_wav = Path(tmp) / "ch1.wav"
+            sf.write(ch1_tmp_wav, tone, 24000, subtype="PCM_16")
+            encode_chapter_m4a(ch1_tmp_wav, bdir / "out" / "audio" / "01-ch1.m4a")
+            # Chapter 2: local fallback has WAV + M4A
+            ch2_wav = bdir / "out" / "wav" / "02-ch2.wav"
+            sf.write(ch2_wav, tone, 24000, subtype="PCM_16")
+            encode_chapter_m4a(ch2_wav, bdir / "out" / "audio" / "02-ch2.m4a")
+
+            book = Book.load(str(bdir))
+            artifacts = package(book, m4b=True, mp3=False, readaloud=False)
+            m4b_path = Path(artifacts["m4b"])
+            self.assertTrue(m4b_path.exists())
+            self.assertGreater(m4b_path.stat().st_size, 1000)
+
+    def test_encode_pcm_to_m4a_and_multipart_file_stream(self):
+        import shutil
+        from email.parser import BytesParser
+        from email.policy import default as email_policy
+
+        from varrovox.agent import _MultipartFileStream
+        from varrovox.render import encode_pcm_to_m4a
+
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            m4a = Path(tmp) / "streamed.m4a"
+            tone = (0.15 * np.sin(2 * np.pi * 330.0 * np.arange(24000) / 24000.0)).astype(np.float32)
+            dur_ms = encode_pcm_to_m4a(tone, m4a)
+            self.assertTrue(m4a.exists())
+            self.assertGreater(m4a.stat().st_size, 1000)
+            self.assertAlmostEqual(dur_ms, 1000, delta=60)
+
+            meta = {"file": "01-ch1.md", "index": 1, "stem": "01-ch1", "duration_ms": dur_ms, "segments": []}
+            with _MultipartFileStream(meta, m4a) as stream:
+                chunks = []
+                while True:
+                    blk = stream.read(4096)
+                    if not blk:
+                        break
+                    chunks.append(blk)
+                body = b"".join(chunks)
+                self.assertEqual(len(body), stream.content_length)
+                ctype = stream.content_type
+
+            raw_msg = f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode() + body
+            msg = BytesParser(policy=email_policy).parsebytes(raw_msg)
+            parts = {part.get_param("name", header="content-disposition"): part for part in msg.iter_parts()}
+            self.assertEqual(parts["audio"].get_payload(decode=True), m4a.read_bytes())
+            self.assertEqual(json.loads(parts["meta"].get_payload(decode=True).decode())["duration_ms"], dur_ms)
+
+
+if __name__ == "__main__":
+    unittest.main()
