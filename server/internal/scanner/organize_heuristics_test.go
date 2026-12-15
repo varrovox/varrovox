@@ -113,7 +113,7 @@ func TestMessyHomeserverHeuristics(t *testing.T) {
 
 	// 5. Large publisher/course catalog folder (16 courses -> collapsed Catalog Collection!)
 	for i := 1; i <= 16; i++ {
-		writeTrack(fmt.Sprintf("The Teaching Company~Burnedheal~/Course %02d/01.mp3", i), map[string]string{
+		writeTrack(fmt.Sprintf("The Teaching Company~Archive~/Course %02d/01.mp3", i), map[string]string{
 			"album": fmt.Sprintf("History Lecture %d", i), "artist": "The Teaching Company",
 		})
 	}
@@ -410,19 +410,19 @@ func TestBrokenAlbumTagRecoveryFromFolderAndChapters(t *testing.T) {
 	}
 
 	writeTrack("Magic Tree House Books/Magic Tree House 32 -Winter of the Ice Wizard/01.mp3", map[string]string{
-		"album": "Magic Tree House Coullection:", "artist": "Mary Pope Osborne", "title": "Magic Tree House 32 -Winter of the Ice Wizard (1)",
+		"album": "Magic Tree House Collection:", "artist": "Mary Pope Osborne", "title": "Magic Tree House 32 -Winter of the Ice Wizard (1)",
 	})
 	writeTrack("Magic Tree House Books/Magic Tree House 32 -Winter of the Ice Wizard/02.mp3", map[string]string{
-		"album": "Magic Tree House Coullection:", "artist": "Mary Pope Osborne", "title": "Magic Tree House 32 -Winter of the Ice Wizard (2)",
+		"album": "Magic Tree House Collection:", "artist": "Mary Pope Osborne", "title": "Magic Tree House 32 -Winter of the Ice Wizard (2)",
 	})
-	writeTrack("More Vaccines/01.mp3", map[string]string{
-		"album": "Unknown album (3/8/2023 10:35:11 AM)", "artist": "Doctor",
+	writeTrack("Ancient Rome Lectures/01.mp3", map[string]string{
+		"album": "Unknown album (1/15/2020 12:00:00 PM)", "artist": "Unknown",
 	})
 
 	// Also seed a broken-title book whose folder has no title, only chapter titles!
 	if err := database.UpsertBook(db.BookRow{
 		Slug:        "chapter-only-mth",
-		Title:       "Magic Tree House Coullection:",
+		Title:       "Magic Tree House Collection:",
 		Author:      "Mary Pope Osborne",
 		Series:      "Magic Tree House",
 		Origin:      "external",
@@ -451,15 +451,15 @@ func TestBrokenAlbumTagRecoveryFromFolderAndChapters(t *testing.T) {
 	}
 
 	books, _ := database.ListBooks()
-	var mth32, vaccines, chOnly *db.BookRow
+	var mth32, rome, chOnly *db.BookRow
 	for i := range books {
 		switch {
 		case books[i].Slug == "chapter-only-mth":
 			chOnly = &books[i]
 		case books[i].Title == "Winter of the Ice Wizard" && books[i].Slug != "chapter-only-mth":
 			mth32 = &books[i]
-		case books[i].Title == "More Vaccines":
-			vaccines = &books[i]
+		case books[i].Title == "Ancient Rome Lectures":
+			rome = &books[i]
 		}
 	}
 	if mth32 == nil || mth32.Series != "Magic Tree House" || mth32.SeriesIndex != 32 {
@@ -468,8 +468,8 @@ func TestBrokenAlbumTagRecoveryFromFolderAndChapters(t *testing.T) {
 	if chOnly == nil || chOnly.Title != "Winter of the Ice Wizard" || chOnly.SeriesIndex != 32 {
 		t.Fatalf("expected chapter-only recovery to Winter of the Ice Wizard #32, got %+v", chOnly)
 	}
-	if vaccines == nil {
-		t.Fatalf("expected 'Unknown album (...)' recovered to 'More Vaccines', got books=%+v", books)
+	if rome == nil {
+		t.Fatalf("expected 'Unknown album (...)' recovered to 'Ancient Rome Lectures', got books=%+v", books)
 	}
 }
 
@@ -495,8 +495,8 @@ func TestDetectCleanupSuggestionsSkipsSelfNarratedAndFindsSeriesVariants(t *test
 	seed(db.BookRow{Slug: "gc-1", Title: "How to Listen to Great Music", Author: "Robert Greenberg", Narrator: "Robert Greenberg", AudioSource: "imported"})
 	seed(db.BookRow{Slug: "gc-2", Title: "Symphonies of Beethoven", Author: "Robert Greenberg", Narrator: "Robert Greenberg", AudioSource: "imported"})
 	// Co-author who narrates their own book should also NOT be flagged.
-	seed(db.BookRow{Slug: "kill-1", Title: "Killing Lincoln", Author: "Bill O'Reilly, Martin Dugard", Narrator: "Bill O'Reilly", AudioSource: "imported"})
-	seed(db.BookRow{Slug: "kill-2", Title: "Killing the Rising Sun", Author: "Bill O'Reilly, Martin Dugard", Narrator: "Robert Petkoff, Bill O'Reilly", AudioSource: "imported"})
+	seed(db.BookRow{Slug: "omens-1", Title: "Good Omens", Author: "Neil Gaiman, Terry Pratchett", Narrator: "Neil Gaiman", AudioSource: "imported"})
+	seed(db.BookRow{Slug: "omens-2", Title: "The Long Earth", Author: "Neil Gaiman, Terry Pratchett", Narrator: "Stephen Briggs, Neil Gaiman", AudioSource: "imported"})
 
 	// 2. Real narrator appearing in multi-narrator strings for OTHER authors AND sitting in Author on a mis-tagged book SHOULD be flagged.
 	seed(db.BookRow{Slug: "hh-1", Title: "Born of Flame", Author: "Nick Kyme", Narrator: "Jonathan Keeble, Saul Reichlin", AudioSource: "imported"})
@@ -527,8 +527,8 @@ func TestDetectCleanupSuggestionsSkipsSelfNarratedAndFindsSeriesVariants(t *test
 	if _, bad := seen["swap_narrator:robert-greenberg"]; bad {
 		t.Fatalf("expected self-narrating Robert Greenberg NOT to be flagged, got %+v", suggs)
 	}
-	if _, bad := seen["swap_narrator:bill-oreilly"]; bad {
-		t.Fatalf("expected self-narrating co-author Bill O'Reilly NOT to be flagged, got %+v", suggs)
+	if _, bad := seen["swap_narrator:neil-gaiman"]; bad {
+		t.Fatalf("expected self-narrating co-author Neil Gaiman NOT to be flagged, got %+v", suggs)
 	}
 	if _, bad := seen["swap_narrator:hidden-narrator"]; bad {
 		t.Fatalf("expected hidden book NOT to trigger swap_narrator, got %+v", suggs)
@@ -550,7 +550,7 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		"http://mp3splt.sourceforge.net",
 		"Use Mp3Splt to obtain original tracks",
 		"AudioBooksForFree.Com",
-		"Unknown album (3/8/2023 10:35:11 AM)",
+		"Unknown album (1/15/2020 12:00:00 PM)",
 		"Disc_01",
 	} {
 		if !IsJunkAudioTitle(junk) {
@@ -559,11 +559,11 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 	}
 	for _, valid := range []string{
 		"Project Hail Mary",
-		"Capitalism: The Unknown Ideal",
-		"Book of Mormon | Doctrine and Covenants | Pearl of Great Price",
+		"The Odyssey: Translated by Emily Wilson",
+		"Pride and Prejudice | Sense and Sensibility | Persuasion",
 		"1984",
-		"Dot.com Bubble",
-		"Escape from Camp 14: One Man's Remarkable Odyssey from North Korea to Freedom in the West",
+		"The Dot.com Era",
+		"Apollo 13: The Lost Moon Mission",
 	} {
 		if IsJunkAudioTitle(valid) {
 			t.Fatalf("expected IsJunkAudioTitle(%q) == false", valid)
@@ -618,14 +618,14 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 	}
 
 	subtitled := InferAudiobookMetadata([]*ProbedTrack{{
-		Path: "/media/audiobooks/Author/The Body Keeps the Score/book.m4b",
+		Path: "/media/audiobooks/Carl Sagan/Cosmos/book.m4b",
 		Ext:  ".m4b",
 		Tags: map[string]string{
-			"title": "The Body Keeps the Score",
-			"album": "The Body Keeps the Score: Brain, Mind, and Body in the Healing of Trauma (Unabridged)",
+			"title": "Cosmos",
+			"album": "Cosmos: A Personal Voyage Through Space and Time (Unabridged)",
 		},
-	}}, "The Body Keeps the Score", "Bessel van der Kolk")
-	if subtitled.Title != "The Body Keeps the Score: Brain, Mind, and Body in the Healing of Trauma" {
+	}}, "Cosmos", "Carl Sagan")
+	if subtitled.Title != "Cosmos: A Personal Voyage Through Space and Time" {
 		t.Fatalf("expected subtitled album preserved, got %+v", subtitled)
 	}
 
@@ -645,8 +645,8 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 
 	// 5. Bare colon subtitle after a number in a standalone title is NOT misparsed as a series,
 	// while explicit "Book N:" / "#N:" markers still match.
-	if _, ser, _, ok := ParseSeriesFromTitle("Escape from Camp 14: One Man's Remarkable Odyssey from North Korea to Freedom in the West"); ok {
-		t.Fatalf("expected Escape from Camp 14 colon subtitle NOT to match series, got %q", ser)
+	if _, ser, _, ok := ParseSeriesFromTitle("Apollo 13: The Lost Moon Mission"); ok {
+		t.Fatalf("expected Apollo 13 colon subtitle NOT to match series, got %q", ser)
 	}
 	if gotT, gotS, gotI, ok := ParseSeriesFromTitle("Mistborn Book 1: The Final Empire"); !ok || gotT != "The Final Empire" || gotS != "Mistborn" || gotI != 1 {
 		t.Fatalf("expected explicit 'Book 1:' series match, got (%q, %q, %v, %v)", gotT, gotS, gotI, ok)
@@ -691,12 +691,12 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		"artist": "File wrapped with Mp3Wrap",
 	})
 	for i := 1; i <= 3; i++ {
-		writeTrack(fmt.Sprintf("Beth Brower/Emma Vol %d/book.m4b", i), map[string]string{
-			"title":        fmt.Sprintf("The Unselected Journals of Emma M. Lion: Vol. %d", i),
-			"album":        fmt.Sprintf("The Unselected Journals of Emma M. Lion: Vol. %d (Unabridged)", i),
-			"artist":       "Beth Brower",
-			"album_artist": "Beth Brower",
-			"series":       "The Unselected Journals of Emma M. Lion",
+		writeTrack(fmt.Sprintf("Anthony Trollope/Barsetshire Vol %d/book.m4b", i), map[string]string{
+			"title":        fmt.Sprintf("The Chronicles of Barsetshire: Vol. %d", i),
+			"album":        fmt.Sprintf("The Chronicles of Barsetshire: Vol. %d (Unabridged)", i),
+			"artist":       "Anthony Trollope",
+			"album_artist": "Anthony Trollope",
+			"series":       "The Chronicles of Barsetshire",
 			"part":         fmt.Sprintf("%d", i),
 		})
 	}
@@ -745,8 +745,8 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 	if edwardRow == nil || edwardRow.Title != "Edward II" || edwardRow.Author != "Christopher Marlowe" {
 		t.Fatalf("expected pre-existing Mp3Wrap book self-healed on scan, got %+v", edwardRow)
 	}
-	emma1, _ := database.GetBook("the-unselected-journals-of-emma-m-lion-vol-1")
-	if emma1 == nil || emma1.Title != "The Unselected Journals of Emma M. Lion: Vol. 1" || emma1.SeriesIndex != 1 {
-		t.Fatalf("expected Emma Vol. 1 title preserved and PART=1 parsed, got %+v", emma1)
+	barset1, _ := database.GetBook("the-chronicles-of-barsetshire-vol-1")
+	if barset1 == nil || barset1.Title != "The Chronicles of Barsetshire: Vol. 1" || barset1.SeriesIndex != 1 {
+		t.Fatalf("expected Barsetshire Vol. 1 title preserved and PART=1 parsed, got %+v", barset1)
 	}
 }

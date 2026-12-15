@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import posixpath
 import shutil
 import subprocess
@@ -27,7 +28,6 @@ from varrovox.segment import find_body, parse_xhtml, segment_xhtml, split_senten
 from varrovox.text import Lexicon, parse_script, parse_script_blocks
 
 ROOT = Path(__file__).resolve().parents[1]
-EBOOKS = ROOT / "ebooks"
 
 NS = {
     "c": "urn:oasis:names:tc:opendocument:xmlns:container",
@@ -324,9 +324,16 @@ class TestScriptParsingAndLegacyCompat(unittest.TestCase):
         # Legacy API parse_script still returns (kind, text)
         self.assertEqual(parse_script(md)[0], ("heading", "Foreword."))
 
-        legacy_dir = BOOKS / "unconscious-putting"
-        if legacy_dir.exists():
-            b = Book.load("unconscious-putting")
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_dir = Path(tmp) / "legacy-odyssey"
+            (legacy_dir / "script").mkdir(parents=True)
+            (legacy_dir / "book.toml").write_text(
+                'title = "The Odyssey"\nauthor = "Homer"\nvoice = "bm_lewis"\nlang = "b"\n\n'
+                '[[chapters]]\ntitle = "Book I"\nfile = "01-book-1.md"\n',
+                encoding="utf-8",
+            )
+            (legacy_dir / "script" / "01-book-1.md").write_text("# Book I.\n\nSing in me, Muse.\n", encoding="utf-8")
+            b = Book.load(str(legacy_dir))
             self.assertEqual(b.pause("sentence"), 0.0)
             with self.assertRaises(SystemExit) as cm:
                 package_readaloud(b)
@@ -346,7 +353,7 @@ class TestScriptParsingAndLegacyCompat(unittest.TestCase):
         import tomllib
         from varrovox.epub import toml_str
 
-        raw = "Yet Malachy\x7f-- exasperating\x00and\x1fbeguiling"
+        raw = "Across the wine-dark\x7f-- sea\x00and\x1fharbor"
         encoded = f"description = {toml_str(raw)}\n"
         self.assertNotIn("\x7f", encoded)
         parsed = tomllib.loads(encoded)
@@ -439,13 +446,141 @@ class TestUntrustedEpubPaths(unittest.TestCase):
 
 class TestRealEpubEndToEnd(unittest.TestCase):
     def test_epub2_multi_spine_and_epub3_readaloud_builds(self):
-        # 1. EPUB 2 with multi-spine chapter (Unconscious Putting: ch 1 Foreword + ch 3 Intro spanning 2 spine files)
-        up_epub = EBOOKS / "Unconscious Putting (Stockton, Dave).epub"
-        if up_epub.exists():
-            slug = "_test-m1-up"
+        import varrovox.book as book_mod
+        import varrovox.epub as epub_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            books_dir = tmp_path / "books"
+            books_dir.mkdir()
+            env = {**os.environ, "VARROVOX_BOOKS_DIR": str(books_dir)}
+
+            # 1. EPUB 2 with multi-spine chapter (ch 1 Foreword + ch 3 Intro spanning 2 spine files)
+            epub2_path = tmp_path / "multi-spine.epub"
+            with zipfile.ZipFile(epub2_path, "w") as z:
+                z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+                z.writestr("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Classical Inquiries</dc:title>
+    <dc:creator>Herodotus</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:11111111-2222-3333-4444-555555555555</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="fw" href="foreword.html" media-type="application/xhtml+xml"/>
+    <item id="pf" href="preface.html" media-type="application/xhtml+xml"/>
+    <item id="in1" href="intro1.html" media-type="application/xhtml+xml"/>
+    <item id="in2" href="intro2.html" media-type="application/xhtml+xml"/>
+    <item id="c1" href="ch1.html" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="fw"/>
+    <itemref idref="pf"/>
+    <itemref idref="in1"/>
+    <itemref idref="in2"/>
+    <itemref idref="c1"/>
+  </spine>
+</package>""")
+                z.writestr("OEBPS/toc.ncx", """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="n1" playOrder="1"><navLabel><text>Foreword</text></navLabel><content src="foreword.html"/></navPoint>
+    <navPoint id="n2" playOrder="2"><navLabel><text>Preface</text></navLabel><content src="preface.html"/></navPoint>
+    <navPoint id="n3" playOrder="3"><navLabel><text>Introduction</text></navLabel><content src="intro1.html"/></navPoint>
+    <navPoint id="n4" playOrder="4"><navLabel><text>Chapter 1</text></navLabel><content src="ch1.html"/></navPoint>
+  </navMap>
+</ncx>""")
+                for fname, heading, body in [
+                    ("foreword.html", "Foreword", "This inquiry preserves the memory of ancient deeds."),
+                    ("preface.html", "Preface", "Many cities rose and fell across the sea."),
+                    ("intro1.html", "Introduction", "First came the voyages along the Ionian coast."),
+                    ("intro2.html", "Continued", "Then ambassadors arrived at Sardis before winter."),
+                    ("ch1.html", "Chapter 1", "Croesus ruled Lydia west of the river Halys."),
+                ]:
+                    z.writestr(
+                        f"OEBPS/{fname}",
+                        f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{heading}</title></head>'
+                        f"<body><h1>{heading}</h1><p>{body}</p></body></html>",
+                    )
+
+            # 2. Native EPUB 3.0 (flattened Parts TOC, existing nav.xhtml, footnotes, ISBN-13)
+            epub3_path = tmp_path / "parts-epub3.epub"
+            with zipfile.ZipFile(epub3_path, "w") as z:
+                z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+                z.writestr("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Peloponnesian Chronicles</dc:title>
+    <dc:creator>Thucydides</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:isbn:978-0-14-044908-2</dc:identifier>
+    <meta property="dcterms:modified">2024-01-01T00:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c4" href="ch4.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+    <itemref idref="c3"/>
+    <itemref idref="c4"/>
+  </spine>
+</package>""")
+                z.writestr("OEBPS/nav.xhtml", """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>Contents</title></head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>Contents</h1>
+    <ol>
+      <li><span>Part I: Origins</span>
+        <ol>
+          <li><a href="ch1.xhtml">Chapter 1: Corcyra</a></li>
+          <li><a href="ch2.xhtml">Chapter 2: Potidaea</a></li>
+        </ol>
+      </li>
+      <li><span>Part II: The Archidamian War</span>
+        <ol>
+          <li><a href="ch3.xhtml">Chapter 3: Plataea</a></li>
+          <li><a href="ch4.xhtml">Chapter 4: Mytilene</a></li>
+        </ol>
+      </li>
+    </ol>
+  </nav>
+</body></html>""")
+                for idx, (title, sentence) in enumerate([
+                    ("Chapter 1: Corcyra", "The ships sailed at dawn.<sup><a href=\"#fn1\">1</a></sup>"),
+                    ("Chapter 2: Potidaea", "Envoys debated before the assembly in Sparta."),
+                    ("Chapter 3: Plataea", "Watchmen lit beacons along the ridge."),
+                    ("Chapter 4: Mytilene", "Messengers rowed through the night without stopping."),
+                ], 1):
+                    z.writestr(
+                        f"OEBPS/ch{idx}.xhtml",
+                        f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head>'
+                        f"<body><h1>{title}</h1><p>{sentence}</p></body></html>",
+                    )
+
+            orig_epub_books, orig_book_books = epub_mod.BOOKS, book_mod.BOOKS
+            epub_mod.BOOKS = books_dir
+            book_mod.BOOKS = books_dir
             try:
-                extract(up_epub, slug=slug, force=True)
-                book = Book.load(slug)
+                slug1 = "_test-m1-epub2"
+                extract(epub2_path, slug=slug1, force=True)
+                book = Book.load(slug1)
                 self.assertTrue(book.original_epub.exists())
                 self.assertTrue(book.segments_path.exists())
                 # Inject a fake unknown ID to confirm scan.json flags it, then restore
@@ -461,30 +596,25 @@ class TestRealEpubEndToEnd(unittest.TestCase):
 
                 # Render ch 1 (Foreword) & ch 3 (multi-spine Introduction) via CLI --json to test pure NDJSON stdout
                 proc = subprocess.run(
-                    [sys.executable, "-m", "varrovox.cli", "build", slug, "--only", "1,3", "--readaloud", "--json"],
-                    cwd=ROOT, capture_output=True, text=True, check=True,
+                    [sys.executable, "-m", "varrovox.cli", "build", slug1, "--only", "1,3", "--readaloud", "--json"],
+                    cwd=ROOT, env=env, capture_output=True, text=True, check=True,
                 )
                 events = [json.loads(line) for line in proc.stdout.strip().splitlines()]
                 self.assertTrue(any(e["event"] == "render_done" for e in events))
                 pkg_ev = next(e for e in events if e["event"] == "package_done" and e["format"] == "readaloud")
                 assert_valid_readaloud_epub(self, Path(pkg_ev["path"]), min_smil_files=3)
-            finally:
-                shutil.rmtree(BOOKS / slug, ignore_errors=True)
 
-        # 2. Native EPUB 3.0 (Why We Get Sick — flattened Parts TOC, existing nav.xhtml, footnotes)
-        wwgs_epub = next(EBOOKS.glob("Why We Get Sick*.epub"), None)
-        if wwgs_epub:
-            slug = "_test-m1-wwgs"
-            try:
-                extract(wwgs_epub, slug=slug, force=True)
-                book = Book.load(slug)
-                self.assertGreater(len(book.chapters), 20, "EPUB3 Parts should be flattened into chapters")
-                self.assertEqual(book.meta["isbn"], "9781950665174")
-                render(book, only={1, 2})
-                ra_path = package_readaloud(book)
+                slug2 = "_test-m1-epub3"
+                extract(epub3_path, slug=slug2, force=True)
+                book3 = Book.load(slug2)
+                self.assertEqual(len(book3.chapters), 4, "EPUB3 Parts should be flattened into chapters")
+                self.assertEqual(book3.meta["isbn"], "9780140449082")
+                render(book3, only={1, 2})
+                ra_path = package_readaloud(book3)
                 assert_valid_readaloud_epub(self, ra_path, min_smil_files=2)
             finally:
-                shutil.rmtree(BOOKS / slug, ignore_errors=True)
+                epub_mod.BOOKS = orig_epub_books
+                book_mod.BOOKS = orig_book_books
 
 
 class TestSyntheticFullPipeline(unittest.TestCase):

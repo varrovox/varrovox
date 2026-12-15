@@ -34,5 +34,6 @@ server/internal/api/dist/assets/
 
 # Local machine, agent tooling & private deployment notes
 .claude/
+.cloudflare/
 .impeccable/
 AGENTS.local.md

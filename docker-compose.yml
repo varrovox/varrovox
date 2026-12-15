@@ -46,7 +46,7 @@ services:
   # audiobook scanning & transcoding, without Python). Ideal for browsing, streaming,
   # and e-reader sync on already-prepared libraries. (EPUB extraction, scanning, prep,
   # alignment, and packaging require the default `varrovox` local-worker service.)
-  # Run: docker compose --profile lean up --build
+  # Run: docker compose --profile lean up --build varrovox-lean
   varrovox-lean:
     profiles: ["lean"]
     build:

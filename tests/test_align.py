@@ -104,9 +104,9 @@ def _make_test_epub(path: Path):
     ch0 = """<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Dramatis Personae</title></head><body>
 <h1>DRAMATIS PERSONAE</h1>
-<p>The Warmaster Horus, Commander of the Sons of Horus Legion and supreme leader of the sixty-third expedition fleet.</p>
-<p>Kyril Sindermann, Primary Iterator of the expedition fleet, keeper of ancient secular archives and lore.</p>
-<p>Saul Tarvitz, Captain of the Tenth Company of the Emperor's Children Legion, veteran of Isstvan.</p>
+<p>Miltiades, Commander of the Athenian phalanx and strategist of the sixty-third coastal fleet.</p>
+<p>Callimachus, Polemarch of the eastern assembly, keeper of ancient civic archives and decrees.</p>
+<p>Aristides, Captain of the Tenth Tribal Regiment of Athens, veteran of Delos.</p>
 </body></html>"""
     ch1 = """<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Part One</title></head><body>
@@ -116,9 +116,9 @@ def _make_test_epub(path: Path):
     ch2 = """<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title></head><body>
 <h1>ONE</h1>
-<p>‘I was there,’ said Titus Cassar, his wavering voice barely reaching the back of the chamber. ‘I was there the day that Horus turned his face from the Emperor.’</p>
-<p>From the back of the chamber, deep in the under-decks of the Warmaster’s flagship, Kyril Sindermann watched someone who truly believed in the things he was saying.</p>
-<p>As the primary iterator of the 63rd Expedition on Isstvan III, he envied that certainty.</p>
+<p>‘We stood ready,’ said Marcus Valen, his wavering voice barely reaching the back of the chamber. ‘We stood ready the morning that Darius turned his fleet toward the harbor.’</p>
+<p>From the back of the chamber, deep in the under-decks of the admiral’s flagship, Callimachus watched someone who truly believed in the words he was speaking.</p>
+<p>As the chief chronicler of the 63rd Expedition on Delos III, he admired that certainty.</p>
 </body></html>"""
     ch3 = """<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Two</title></head><body>
@@ -279,10 +279,10 @@ class TestAudiobookProbingAndImport(unittest.TestCase):
 class TestAlignmentPipeline(unittest.TestCase):
     def test_normalize_words_numbers_roman_and_contractions(self):
         self.assertEqual(
-            align.normalize_words("As the 63rd Expedition on Isstvan III, Dr. Horus’s under-decks shone in 1984."),
+            align.normalize_words("As the 63rd Expedition on Delos III, Dr. Darius’s under-decks shone in 1984."),
             [
-                "as", "the", "sixty", "third", "expedition", "on", "isstvan", "three",
-                "doctor", "horuss", "under", "decks", "shone", "in", "nineteen", "eighty", "four",
+                "as", "the", "sixty", "third", "expedition", "on", "delos", "three",
+                "doctor", "dariuss", "under", "decks", "shone", "in", "nineteen", "eighty", "four",
             ],
         )
 
@@ -337,29 +337,29 @@ class TestAlignmentPipeline(unittest.TestCase):
                 ("read", 1100, 1300), ("by", 1300, 1450), ("toby", 1450, 1700), ("longworth", 1700, 2000),
                 # 3.0s - 4.2s: Part One / Long Knives (Dramatis Personae completely skipped!)
                 ("pat", 3000, 3250), ("one", 3250, 3500), ("long", 3600, 3850), ("nives", 3850, 4200),
-                # 5.5s - 13.0s: Chapter One (with misspelled Cassar/Horus/Sindermann + split "some one")
+                # 5.5s - 16.0s: Chapter One (with misspelled Valen/Darius/Callimachus + split "some one")
                 ("chapter", 5500, 5800), ("one", 5800, 6050),
-                ("i", 6200, 6300), ("was", 6300, 6450), ("there", 6450, 6650),
-                ("said", 6650, 6800), ("titus", 6800, 7050), ("chassah", 7050, 7300),
+                ("we", 6200, 6300), ("stood", 6300, 6450), ("ready", 6450, 6650),
+                ("said", 6650, 6800), ("marcus", 6800, 7050), ("valin", 7050, 7300),
                 ("his", 7300, 7450), ("wavering", 7450, 7700), ("voice", 7700, 7900),
                 ("barely", 7900, 8100), ("reaching", 8100, 8300), ("the", 8300, 8400),
                 ("back", 8400, 8550), ("of", 8550, 8650), ("the", 8650, 8750), ("chamber", 8750, 9000),
-                ("i", 9100, 9200), ("was", 9200, 9320), ("there", 9320, 9460), ("the", 9460, 9560),
-                ("day", 9560, 9700), ("that", 9700, 9820), ("horas", 9820, 10020), ("turned", 10020, 10180),
-                ("his", 10180, 10280), ("face", 10280, 10440), ("from", 10440, 10560),
-                ("the", 10560, 10660), ("emperor", 10660, 10950),
+                ("we", 9100, 9200), ("stood", 9200, 9320), ("ready", 9320, 9460), ("the", 9460, 9560),
+                ("morning", 9560, 9700), ("that", 9700, 9820), ("darias", 9820, 10020), ("turned", 10020, 10180),
+                ("his", 10180, 10280), ("fleet", 10280, 10440), ("toward", 10440, 10560),
+                ("the", 10560, 10660), ("harbor", 10660, 10950),
                 ("from", 11050, 11180), ("the", 11180, 11260), ("back", 11260, 11380), ("of", 11380, 11440),
                 ("the", 11440, 11520), ("chamber", 11520, 11700), ("deep", 11700, 11820), ("in", 11820, 11880),
                 ("the", 11880, 11940), ("under", 11940, 12060), ("decks", 12060, 12180), ("of", 12180, 12240),
-                ("the", 12240, 12300), ("warmasters", 12300, 12460), ("flagship", 12460, 12620),
-                ("kiral", 12620, 12760), ("cindemen", 12760, 12920), ("watched", 12920, 13040),
+                ("the", 12240, 12300), ("admirals", 12300, 12460), ("flagship", 12460, 12620),
+                ("kalimakus", 12620, 12920), ("watched", 12920, 13040),
                 ("some", 13040, 13140), ("one", 13140, 13220), ("who", 13220, 13300), ("truly", 13300, 13420),
                 ("believed", 13420, 13560), ("in", 13560, 13620), ("the", 13620, 13680),
-                ("things", 13680, 13800), ("he", 13800, 13860), ("was", 13860, 13940), ("saying", 13940, 14100),
-                ("as", 14200, 14280), ("the", 14280, 14340), ("primary", 14340, 14480), ("iterator", 14480, 14640),
+                ("words", 13680, 13800), ("he", 13800, 13860), ("was", 13860, 13940), ("speaking", 13940, 14100),
+                ("as", 14200, 14280), ("the", 14280, 14340), ("chief", 14340, 14480), ("chronicler", 14480, 14640),
                 ("of", 14640, 14700), ("the", 14700, 14760), ("sixty", 14760, 14880), ("third", 14880, 15000),
-                ("expedition", 15000, 15180), ("on", 15180, 15240), ("istvan", 15240, 15400), ("three", 15400, 15540),
-                ("he", 15540, 15600), ("envied", 15600, 15740), ("that", 15740, 15840), ("certainty", 15840, 16050),
+                ("expedition", 15000, 15180), ("on", 15180, 15240), ("deloss", 15240, 15400), ("three", 15400, 15540),
+                ("he", 15540, 15600), ("admired", 15600, 15740), ("that", 15740, 15840), ("certainty", 15840, 16050),
                 # 16.8s - 19.6s: Chapter Two
                 ("chapter", 16800, 17000), ("two", 17000, 17150),
                 ("perfection", 17200, 17400), ("was", 17400, 17500), ("never", 17500, 17620), ("a", 17620, 17660),
@@ -771,10 +771,10 @@ class TestAlignmentPipeline(unittest.TestCase):
 
             # Emit words covering chapter "One" on track 0 and chapter "Two" on track 5
             ch1_words = align.normalize_words(
-                "One I was there said Titus Cassar his wavering voice barely reaching the back of the chamber "
-                "I was there the day that Horus turned his face from the Emperor "
-                "From the back of the chamber deep in the under decks of the Warmasters flagship "
-                "Kyril Sindermann watched someone who truly believed in the things he was saying"
+                "One We stood ready said Marcus Valen his wavering voice barely reaching the back of the chamber "
+                "We stood ready the morning that Darius turned his fleet toward the harbor "
+                "From the back of the chamber deep in the under decks of the admirals flagship "
+                "Callimachus watched someone who truly believed in the words he was speaking"
             )
             ch2_words = align.normalize_words(
                 "Two Perfection was never a simple goal for the warriors standing in the quiet hall "

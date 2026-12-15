@@ -151,7 +151,7 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 	for _, b := range []db.BookRow{
 		{Slug: "horus-rising", Title: "Horus Rising", Origin: "external", AudioSource: "imported", HasEPUB: false},
 		{Slug: "deadly-dragons", Title: "A Hero's Guide to Deadly Dragons", Author: "David Tennant", Origin: "external", AudioSource: "imported", HasEPUB: false},
-		{Slug: "art-bell-show", Title: "Dark Matter 9/23/2013", Author: "Art Bell", Origin: "external", AudioSource: "imported", HasEPUB: false},
+		{Slug: "radio-episode", Title: "Late Night Radio Show 9/23/2023", Author: "Radio Archive", Origin: "external", AudioSource: "imported", HasEPUB: false},
 	} {
 		if err := database.UpsertBook(b); err != nil {
 			t.Fatalf("UpsertBook %s: %v", b.Slug, err)
@@ -232,7 +232,7 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 	fw, _ := mw.CreateFormFile("file", "custom.jpg")
 	_, _ = fw.Write(makeTestJPEG())
 	_ = mw.Close()
-	upReq := reqAs("POST", "/api/books/art-bell-show/cover", &mb, "admin@test")
+	upReq := reqAs("POST", "/api/books/radio-episode/cover", &mb, "admin@test")
 	upReq.Header.Set("Content-Type", mw.FormDataContentType())
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, upReq)
@@ -245,7 +245,7 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 	bfw, _ := badMW.CreateFormFile("file", "evil.svg")
 	_, _ = bfw.Write([]byte("<svg><script>alert(1)</script></svg>"))
 	_ = badMW.Close()
-	badReq := reqAs("POST", "/api/books/art-bell-show/cover", &badMB, "admin@test")
+	badReq := reqAs("POST", "/api/books/radio-episode/cover", &badMB, "admin@test")
 	badReq.Header.Set("Content-Type", badMW.FormDataContentType())
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, badReq)
@@ -265,7 +265,7 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 		t.Fatalf("expected 3 total, 1 missing cover (deadly-dragons), got %+v", st)
 	}
 
-	// 8. Background bulk enrich job fixes deadly-dragons (author->narrator swap + cover + series) and skips art-bell-show
+	// 8. Background bulk enrich job fixes deadly-dragons (author->narrator swap + cover + series) and skips radio-episode
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, reqAs("POST", "/api/metadata/enrich", strings.NewReader(`{"scope":"missing_any"}`), "admin@test"))
 	if rec.Code != http.StatusAccepted {
@@ -291,9 +291,9 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 	if dd == nil || dd.Author != "Cressida Cowell" || dd.Narrator != "David Tennant" || dd.CoverPath == "" || dd.Series != "How to Train Your Dragon" || dd.SeriesIndex != 6 {
 		t.Fatalf("expected deadly-dragons enriched cleanly, got %+v", dd)
 	}
-	ab, _ := database.GetBook("art-bell-show")
-	if ab == nil || ab.Author != "Art Bell" {
-		t.Fatalf("expected art-bell-show untouched, got %+v", ab)
+	re, _ := database.GetBook("radio-episode")
+	if re == nil || re.Author != "Radio Archive" {
+		t.Fatalf("expected radio-episode untouched, got %+v", re)
 	}
 }
 

@@ -562,12 +562,12 @@ test('findResumeBook, findUpNextSeries, and findSearchEntityMatches respect limi
 
 test('splitTitle splits on colon, middle dot, and em-dash without altering spelling', () => {
   assert.deepEqual(
-    splitTitle('Mornings on Horseback: The Story of an Extraordinary Faimly'),
-    { main: 'Mornings on Horseback', sub: 'The Story of an Extraordinary Faimly' }
+    splitTitle('The Histories: An Extraordinary Chornicle'),
+    { main: 'The Histories', sub: 'An Extraordinary Chornicle' }
   );
   assert.deepEqual(
-    splitTitle('Mornings on Horseback · The Story of an Extraordinary Family'),
-    { main: 'Mornings on Horseback', sub: 'The Story of an Extraordinary Family' }
+    splitTitle('The Histories · An Extraordinary Chronicle'),
+    { main: 'The Histories', sub: 'An Extraordinary Chronicle' }
   );
   assert.deepEqual(
     splitTitle('Plain Title', 'Explicit Subtitle'),
@@ -697,8 +697,8 @@ test('displayBookTitle strips series prefix when leading segment matches book se
   });
   // Non-matching prefix keeps normal main title before separator
   assert.equal(
-    displayBookTitle('Mornings on Horseback: The Story of an Extraordinary Faimly', '', ''),
-    'Mornings on Horseback'
+    displayBookTitle('The Histories: An Extraordinary Chornicle', '', ''),
+    'The Histories'
   );
   assert.equal(
     displayBookTitle('The Way of Kings: Book One of the Stormlight Archive', '', 'The Stormlight Archive'),

@@ -12,7 +12,8 @@ COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
 COPY --from=web /src/server/internal/api/dist ./internal/api/dist
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/varrovox-server ./cmd/varrovox-server
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/varrovox-server ./cmd/varrovox-server \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/vv ./cmd/vv
 
 FROM alpine:3.21 AS server-only
 RUN apk add --no-cache ca-certificates tzdata ffmpeg
@@ -20,6 +21,7 @@ WORKDIR /app
 COPY LICENSE ./
 COPY lexicons/ ./lexicons/
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
+COPY --from=go-build /out/vv /usr/local/bin/vv
 ENV VARROVOX_ROOT=/app VARROVOX_DATA_DIR=/data
 EXPOSE 8080
 VOLUME ["/data"]
@@ -36,6 +38,7 @@ COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN uv sync --frozen --no-dev --no-editable --inexact
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
+COPY --from=go-build /out/vv /usr/local/bin/vv
 ENV VARROVOX_ROOT=/app \
     VARROVOX_DATA_DIR=/data \
     VARROVOX_PYTHON=/app/.venv/bin/python \
@@ -71,6 +74,7 @@ COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN /app/.venv/bin/pip install --no-cache-dir --no-deps .
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
+COPY --from=go-build /out/vv /usr/local/bin/vv
 ENV VARROVOX_ROOT=/app \
     VARROVOX_DATA_DIR=/data \
     VARROVOX_PYTHON=/app/.venv/bin/python \

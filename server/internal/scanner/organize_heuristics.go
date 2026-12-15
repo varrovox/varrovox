@@ -187,7 +187,7 @@ func ParseSeriesFromTitle(raw string) (cleanTitle, seriesName string, seq float6
 
 	// 2. "<Series> 1 - <Title>" (e.g. "Magic Tree House 1 - Dinosaurs Before Dark" or "Magic Tree House 32 -Winter of the Ice Wizard")
 	// Require an explicit "Book" / "#" marker when the separator is ":" so standalone titled books
-	// ending in a number (e.g. "Escape from Camp 14: One Man's Remarkable Odyssey") aren't split into bogus series.
+	// ending in a number (e.g. "Apollo 13: The Lost Moon Mission") aren't split into bogus series.
 	if m := reSeriesPrefixNum.FindStringSubmatch(s); len(m) == 6 {
 		ser := strings.TrimSpace(m[1])
 		marker := strings.TrimSpace(m[2])
@@ -536,7 +536,7 @@ func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
 		u := unitBySlug[b.Slug]
 
 		// Recover blatantly junk/truncated album tags ("Unknown album (...)", "Disc_01", Audible Reels URLs,
-		// Mp3Wrap placeholders, or trailing-colon placeholders like "Magic Tree House Coullection:")
+		// Mp3Wrap placeholders, or trailing-colon placeholders like "Magic Tree House Collection:")
 		// from the folder name or shared chapter titles.
 		if !db.HasLockedField(b.LockedFields, "title") && (IsJunkAudioTitle(ed.title) || strings.HasSuffix(strings.TrimSpace(ed.title), ":")) {
 			chTitle := inferTitleFromChapters(b.ChaptersMeta)
@@ -698,7 +698,7 @@ func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
 			}
 		}
 
-		// Rule B: Broken/identical tag override (e.g. Magic Tree House where 20+ folders all had album="Magic Tree House" or "Disc_111505_1").
+		// Rule B: Broken/identical tag override (e.g. Magic Tree House where 20+ folders all had album="Magic Tree House" or "Disc_01").
 		titleCounts := map[string]int{}
 		distinctUnits := map[string]bool{}
 		for _, u := range sibs {
@@ -1003,7 +1003,7 @@ func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
 			}
 		}
 
-		// Rule E: Large publisher/course catalog folder (e.g. "The Teaching Company~Burnedheal~/" with 274 courses).
+		// Rule E: Large publisher/course catalog folder (e.g. "The Teaching Company~Archive~/" with 274 courses).
 		// Auto-create a collapsed catalog Collection so lecture catalogs don't drown the main shelf!
 		if len(sibs) >= 15 && cleanFolderName != "" && reCatalogDirKeywords.MatchString(rawFolderName) {
 			col, cErr := s.DB.EnsureAutoCollection(cleanFolderName, "catalog", true)

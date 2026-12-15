@@ -3,7 +3,7 @@
 **Goal:** Evolve `varrovox` so converting an EPUB produces sentence-level synced audio and a standards-compliant **Readaloud EPUB3 (Media Overlays / SMIL)** alongside `.m4b`/`.mp3`, plus clean disk/JSON contracts ready for the Phase 2 Go server.
 
 **Dogfooding Exit Criteria:**
-- Convert real EPUBs (both EPUB 2 like *Putting Out of Your Mind* / *Unconscious Putting* and EPUB 3 like *Why We Get Sick*) end-to-end with `varrovox`.
+- Convert real EPUBs (both EPUB 2 like *The Histories* / *The Odyssey* and EPUB 3 like *Pride and Prejudice*) end-to-end with `varrovox`.
 - Produce valid, zero-drift `out/alignment.json`, per-chapter `out/audio/<stem>.m4a`, and `out/readaloud/<Author>/<Title (Year)>/<Title>.epub`.
 - Verify Readaloud EPUB3 structure (valid XML/XHTML, unique IDs, contiguous SMIL `<par>` spans preserving pauses, valid OPF 3.0 manifest + `nav.xhtml` + exact `media:duration`, uncompressed `.m4a` entries) and confirm audio/sync quality.
 - Existing `.m4b` and `--mp3` workflows on legacy untagged books in `books/` continue working without regressions.

@@ -242,7 +242,7 @@ file = "02-part-one-ch-2.md"
 func TestReadBookTomlSanitizesForbiddenControlChars(t *testing.T) {
 	tmp := t.TempDir()
 	tomlPath := filepath.Join(tmp, "book.toml")
-	raw := "title = \"Angela's Ashes\"\nauthor = \"Frank McCourt\"\ndescription = \"Yet Malachy\x7f-- exasperating\x00and\x1fbeguiling\"\n"
+	raw := "title = \"The Odyssey\"\nauthor = \"Homer\"\ndescription = \"Across the wine-dark\x7f-- sea\x00and\x1fharbor\"\n"
 	if err := os.WriteFile(tomlPath, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func TestReadBookTomlSanitizesForbiddenControlChars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadBookToml failed on control chars: %v", err)
 	}
-	if cfg.Title != "Angela's Ashes" || cfg.Description != "Yet Malachy-- exasperatingandbeguiling" {
+	if cfg.Title != "The Odyssey" || cfg.Description != "Across the wine-dark-- seaandharbor" {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
 	}
 }

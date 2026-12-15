@@ -311,8 +311,8 @@ class TestSegmentAndEpubHardening(unittest.TestCase):
         # 2. Author & genre metadata cleanup (including multi-author preservation)
         self.assertEqual(epub_mod.clean_author("graf Leo Tolstoy", is_gutenberg=True), "Leo Tolstoy")
         self.assertEqual(epub_mod.clean_author("Tolstoy, Leo, 1828-1910", is_gutenberg=True), "Leo Tolstoy")
-        self.assertEqual(epub_mod.clean_author("Stockton, Dave"), "Dave Stockton")
-        self.assertEqual(epub_mod.clean_author("Benjamin Bikman, Jason Fung"), "Benjamin Bikman, Jason Fung")
+        self.assertEqual(epub_mod.clean_author("Gaiman, Neil"), "Neil Gaiman")
+        self.assertEqual(epub_mod.clean_author("Neil Gaiman, Terry Pratchett"), "Neil Gaiman, Terry Pratchett")
         self.assertEqual(epub_mod.clean_genre("Adultery -- Fiction", is_gutenberg=True), "Fiction")
         self.assertEqual(epub_mod.clean_genre("History", is_gutenberg=False), "History")
 

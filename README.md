@@ -39,7 +39,7 @@ docker compose up --build
 ```
 
 - **Default (`local-worker`):** All-in-one Go server + on-demand Python Kokoro/alignment worker (CPU). The Python worker spawns on demand, stays warm across Studio previews (~200 ms), and auto-exits after `VARROVOX_WORKER_IDLE` (default `5m`).
-- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, and e-reader sync on already-prepared libraries—use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging, optionally paired with a remote `varrovox agent` for faster chapter rendering).
+- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build varrovox-lean` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, and e-reader sync on already-prepared libraries—use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging, optionally paired with a remote `varrovox agent` for faster chapter rendering).
 - **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` and pass `/dev/dri:/dev/dri` (includes Small-BAR-safe Intel Level Zero driver pins).
 
 To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio duplication, uncomment the external library volumes/vars in [docker-compose.yml](docker-compose.yml):
@@ -66,6 +66,7 @@ Requires **Go 1.26+**, **Node 22+**, **Python 3.12** ([uv](https://docs.astral.s
 
 ```bash
 uv sync                          # install Python pipeline dependencies into .venv/
+uv run python -m spacy download en_core_web_sm
 npm --prefix web ci              # install frontend dependencies
 make build                       # compiles web/ SPA (embedded into Go) -> bin/varrovox-server + bin/vv
 ./bin/varrovox-server            # open http://localhost:8080
@@ -99,7 +100,7 @@ uv run varrovox agent \
 `vv` is a zero-Python Go CLI for inspecting and managing a running Varrovox server over HTTP+JSON (designed for operators, scripts, and LLM agents):
 
 ```bash
-make install-cli                 # installs bin/vv to ~/.local/bin/vv
+make install-cli                 # installs bin/vv to ~/.local/bin/vv (also bundled in Docker as /usr/local/bin/vv)
 ```
 
 Create a revocable `read` or `write` Personal API Token (`vv_...`) in the web UI (**Manage → API tokens**), then initialize a profile:

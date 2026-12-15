@@ -26,7 +26,7 @@
   varrovox agent --url URL --token TOKEN [--name NAME] [--ac-only] [--idle-timeout 300]
       outbound pull-based remote render worker daemon
 
-BOOK is a folder under books/ (e.g. unconscious-putting) or a path.
+BOOK is a folder under books/ (e.g. the-histories) or a path.
 """
 import argparse
 import json

@@ -110,7 +110,7 @@ var (
 	trailingBracketRe    = regexp.MustCompile(`(?i)\s*[\[(]\s*(?:unabridged|abridged|audiobook|mp3|m4b|epub|retail|v\d+|book\s+\d+[^)\]]*|complete[^)\]]*)\s*[\])]\s*$`)
 	dateLikeTitleRe      = regexp.MustCompile(`\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})\b`)
 	urlLikeTitleRe       = regexp.MustCompile(`(?i)(?:https?://|\.com\b|\.org\b|\.net\b|mp3wrap|mp3splt)`)
-	radioShowRe          = regexp.MustCompile(`(?i)\b(?:coast\s+to\s+coast\s+am|art\s+bell|dark\s+matter\s+\d|midnight\s+in\s+the\s+desert|podcast|episode\s+\d+)\b`)
+	radioShowRe          = regexp.MustCompile(`(?i)\b(?:radio\s+(?:show|broadcast|hour|archive)|am\s+radio|talk\s+radio|podcast|episode\s+\d+)\b`)
 	seqNumRe             = regexp.MustCompile(`\d+(?:\.\d+)?`)
 	appleArtworkSizeRe   = regexp.MustCompile(`/\d+x\d+bb\.(jpg|jpeg|png|webp)$`)
 	trailingBookNumRe    = regexp.MustCompile(`(?i)\s*(?:[:,–—-]\s*)?(?:book|vol(?:ume)?\.?|part|#)\s*\d+(?:\.\d+)?\s*$`)

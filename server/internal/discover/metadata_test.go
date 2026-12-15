@@ -174,8 +174,8 @@ func TestBestMetadataMatchNarratorInAuthorAndNonBookSkip(t *testing.T) {
 
 	// Non-book radio broadcasts / raw URLs must be skipped without hitting providers
 	for _, bad := range []db.BookRow{
-		{Title: "Dark Matter 9/23/2013", Author: "Art Bell"},
-		{Title: "Coast To Coast AM 03-26-2014", Author: "! Coast to Coast"},
+		{Title: "Late Night Broadcast 9/23/2023", Author: "Radio Archive"},
+		{Title: "Weekly History Podcast Episode 42", Author: "Podcast Feed"},
 		{Title: "http://mp3splt.sourceforge.net", Author: "File wrapped with Mp3Wrap"},
 	} {
 		skipHit, err := svc.BestMetadataMatch(context.Background(), bad, "auto")

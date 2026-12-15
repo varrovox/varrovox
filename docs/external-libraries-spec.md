@@ -207,7 +207,7 @@ Designed specifically around messy, real-world self-hosted media layouts (Calibr
 
 ### 5.1 Walking & Filtering
 - Walk each enabled root with `filepath.WalkDir`.
-- Skip hidden files/dirs (`.*`, `__MACOSX`), `.varrovoxignore` matches (checked per directory, inherited downward), and root `exclude_globs` (e.g. `! Art Bell`, `! Coast to Coast`, `Bob Kane`).
+- Skip hidden files/dirs (`.*`, `__MACOSX`), `.varrovoxignore` matches (checked per directory, inherited downward), and root `exclude_globs` (e.g. `Podcasts*`, `Radio*`, `Comics*`).
 - Unsupported extensions (`.cbr`, `.cbz`, `.pdf`, `.mobi`, `.azw3`, `.avi`, `.gz`, `.sqlite`, `.zip`, `.txt`, `.m3u`, etc.) are silently counted for the scan summary (`skipped_by_ext`) rather than producing errors.
 - Incremental skip: if a source's `(source_path, size_bytes, mtime_ns)` is unchanged in `book_sources` / `book_audio_tracks`, skip re-reading ZIPs and skip `ffprobe` completely.
 

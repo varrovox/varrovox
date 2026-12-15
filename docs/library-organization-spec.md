@@ -137,7 +137,7 @@ Runs after each root scan (and on-demand via `POST /api/libraries/scan { "reorga
 1. **Numbered Series Folder Detection** (e.g. `Warhammer 40k The Horus Heresy - complete/01. Horus Rising` … `54. The Buried Dagger`):
    - Trigger: ≥3 sibling books under one parent directory with numeric folder/filename prefixes (or ≥2 numbered siblings with distinct authors).
    - Action: Derive clean Series name from parent folder (stripping `- complete`, `Complete Series`, `Audiobooks`, `Books`, `~...~`, and preferring a cleaner shared series substring found in child tags/titles such as `"The Horus Heresy"` when present). Assign `series` + `series_index`, strip leading `"NN. "` from titles, and remove the series name if it polluted `author`.
-2. **Broken / Identical Tag Override** (e.g. `Magic Tree House Books/Magic Tree House 1 - Dinosaurs Before Dark` where ID3 tags all say `album="Magic Tree House"` or `Disc_111505_1`):
+2. **Broken / Identical Tag Override** (e.g. `Magic Tree House Books/Magic Tree House 1 - Dinosaurs Before Dark` where ID3 tags all say `album="Magic Tree House"` or `Disc_01`):
    - Trigger: ≥3 distinct sibling subfolders whose scanned titles collide identically or look like disc/track placeholders (`Disc_*`, `Track*`) while folder names are distinct.
    - Action: Parse each child's folder name for `(series, series_index, title)` and recover clean titles + sequence numbers.
 3. **Shared-Prefix Flat Multi-Book Folder** (e.g. `A to Z Mysteries/A-Z Mysteries - The Absent Author.m4b` …):
@@ -145,7 +145,7 @@ Runs after each root scan (and on-demand via `POST /api/libraries/scan { "reorga
    - Action: Extract `<Prefix>` (or cleaned folder name) as `Series`, strip `<Prefix> - ` from `Title`, and assign natural/alphabetical `series_index` if unnumbered.
 4. **Sibling Author/Narrator Disambiguation** (e.g. `James Swallow/Jonathan Keeble` or `Wolfsbane by Guy Haley` with `artist=Jonathan Keeble`):
    - Collect names appearing as `narrator` across ≥2 siblings; split `<Author>/<KnownNarrator>` into `author` + `narrator`, and recover `<Title> by <RealAuthor>` when `author` matches a sibling narrator.
-5. **Large Publisher / Course Catalog Collection** (e.g. `The Teaching Company~Burnedheal~/` with 274 unnumbered courses):
+5. **Large Publisher / Course Catalog Collection** (e.g. `The Teaching Company~Archive~/` with 274 unnumbered courses):
    - Trigger: Non-series parent folder containing ≥15 unnumbered books matching publisher/course folder patterns (`Teaching Company`, `Great Courses`, `Lectures`, `Courses`) or ≥30 unnumbered books with uniform publisher/generic author.
    - Action: Auto-create a `catalog` Collection with `collapse_on_shelf = true` so those 274 courses collapse to 1 card on the main Library shelf.
 
