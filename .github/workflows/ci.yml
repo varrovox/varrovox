@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Web (typecheck, test, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci
+      - run: npm --prefix web run check
+      - run: npm --prefix web test
+      - run: npm --prefix web run build
+
+  go:
+    name: Go (test -race)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Install ffmpeg for scanner tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Run Go tests with race detector
+        working-directory: server
+        run: go test -race ./...
+
+  python:
+    name: Python (unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg and espeak-ng
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Run offline unit tests
+        run: |
+          .venv/bin/python -m unittest \
+            tests.test_worker \
+            tests.test_agent \
+            tests.test_roman \
+            tests.test_prep \
+            tests.test_align \
+            tests.test_zero_copy_align \
+            tests.test_convert \
+            tests.test_external_extract \
+            tests.test_m4b_publish \
+            tests.test_pipeline_hardening \
+            tests.test_milestone1.TestPhonemesAndLexicon \
+            tests.test_milestone1.TestSegmentation \
+            tests.test_milestone1.TestScriptParsingAndLegacyCompat -v

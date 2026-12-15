@@ -1,0 +1,32 @@
+# Git & local agent/editor files
+.git
+.gitignore
+.claude
+.cloudflare
+.impeccable
+.DS_Store
+.vscode
+.idea
+AGENTS.local.md
+
+# Local runtime state & media (never send into Docker build context)
+books
+ebooks
+voices
+cache
+data
+bin
+
+# Host dependencies & caches (must be built inside the target container OS/arch)
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+web/node_modules
+server/internal/api/dist/assets
+
+# Static landing site & docs not needed in the container image
+site
+docs
+tests

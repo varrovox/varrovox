@@ -39,6 +39,7 @@
   let activeIndex = 0;
   let rafId = 0;
   let isScrubbing = false;
+  let seekGuard = null; // Holds target sentence during SEEK_PREROLL_MS silence lead-in
 
   const PLAY_SVG = '<polygon points="7 4.5 19 12 7 19.5 7 4.5" />';
   const PAUSE_SVG = '<path d="M9 5v14" /><path d="M15 5v14" />';
@@ -141,10 +142,25 @@
     }
     if (!isScrubbing) {
       const ms = passageAudio.currentTime * 1000;
-      updateProgressUI(ms, false);
-      const idx = indexForTime(ms);
-      if (idx !== activeIndex) {
-        setActiveSentence(idx, true);
+      if (seekGuard) {
+        const reachedTarget = ms + HIGHLIGHT_LEAD_MS >= seekGuard.targetStartMs;
+        const jumpedAway = ms < seekGuard.minMs;
+        const expired = performance.now() > seekGuard.untilPerfMs;
+        if (reachedTarget || jumpedAway || expired) {
+          seekGuard = null;
+        }
+      }
+      if (seekGuard) {
+        updateProgressUI(Math.max(ms, seekGuard.targetStartMs), false);
+        if (activeIndex !== seekGuard.idx) {
+          setActiveSentence(seekGuard.idx, true);
+        }
+      } else {
+        updateProgressUI(ms, false);
+        const idx = indexForTime(ms);
+        if (idx !== activeIndex) {
+          setActiveSentence(idx, true);
+        }
       }
     }
     rafId = requestAnimationFrame(tick);
@@ -154,6 +170,7 @@
     if (!passageAudio) return;
     stopClips();
     if (passageAudio.ended || passageAudio.currentTime * 1000 >= getDurationMs() - 100) {
+      seekGuard = null;
       passageAudio.currentTime = 0;
       setActiveSentence(0, true);
     }
@@ -175,9 +192,19 @@
 
   function seekToSentence(idx, autoplay) {
     const clamped = Math.max(0, Math.min(TIMINGS.length - 1, idx));
-    const targetMs = Math.max(0, TIMINGS[clamped].startMs - SEEK_PREROLL_MS);
+    const sentenceStartMs = TIMINGS[clamped].startMs;
+    const targetMs = Math.max(0, sentenceStartMs - SEEK_PREROLL_MS);
+    seekGuard =
+      targetMs < sentenceStartMs
+        ? {
+            idx: clamped,
+            targetStartMs: sentenceStartMs,
+            minMs: Math.max(0, targetMs - 250),
+            untilPerfMs: performance.now() + 2000,
+          }
+        : null;
     setActiveSentence(clamped, true);
-    updateProgressUI(TIMINGS[clamped].startMs, false);
+    updateProgressUI(sentenceStartMs, false);
     if (passageAudio) {
       passageAudio.currentTime = targetMs / 1000;
       if (autoplay) {
@@ -199,6 +226,7 @@
       }
     });
     passageAudio.addEventListener('ended', () => {
+      seekGuard = null;
       setPlayButtonState(false);
       updateProgressUI(getDurationMs(), false);
       if (transportStatus) {
@@ -249,9 +277,11 @@
     };
 
     scrubber.addEventListener('pointerdown', () => {
+      seekGuard = null;
       isScrubbing = true;
     });
     scrubber.addEventListener('input', () => {
+      seekGuard = null;
       isScrubbing = true;
       const ms = Number(scrubber.value) || 0;
       updateProgressUI(ms, true);

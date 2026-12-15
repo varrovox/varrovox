@@ -15,11 +15,12 @@ COPY --from=web /src/server/internal/api/dist ./internal/api/dist
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/varrovox-server ./cmd/varrovox-server
 
 FROM alpine:3.21 AS server-only
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata ffmpeg
 WORKDIR /app
 COPY LICENSE ./
+COPY lexicons/ ./lexicons/
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
-ENV VARROVOX_ROOT=/data VARROVOX_DATA_DIR=/data
+ENV VARROVOX_ROOT=/app VARROVOX_DATA_DIR=/data
 EXPOSE 8080
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/varrovox-server"]
@@ -33,7 +34,7 @@ RUN pip install --no-cache-dir uv && uv sync --frozen --no-dev --no-install-proj
     && /app/.venv/bin/python -m spacy download en_core_web_sm
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
-RUN uv sync --frozen --no-dev --no-editable
+RUN uv sync --frozen --no-dev --no-editable --inexact
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
 ENV VARROVOX_ROOT=/app \
     VARROVOX_DATA_DIR=/data \

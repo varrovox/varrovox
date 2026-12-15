@@ -15,8 +15,9 @@ This file captures the architecture, test commands, and non-obvious invariants s
 Run these before committing changes:
 
 ```bash
-# 1. Frontend typecheck (target: 0 errors, 0 warnings)
+# 1. Frontend typecheck & unit tests (target: 0 errors, 0 warnings)
 npm --prefix web run check
+npm --prefix web test
 
 # 2. Python fast unit tests
 .venv/bin/python -m unittest \

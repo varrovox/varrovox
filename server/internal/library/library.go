@@ -1499,6 +1499,79 @@ func (s *Service) ClearExternalAlignmentOnDisk(slug string) {
 
 // Lexicon reading & writing (book lexicon.toml and shared lexicons/*.toml)
 
+// SeedBundledLexicons copies bundled *.toml shared lexicons (e.g. /app/lexicons in Docker)
+// into s.LexiconsDir on first boot when s.LexiconsDir is missing or has no *.toml files yet.
+// Existing user lexicons and intentional deletions after first boot are never overwritten.
+func (s *Service) SeedBundledLexicons(bundledDir string) (int, error) {
+	if s.LexiconsDir == "" || bundledDir == "" {
+		return 0, nil
+	}
+	absSrc, err := filepath.Abs(bundledDir)
+	if err != nil {
+		return 0, err
+	}
+	absDst, err := filepath.Abs(s.LexiconsDir)
+	if err != nil {
+		return 0, err
+	}
+	if absSrc == absDst {
+		return 0, nil
+	}
+	srcEntries, err := os.ReadDir(absSrc)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if dstEntries, err := os.ReadDir(absDst); err == nil {
+		for _, e := range dstEntries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".toml") {
+				return 0, nil
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return 0, err
+	}
+	var toCopy []string
+	for _, e := range srcEntries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".toml") {
+			toCopy = append(toCopy, e.Name())
+		}
+	}
+	if len(toCopy) == 0 {
+		return 0, nil
+	}
+	if err := os.MkdirAll(absDst, 0o755); err != nil {
+		return 0, err
+	}
+	seeded := 0
+	for _, name := range toCopy {
+		data, err := os.ReadFile(filepath.Join(absSrc, name))
+		if err != nil {
+			return seeded, err
+		}
+		dstPath := filepath.Join(absDst, name)
+		f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return seeded, err
+		}
+		_, werr := f.Write(data)
+		cerr := f.Close()
+		if werr != nil {
+			return seeded, werr
+		}
+		if cerr != nil {
+			return seeded, cerr
+		}
+		seeded++
+	}
+	return seeded, nil
+}
+
 func (s *Service) ListSharedLexicons() ([]SharedLexiconSummary, error) {
 	entries, err := os.ReadDir(s.LexiconsDir)
 	if err != nil {

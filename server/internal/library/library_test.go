@@ -305,3 +305,67 @@ file = "01-ch1.md"
 		t.Fatalf("expected TTS audio and alignment to remain intact")
 	}
 }
+
+func TestSeedBundledLexicons(t *testing.T) {
+	tmp := t.TempDir()
+	bundled := filepath.Join(tmp, "bundled")
+	target := filepath.Join(tmp, "data", "lexicons")
+	if err := os.MkdirAll(bundled, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundled, "english.toml"), []byte("lang = \"b\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundled, "greek.toml"), []byte("lang = \"b\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundled, "README.txt"), []byte("ignore me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &Service{LexiconsDir: target}
+
+	// First boot seeds all bundled *.toml files and ignores non-TOML files.
+	n, err := svc.SeedBundledLexicons(bundled)
+	if err != nil {
+		t.Fatalf("first seed failed: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 seeded lexicons, got %d", n)
+	}
+	if !fileExists(filepath.Join(target, "english.toml")) || !fileExists(filepath.Join(target, "greek.toml")) {
+		t.Fatalf("expected english.toml and greek.toml in %s", target)
+	}
+	if fileExists(filepath.Join(target, "README.txt")) {
+		t.Fatalf("expected non-toml file to be skipped")
+	}
+
+	// Customize one lexicon and remove another; subsequent boot must not overwrite or re-add.
+	if err := os.WriteFile(filepath.Join(target, "english.toml"), []byte("lang = \"a\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(target, "greek.toml")); err != nil {
+		t.Fatal(err)
+	}
+	n, err = svc.SeedBundledLexicons(bundled)
+	if err != nil {
+		t.Fatalf("second seed failed: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("expected 0 seeded when target already populated, got %d", n)
+	}
+	got, _ := os.ReadFile(filepath.Join(target, "english.toml"))
+	if string(got) != "lang = \"a\"\n" {
+		t.Fatalf("expected user-edited lexicon to be preserved, got %q", string(got))
+	}
+	if fileExists(filepath.Join(target, "greek.toml")) {
+		t.Fatalf("expected deleted lexicon not to be restored while other lexicons exist")
+	}
+
+	// Same source and destination is a no-op.
+	sameSvc := &Service{LexiconsDir: bundled}
+	n, err = sameSvc.SeedBundledLexicons(bundled)
+	if err != nil || n != 0 {
+		t.Fatalf("expected same-dir no-op, got n=%d err=%v", n, err)
+	}
+}

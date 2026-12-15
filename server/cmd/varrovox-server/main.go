@@ -64,6 +64,11 @@ func main() {
 		ExportM4BDir: cfg.ExportM4BDir,
 		DB:           database,
 	}
+	if n, err := lib.SeedBundledLexicons(filepath.Join(cfg.RootDir, "lexicons")); err != nil {
+		log.Printf("[varrovox-server] bundled lexicon seed warning: %v", err)
+	} else if n > 0 {
+		log.Printf("[varrovox-server] seeded %d bundled shared lexicon(s) into %s", n, cfg.LexiconsDir)
+	}
 	if err := lib.SyncAll(); err != nil {
 		log.Printf("initial library sync warning: %v", err)
 	}

@@ -1,0 +1,21 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+Please **do not** report security vulnerabilities through public GitHub issues.
+
+Instead, use **GitHub Security Advisories** ("Report a vulnerability" under the **Security** tab of [varrovox/varrovox](https://github.com/varrovox/varrovox/security/advisories/new)) to disclose the issue privately.
+
+Please include:
+- A clear description of the issue and affected component (Go server, auth/tokens, EPUB/file ingestion, Python worker, remote worker agent, or PWA).
+- Steps to reproduce or a minimal proof of concept.
+- Any relevant configuration (`VARROVOX_AUTH_MODE`, proxy setup, Docker target, etc.).
+
+As a side project maintained on a best-effort basis, response times may vary, but security reports affecting authentication, authorization, EPUB script isolation (CSP), or path traversal are prioritized.
+
+## Security Model & Self-Hosting Notes
+
+- **Single-user default (`VARROVOX_AUTH_MODE=none`):** Intended for trusted local networks or loopback behind a reverse proxy. Never expose `VARROVOX_AUTH_MODE=none` directly to the public internet; configure Cloudflare Access (`VARROVOX_CF_ACCESS_TEAM_DOMAIN` + `VARROVOX_CF_ACCESS_AUD`) or trusted reverse-proxy headers (`VARROVOX_TRUST_PROXY_USER_HEADER` + `VARROVOX_TRUSTED_PROXIES`).
+- **EPUB script isolation:** Untrusted EPUBs are rendered inside `foliate-js` iframes protected by a strict `Content-Security-Policy` (`script-src 'self'`).
+- **Remote worker tokens:** `/worker/*` endpoints are disabled (`404`) unless `VARROVOX_WORKER_TOKEN` is configured; use a strong random secret (32+ bytes) and prefer LAN/Tailscale or TLS transport.
+- **Scoped API tokens (`vv_...`):** Personal API tokens cannot access `/api/me/sync` e-reader credentials or mint/revoke API tokens.

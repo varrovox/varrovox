@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://varrovox.com/sitemap.xml

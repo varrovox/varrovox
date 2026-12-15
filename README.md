@@ -6,6 +6,14 @@ Varrovox unifies DRM-free ebooks, human-narrated audiobooks, and locally synthes
 
 > **Project status & scope:** Built and proven for personal/family self-hosting. English-first TTS and forced alignment; **DRM-free files only** (Varrovox never includes or documents DRM removal tools). Best-effort maintenance—bug reports and PRs are welcome.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/assets/shelf-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="site/assets/shelf-light.webp">
+    <img alt="Varrovox Quiet Shelf library view showing public-domain books across Synced, Audio, and Text-only states" src="site/assets/shelf-light.webp" width="900">
+  </picture>
+</p>
+
 ---
 
 ## Highlights
@@ -31,7 +39,7 @@ docker compose up --build
 ```
 
 - **Default (`local-worker`):** All-in-one Go server + on-demand Python Kokoro/alignment worker (CPU). The Python worker spawns on demand, stays warm across Studio previews (~200 ms), and auto-exits after `VARROVOX_WORKER_IDLE` (default `5m`).
-- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build` (~25–40 MB RAM; ideal for browsing, streaming, or delegating synthesis to a remote `varrovox agent`).
+- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, and e-reader sync on already-prepared libraries—use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging, optionally paired with a remote `varrovox agent` for faster chapter rendering).
 - **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` and pass `/dev/dri:/dev/dri` (includes Small-BAR-safe Intel Level Zero driver pins).
 
 To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio duplication, uncomment the external library volumes/vars in [docker-compose.yml](docker-compose.yml):
@@ -208,7 +216,7 @@ uv run varrovox build some-book --only 1,4 --readaloud       # quick partial ren
 
 Varrovox is built and maintained as a side project. Bug reports, hardware/EPUB edge cases, shared pronunciation fixes (`lexicons/*.toml`), and focused pull requests are welcome — please open an issue to discuss larger changes before writing code.
 
-See [AGENTS.md](AGENTS.md) for architecture notes, critical invariants, and the local verification commands (`npm --prefix web run check`, Python unit tests, and `go test -race ./...`). Contributions are licensed under the project's `AGPL-3.0-only` license.
+See [AGENTS.md](AGENTS.md) for architecture notes, critical invariants, and the local verification commands (`npm --prefix web run check`, `npm --prefix web test`, Python unit tests, and `go test -race ./...`). Contributions are licensed under the project's `AGPL-3.0-only` license. To report a security vulnerability privately, see [SECURITY.md](SECURITY.md).
 
 ---
 

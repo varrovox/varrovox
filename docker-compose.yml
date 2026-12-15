@@ -42,7 +42,10 @@ services:
       - ./cache:/data/cache
     restart: unless-stopped
 
-  # Ultra-lean Go-only profile (~25 MB RAM; for browsing/streaming or future remote cloud worker)
+  # Ultra-lean Go-only profile (~25-40 MB RAM; includes ffmpeg/ffprobe for external
+  # audiobook scanning & transcoding, without Python). Ideal for browsing, streaming,
+  # and e-reader sync on already-prepared libraries. (EPUB extraction, scanning, prep,
+  # alignment, and packaging require the default `varrovox` local-worker service.)
   # Run: docker compose --profile lean up --build
   varrovox-lean:
     profiles: ["lean"]
@@ -51,8 +54,11 @@ services:
       target: server-only
     ports:
       - "8080:8080"
+    environment:
+      VARROVOX_ADDR: ":8080"
     volumes:
       - ./data:/data
       - ./books:/data/books
       - ./lexicons:/data/lexicons
+      - ./cache:/data/cache
     restart: unless-stopped
