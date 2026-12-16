@@ -203,7 +203,7 @@ func (s *Server) canUserSeeEvent(u auth.User, ev events.Event) bool {
 		}
 		return false
 	}
-	if u.IsAdmin || len(u.AllowedTags) == 0 {
+	if u.IsAdmin {
 		return true
 	}
 	switch d := ev.Data.(type) {

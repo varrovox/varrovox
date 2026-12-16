@@ -5,14 +5,14 @@
 // Offline book content (segmented EPUB, alignment, audio chapters, covers, annotations)
 // is stored in IndexedDB directly by the app.
 
-const CACHE_VERSION = "f542c76678d7";
+const CACHE_VERSION = "9f6b81fdd5c2";
 const CACHE_NAME = `varrovox-shell-${CACHE_VERSION}`;
 const ASSETS_CACHE = 'varrovox-assets-v1';
 const PRECACHE_URLS = [
   "/",
-  "/assets/epub-D0TVbHhi.js",
+  "/assets/epub-oS7x91lm.js",
   "/assets/index-BF2vo9T1.css",
-  "/assets/index-BMbWdbDc.js",
+  "/assets/index-xZVtfMoW.js",
   "/assets/paginator-sOM65Gn3.js",
   "/assets/search-DFtD2c8n.js",
   "/assets/zip-Y2spjjw9.js",

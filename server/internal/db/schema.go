@@ -503,6 +503,14 @@ func Open(path string) (*DB, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("backfill organization: %w", err)
 	}
+	if path != "" && path != ":memory:" {
+		for _, p := range []string{path, path + "-wal", path + "-shm"} {
+			if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+				// Best-effort on sidecar files; surface errors only on the main DB file if needed.
+				_ = err
+			}
+		}
+	}
 	return d, nil
 }
 

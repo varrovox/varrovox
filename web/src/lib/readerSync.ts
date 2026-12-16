@@ -135,3 +135,24 @@ export function targetPageForWrappedSpan(
   }
   return { firstPage, targetPage: pages[pages.length - 1], spansMultiplePages: true };
 }
+
+const ALLOWED_EXTERNAL_LINK_PROTOCOLS = new Set(['https:', 'http:', 'mailto:']);
+
+/**
+ * Validate an external link href emitted by foliate-js before opening it.
+ * Blocks non-web URI schemes (e.g. file:, javascript:, smb:, tel:) from untrusted EPUBs.
+ */
+export function sanitizeExternalLinkUrl(rawHref: unknown): string | null {
+  if (typeof rawHref !== 'string') return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_EXTERNAL_LINK_PROTOCOLS.has(parsed.protocol)) {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}

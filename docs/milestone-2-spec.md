@@ -1,5 +1,7 @@
 # Milestone 2 Specification — Self-Hosted Library & Prep Studio
 
+> **Status:** Implemented (historical milestone specification).
+
 **Goal:** Build the lean, low-resource **Go + SQLite + embedded Svelte/TS** self-hosted server on top of Milestone 1’s `books/` folder contract so you can drop in EPUBs, prep/proof pronunciations in the browser (with optional AI proposals), render locally via an on-demand `varrovox` worker, export `.m4b` / Readaloud `.epub`, and preview synced audio + text immediately in your browser.
 
 **Exit Criteria:**

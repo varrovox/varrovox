@@ -19,6 +19,7 @@ import {
   audioBlobKey,
   coverBlobKey,
   epubBlobKey,
+  getOfflineDbUser,
   idbDeleteBlob,
   idbDeleteBookAndBlobs,
   idbDeleteSyncOp,
@@ -36,10 +37,33 @@ import {
   idbUpdateBook,
   idbUpdateSyncOp,
   isIndexedDBAvailable,
+  normalizeOfflineUserId,
+  setOfflineDbUser,
   type OfflineAudioEntry,
   type OfflineBookRecord,
   type SyncOp,
 } from './offlineDb';
+
+const LAST_OFFLINE_USER_KEY = 'varrovox:last_offline_user';
+
+function readLastUserHint(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(LAST_OFFLINE_USER_KEY);
+    return raw ? normalizeOfflineUserId(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastUserHint(userId: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(LAST_OFFLINE_USER_KEY, normalizeOfflineUserId(userId));
+  } catch {
+    // ignore storage quota / private-browsing errors
+  }
+}
 
 export interface OfflineBookSummary {
   slug: string;
@@ -283,6 +307,7 @@ class OfflineManager {
   /** Slugs being removed: an aborted download must not write its record back. */
   private removing = new Set<string>();
   private initPromise: Promise<void> | null = null;
+  private userExplicitlySet = false;
   private flushPromise: Promise<{ syncedProgress: number; syncedAnnotations: number }> | null = null;
   private flushScopeSlug: string | undefined = undefined;
   private rerunFlushAll = false;
@@ -308,6 +333,13 @@ class OfflineManager {
       return;
     }
     try {
+      if (!this.userExplicitlySet) {
+        const hint = readLastUserHint();
+        if (hint && hint !== this.currentUserId) {
+          this.currentUserId = hint;
+          await setOfflineDbUser(hint);
+        }
+      }
       await this.reloadIndex();
       await this.refreshPendingCount();
       await this.refreshStorageStats();
@@ -333,11 +365,32 @@ class OfflineManager {
     }
   }
 
-  setCurrentUser(userId: string) {
-    const norm = (userId || 'default').trim().toLowerCase() || 'default';
-    if (this.currentUserId !== norm) {
-      this.currentUserId = norm;
-      this.refreshPendingCount().catch(() => {});
+  async setCurrentUser(userId: string): Promise<void> {
+    const norm = normalizeOfflineUserId(userId);
+    this.userExplicitlySet = true;
+    writeLastUserHint(norm);
+    if (this.currentUserId === norm && getOfflineDbUser() === norm) {
+      return;
+    }
+    // Cancel any in-flight downloads from the previous user and clear in-memory state
+    // before switching to the new user's isolated IndexedDB partition.
+    for (const slug of Array.from(this.controllers.keys())) {
+      this.cancelDownload(slug);
+    }
+    this.currentUserId = norm;
+    this.savedBooks = {};
+    this.activeDownloads = {};
+    this.pendingSyncCount = 0;
+    this.storageStats = { usedOfflineBytes: 0, bookCount: 0 };
+    await setOfflineDbUser(norm);
+    if (this.supported) {
+      try {
+        await this.reloadIndex();
+        await this.refreshPendingCount();
+        await this.refreshStorageStats();
+      } catch (e) {
+        logIdbError('setCurrentUser reload', e);
+      }
     }
   }
 
@@ -400,9 +453,7 @@ class OfflineManager {
     }
     try {
       const ops = await idbListSyncOps();
-      const mine = ops.filter(
-        (op) => op.user_id === this.currentUserId || op.user_id === 'default' || this.currentUserId === 'default'
-      );
+      const mine = ops.filter((op) => normalizeOfflineUserId(op.user_id) === this.currentUserId);
       this.pendingSyncCount = mine.length;
     } catch {
       this.pendingSyncCount = 0;
@@ -411,7 +462,7 @@ class OfflineManager {
 
   async cacheServerMeta(meta: ServerMeta): Promise<void> {
     if (!this.supported) return;
-    this.setCurrentUser(meta.current_user?.id || 'default');
+    await this.setCurrentUser(meta.current_user?.id || 'default');
     try {
       await idbPutMetaCache('server_meta', meta);
     } catch (e) {
@@ -623,7 +674,7 @@ class OfflineManager {
       const rec = record;
       if (!rec) return;
       await idbUpdateBook(slug, (cur) => {
-        if (cur) {
+        if (cur && normalizeOfflineUserId(cur.user_id) === this.currentUserId) {
           if (checkpointed) {
             rec.annotations = cur.annotations;
           } else {
@@ -1353,7 +1404,7 @@ class OfflineManager {
       const allOps = await idbListSyncOps();
       const ops = allOps.filter((op) => {
         if (opts?.slug && op.slug !== opts.slug) return false;
-        return op.user_id === this.currentUserId || op.user_id === 'default' || this.currentUserId === 'default';
+        return normalizeOfflineUserId(op.user_id) === this.currentUserId;
       });
       if (ops.length === 0) return { syncedProgress: 0, syncedAnnotations: 0 };
 

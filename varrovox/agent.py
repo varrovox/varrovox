@@ -374,6 +374,7 @@ class AgentClient:
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
+        max_bytes: int | None = None,
     ) -> tuple[int, bytes]:
         if not path.startswith("/"):
             raise ValueError(f"Expected server-relative path, got {path!r}")
@@ -382,7 +383,12 @@ class AgentClient:
         try:
             with self._opener(req, timeout) as resp:
                 status = getattr(resp, "status", None) or resp.getcode()
-                body = resp.read()
+                if max_bytes is not None:
+                    body = resp.read(max_bytes + 1)
+                    if len(body) > max_bytes:
+                        raise BundleSecurityError(f"Response from {path!r} exceeds safety limit ({max_bytes} bytes)")
+                else:
+                    body = resp.read()
                 return int(status), body
         except urllib.error.HTTPError as exc:
             body_text = ""
@@ -416,7 +422,7 @@ class AgentClient:
         if parsed.scheme or parsed.netloc:
             raise BundleSecurityError(f"refusing cross-origin bundle_url: {bundle_url!r}")
         path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-        status, body = self._request("GET", path, timeout=60.0)
+        status, body = self._request("GET", path, timeout=60.0, max_bytes=MAX_BUNDLE_TOTAL_BYTES)
         if status != 200:
             raise AgentHTTPError(status, "unexpected bundle status")
         return body

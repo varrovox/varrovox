@@ -1783,31 +1783,37 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
+    { name = "huggingface-hub" },
     { name = "kokoro" },
     { name = "lxml" },
     { name = "markdown-it-py" },
     { name = "mobi" },
+    { name = "numpy" },
     { name = "pdfminer-six" },
     { name = "pillow" },
     { name = "pypdfium2" },
     { name = "python-docx" },
     { name = "soundfile" },
     { name = "striprtf" },
+    { name = "transformers" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4" },
+    { name = "huggingface-hub" },
     { name = "kokoro", specifier = ">=0.9" },
     { name = "lxml" },
     { name = "markdown-it-py", specifier = ">=3.0" },
     { name = "mobi", specifier = ">=0.4" },
+    { name = "numpy" },
     { name = "pdfminer-six", specifier = ">=20240706" },
     { name = "pillow", specifier = ">=10.0" },
     { name = "pypdfium2", specifier = ">=4.30" },
     { name = "python-docx", specifier = ">=1.1" },
     { name = "soundfile" },
     { name = "striprtf", specifier = ">=0.0.29" },
+    { name = "transformers", specifier = ">=4.48" },
 ]
 
 [[package]]

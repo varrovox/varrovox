@@ -45,6 +45,8 @@ from .epub_build import (
 )
 from .xmlutil import (
     EPUB_NSMAP,
+    MAX_ZIP_ENTRY_BYTES,
+    MAX_ZIP_TOTAL_BYTES,
     NAV_FILENAME,
     OPF_NS,
     TocNode,
@@ -56,6 +58,7 @@ from .xmlutil import (
     parse_opf_metadata_bytes,
     read_epub_package,
     safe_xml_parser,
+    safe_zip_read,
     title_from_filename,
 )
 
@@ -93,15 +96,38 @@ def _check_file_size_limit(path: Path, max_bytes: int = MAX_DOC_RAW_BYTES) -> No
         raise ValueError(f"{path.name} is too large ({sz // (1024 * 1024)} MiB; limit {max_bytes // (1024 * 1024)} MiB)")
 
 
-def _check_zip_uncompressed_limit(path: Path, max_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES) -> None:
+def _check_zip_uncompressed_limit(
+    path: Path,
+    max_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES,
+    max_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
+) -> None:
+    """Stream-verify actual decompressed ZIP bytes (never trusting spoofable central-directory headers)."""
     with zipfile.ZipFile(path, "r") as zf:
         total = 0
         for info in zf.infolist():
-            total += max(0, int(info.file_size))
-            if total > max_bytes:
+            if info.is_dir():
+                continue
+            if info.file_size > max_entry_bytes:
                 raise ValueError(
-                    f"{path.name} expands past the {max_bytes // (1024 * 1024)} MiB uncompressed safety limit"
+                    f"{path.name} entry {info.filename!r} exceeds the {max_entry_bytes // (1024 * 1024)} MiB entry safety limit"
                 )
+            entry_total = 0
+            with zf.open(info, "r") as fp:
+                while True:
+                    chunk = fp.read(65536)
+                    if not chunk:
+                        break
+                    n = len(chunk)
+                    entry_total += n
+                    total += n
+                    if entry_total > max_entry_bytes:
+                        raise ValueError(
+                            f"{path.name} entry {info.filename!r} expands past the {max_entry_bytes // (1024 * 1024)} MiB safety limit"
+                        )
+                    if total > max_bytes:
+                        raise ValueError(
+                            f"{path.name} expands past the {max_bytes // (1024 * 1024)} MiB uncompressed safety limit"
+                        )
 
 
 def _check_mobi_drm(src_path: Path) -> None:
@@ -149,8 +175,9 @@ def _repair_epub_toc_if_needed(epub_path: Path, fallback_title: str, *, check_li
             except (ValueError, KeyError, etree.XMLSyntaxError):
                 pass
             spine_nodes: list[TocNode] = []
+            read_budget = [MAX_ZIP_TOTAL_BYTES]
             for idx, href in enumerate(spine, 1):
-                raw = zf.read(href)
+                raw = safe_zip_read(zf, href, budget=read_budget)
                 soup = BeautifulSoup(raw, "lxml")
                 h = soup.find(["h1", "h2", "h3", "title"])
                 ch_title = clean_title(h.get_text(" ", strip=True) if h else "", fallback=f"Section {idx}")
@@ -171,7 +198,8 @@ def _repair_epub_toc_if_needed(epub_path: Path, fallback_title: str, *, check_li
     tmp_path = Path(tmp_name)
     try:
         with zipfile.ZipFile(epub_path, "r") as zin, zipfile.ZipFile(tmp_path, "w") as zout:
-            opf_raw = zin.read(opf_path)
+            copy_budget = [MAX_ZIP_TOTAL_BYTES]
+            opf_raw = safe_zip_read(zin, opf_path, budget=copy_budget)
             opf_root = etree.fromstring(opf_raw, parser=safe_xml_parser())
             manifest_el = opf_root.find(f"{{{OPF_NS}}}manifest")
             if manifest_el is None:
@@ -201,7 +229,7 @@ def _repair_epub_toc_if_needed(epub_path: Path, fallback_title: str, *, check_li
                 if info.filename == opf_path:
                     zout.writestr(info.filename, new_opf, compress_type=zipfile.ZIP_DEFLATED)
                 else:
-                    zout.writestr(info, zin.read(info.filename))
+                    zout.writestr(info, safe_zip_read(zin, info.filename, budget=copy_budget))
             zout.writestr(nav_href, nav_bytes, compress_type=zipfile.ZIP_DEFLATED)
         os.replace(tmp_path, epub_path)
         return True
@@ -427,14 +455,15 @@ def _rebuild_broken_epub(
     meta = parse_opf_metadata_bytes(b"")
     cover_tuple: tuple[bytes, str] | None = None
     with zipfile.ZipFile(broken_epub, "r") as zf:
+        rebuild_budget = [MAX_ZIP_TOTAL_BYTES]
         opf_names = [n for n in zf.namelist() if n.lower().endswith(".opf")]
         if opf_names:
-            meta = parse_opf_metadata_bytes(zf.read(opf_names[0]))
+            meta = parse_opf_metadata_bytes(safe_zip_read(zf, opf_names[0], budget=rebuild_budget))
             if meta["cover_href"]:
                 opf_base = posixpath.dirname(opf_names[0])
                 c_href = posixpath.normpath(posixpath.join(opf_base, urllib.parse.unquote(meta["cover_href"])))
                 if c_href in zf.namelist():
-                    cdata = zf.read(c_href)
+                    cdata = safe_zip_read(zf, c_href, budget=rebuild_budget)
                     cmt = media_type_for_bytes(cdata, c_href)
                     if cmt in ALLOWED_IMAGE_MEDIA_TYPES:
                         cover_tuple = (cdata, cmt)
@@ -444,7 +473,7 @@ def _rebuild_broken_epub(
             if n.lower().endswith((".xhtml", ".html", ".htm")) and not posixpath.basename(n).startswith(".")
         )
         for idx, name in enumerate(html_names, 1):
-            raw = zf.read(name).decode("utf-8", errors="replace")
+            raw = safe_zip_read(zf, name, budget=rebuild_budget).decode("utf-8", errors="replace")
             soup = BeautifulSoup(raw, "lxml")
             body = soup.body or soup
             if not body.get_text(" ", strip=True):

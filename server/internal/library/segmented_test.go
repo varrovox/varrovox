@@ -160,3 +160,21 @@ func TestBuildEPUBManifestOmitsInvalidUTF8FromInline(t *testing.T) {
 		t.Fatalf("expected invalid UTF-8 toc.ncx to remain listed in manifest.Sizes, got size=%d ok=%v", sz, ok)
 	}
 }
+
+func TestEnsureSegmentedEPUBRejectsZipBombEntry(t *testing.T) {
+	// 65 MiB of zeros compresses to ~65 KB in ZIP but exceeds the 64 MiB per-entry cap.
+	bomb := make([]byte, 65<<20)
+	svc, slug := writeTestSegmentedEPUBBook(t, map[string][]byte{
+		"META-INF/container.xml": []byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`),
+		"OEBPS/book.opf":         []byte(`<?xml version="1.0"?><package version="2.0" xmlns="http://www.idpf.org/2007/opf"><manifest/></package>`),
+		"OEBPS/huge.bin":         bomb,
+	})
+
+	if _, err := svc.EnsureSegmentedEPUB(slug); err == nil {
+		t.Fatal("expected EnsureSegmentedEPUB to reject entry exceeding 64 MiB uncompressed limit")
+	}
+	matches, _ := filepath.Glob(filepath.Join(svc.BooksDir, slug, "out", ".segmented-*.epub"))
+	if len(matches) != 0 {
+		t.Fatalf("expected temp segmented epub files cleaned up on error, found %v", matches)
+	}
+}

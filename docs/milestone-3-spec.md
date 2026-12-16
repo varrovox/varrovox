@@ -1,5 +1,7 @@
 # Milestone 3 Specification — First-Party Synced Reader & Player (Web / PWA)
 
+> **Status:** Implemented (historical milestone specification).
+
 **Goal:** Upgrade Milestone 2’s chapter transcript preview into a genuine, daily-driver **synced EPUB3 reader and audiobook player** (`foliate-js` + Svelte 5 PWA) that unlocks the four "live" superpowers static `.m4b` / Readaloud `.epub` exports cannot do—while keeping every file on disk open and ejectable.
 
 **Dogfooding Exit Criteria:**

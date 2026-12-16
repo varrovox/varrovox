@@ -466,15 +466,41 @@ class TestUntrustedEpubPaths(unittest.TestCase):
         from varrovox.xmlutil import safe_zip_read
 
         html_with_script = (
-            b'<html xmlns="http://www.w3.org/1999/xhtml"><head><script src="/api/books/x/cover"></script></head>'
-            b'<body><p>Before.<script>alert(1)</script> After.</p></body></html>'
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+            b'<script src="/api/books/x/cover"></script>'
+            b'<meta http-equiv="refresh" content="0;url=https://evil.example"/>'
+            b'<base href="https://evil.example/"/>'
+            b'</head>'
+            b'<body>'
+            b'<form method="POST" action="/api/books/sync"><button type="submit">Go</button></form>'
+            b'<iframe src="/api/meta"></iframe>'
+            b'<p onclick="alert(2)">Before.<script>alert(1)</script> '
+            b'<a href="javascript:alert(3)">Bad</a> '
+            b'<img src="data:image/png;base64,iVBORw0KGgo=" alt="ok"/> After.</p>'
+            b'</body></html>'
         )
         tagged, blocks = segment_xhtml(html_with_script, 0, "ch1.xhtml")
-        self.assertNotIn(b"<script", tagged)
-        self.assertNotIn(b"alert(1)", tagged)
+        for forbidden in (b"<script", b"alert(1)", b"<form", b"<iframe", b"http-equiv", b"<base", b"onclick", b"javascript:"):
+            self.assertNotIn(forbidden, tagged)
+        self.assertIn(b"data:image/png;base64,", tagged)
         spoken = " ".join(seg.spoken_text for b in blocks for seg in b.segments)
         self.assertIn("Before.", spoken)
         self.assertIn("After.", spoken)
+
+        # Audiobook sidecar cover extraction must reject non-image files (e.g. HTML/JS disguised as cover.jpg).
+        from varrovox.audiobook import AudiobookProbe, extract_cover
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            fake_cover = tpath / "cover.jpg"
+            fake_cover.write_bytes(b"<html><script>alert(1)</script></html>")
+            out_dir = tpath / "book"
+            out_dir.mkdir()
+            probe = AudiobookProbe(
+                title="T", author="A", narrator="", year=None, genre="", description="",
+                tracks=[], chapters=[], total_duration_ms=0, cover_path=fake_cover,
+            )
+            self.assertEqual(extract_cover(probe, out_dir), "")
+            self.assertFalse((out_dir / "cover.jpg").exists())
 
         with tempfile.TemporaryDirectory() as tmp:
             zpath = Path(tmp) / "bomb.epub"

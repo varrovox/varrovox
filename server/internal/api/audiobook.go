@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -20,7 +21,53 @@ import (
 	"github.com/varrovox/varrovox/server/internal/model"
 )
 
+const (
+	uploadSessionTTL    = 24 * time.Hour
+	maxUploadSessionCnt = 64
+)
+
 var uploadSessionIDRe = regexp.MustCompile(`^sess-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func uploadSessionLastMod(dir string) time.Time {
+	var newest time.Time
+	if st, err := os.Stat(dir); err == nil {
+		newest = st.ModTime()
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return newest
+	}
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+	}
+	return newest
+}
+
+// pruneStaleUploadSessions deletes abandoned sess-* chunk upload folders older than maxAge
+// and returns the count of remaining active upload sessions.
+func pruneStaleUploadSessions(uploadsRoot string, maxAge time.Duration) int {
+	entries, err := os.ReadDir(uploadsRoot)
+	if err != nil {
+		return 0
+	}
+	cutoff := time.Now().Add(-maxAge)
+	active := 0
+	for _, e := range entries {
+		if !e.IsDir() || !uploadSessionIDRe.MatchString(e.Name()) {
+			continue
+		}
+		dir := filepath.Join(uploadsRoot, e.Name())
+		lastMod := uploadSessionLastMod(dir)
+		if !lastMod.IsZero() && lastMod.Before(cutoff) {
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		active++
+	}
+	return active
+}
 
 func (s *Server) uploadSessionDir(id string) (string, error) {
 	if !uploadSessionIDRe.MatchString(id) {
@@ -88,6 +135,11 @@ func scanUploadSession(dir string) (epubs []string, audios []string, err error) 
 
 func (s *Server) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	uploadsRoot := filepath.Join(s.Cfg.CacheDir, "uploads")
+	if active := pruneStaleUploadSessions(uploadsRoot, uploadSessionTTL); active >= maxUploadSessionCnt {
+		writeErr(w, http.StatusTooManyRequests, fmt.Errorf("too many active upload sessions; finish or delete pending uploads first"))
 		return
 	}
 	id := "sess-" + uuid.NewString()

@@ -52,6 +52,7 @@
   import {
     findSegmentAtTime,
     HIGHLIGHT_LEAD_MS,
+    sanitizeExternalLinkUrl,
     seekStartMSForSeg,
     targetPageForWrappedSpan,
   } from '../lib/readerSync';
@@ -1174,6 +1175,15 @@
 
       // Pre-resolve local cover blob for offline Lock Screen MediaSession artwork
       covers.ensureOffline(mountedSlug, { eager: true });
+
+      // Intercept external links from untrusted EPUBs so only http(s)/mailto open with noopener,noreferrer.
+      viewEl.addEventListener('external-link', (ev: CustomEvent) => {
+        ev.preventDefault();
+        const safeUrl = sanitizeExternalLinkUrl(ev.detail?.href);
+        if (safeUrl) {
+          window.open(safeUrl, '_blank', 'noopener,noreferrer');
+        }
+      });
 
       viewEl.addEventListener('load', (ev: CustomEvent) => {
         const { doc, index } = ev.detail as { doc: Document; index: number };

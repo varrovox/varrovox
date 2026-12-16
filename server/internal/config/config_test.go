@@ -56,3 +56,20 @@ func TestDataDirDefaultsAndLegacyEnvOverride(t *testing.T) {
 		t.Fatalf("BooksDir = %q, want /data/books", cfg.BooksDir)
 	}
 }
+
+func TestDevOriginValidation(t *testing.T) {
+	valid := []string{"", "http://localhost:5173", "https://dev.example.com"}
+	for _, origin := range valid {
+		cfg := Config{AuthMode: "none", DevOrigin: origin}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid DevOrigin %q, got err=%v", origin, err)
+		}
+	}
+	invalid := []string{"*", "http://localhost:5173/path", "http://localhost:5173?x=1", "ftp://localhost:5173", "http://*.example.com", "not-a-url"}
+	for _, origin := range invalid {
+		cfg := Config{AuthMode: "none", DevOrigin: origin}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected invalid DevOrigin %q to fail Validate()", origin)
+		}
+	}
+}

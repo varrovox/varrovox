@@ -270,6 +270,10 @@ func (s *Server) handleOPDSSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		}
 		feed.Entries = append(feed.Entries, opdsEntryForBook(base, now, e.Book, pref))
 	}
+	if !u.IsAdmin && len(feed.Entries) == 0 {
+		http.Error(w, "Not Found", http.StatusNotFound)
+		return
+	}
 	writeOPDSFeed(w, feed, opdsAcqType)
 }
 
@@ -364,6 +368,10 @@ func (s *Server) handleOPDSAuthorBooks(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		feed.Entries = append(feed.Entries, opdsEntryForBook(base, now, b, ""))
+	}
+	if !u.IsAdmin && len(feed.Entries) == 0 {
+		http.Error(w, "Not Found", http.StatusNotFound)
+		return
 	}
 	writeOPDSFeed(w, feed, opdsAcqType)
 }

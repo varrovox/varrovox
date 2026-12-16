@@ -504,17 +504,29 @@ func isValidWebP(b []byte) bool {
 	return len(b) >= 12 && string(b[0:4]) == "RIFF" && string(b[8:12]) == "WEBP"
 }
 
+const (
+	maxCoverDimension = 16384
+	maxCoverPixels    = 40_000_000
+)
+
 func writeCoverThumbnail(coversDir, shortFP string, rawBytes []byte) string {
 	if err := os.MkdirAll(coversDir, 0o755); err != nil {
 		return ""
 	}
-	if img, _, err := image.Decode(bytes.NewReader(rawBytes)); err == nil {
-		resized := downscaleMaxWidth(img, 600)
-		var out bytes.Buffer
-		if err := jpeg.Encode(&out, resized, &jpeg.Options{Quality: 82}); err == nil && out.Len() > 0 {
-			dst := filepath.Join(coversDir, shortFP+".jpg")
-			if err := fsutil.AtomicWriteFile(dst, out.Bytes()); err == nil {
-				return model.CacheCoverPrefix + shortFP + ".jpg"
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(rawBytes)); err == nil {
+		if cfg.Width <= 0 || cfg.Height <= 0 ||
+			cfg.Width > maxCoverDimension || cfg.Height > maxCoverDimension ||
+			int64(cfg.Width)*int64(cfg.Height) > maxCoverPixels {
+			return ""
+		}
+		if img, _, err := image.Decode(bytes.NewReader(rawBytes)); err == nil {
+			resized := downscaleMaxWidth(img, 600)
+			var out bytes.Buffer
+			if err := jpeg.Encode(&out, resized, &jpeg.Options{Quality: 82}); err == nil && out.Len() > 0 {
+				dst := filepath.Join(coversDir, shortFP+".jpg")
+				if err := fsutil.AtomicWriteFile(dst, out.Bytes()); err == nil {
+					return model.CacheCoverPrefix + shortFP + ".jpg"
+				}
 			}
 		}
 		return ""

@@ -23,7 +23,7 @@ COPY LICENSE ./
 COPY lexicons/ ./lexicons/
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
 COPY --from=go-build /out/vv /usr/local/bin/vv
-RUN mkdir -p /data && chown -R varrovox:varrovox /app /data
+RUN mkdir -p /data && chown varrovox:varrovox /data
 ENV VARROVOX_ROOT=/app VARROVOX_DATA_DIR=/data
 EXPOSE 8080
 VOLUME ["/data"]
@@ -46,11 +46,11 @@ RUN pip install --no-cache-dir uv \
     && /app/.venv/bin/python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
     && uv pip install --python /app/.venv/bin/python --index-strategy unsafe-best-match -c /tmp/torch-cpu-constraint.txt --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/requirements.txt \
     && rm -f /tmp/torch-cpu-constraint.txt /tmp/requirements.txt \
-    && /app/.venv/bin/python -m spacy download en_core_web_sm
+    && VIRTUAL_ENV=/app/.venv /app/.venv/bin/python -m spacy download en_core_web_sm
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN uv pip install --python /app/.venv/bin/python --no-deps . \
-    && mkdir -p /data && chown -R varrovox:varrovox /app /data
+    && mkdir -p /data && chown varrovox:varrovox /data
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
 COPY --from=go-build /out/vv /usr/local/bin/vv
 ENV VARROVOX_ROOT=/app \
@@ -79,7 +79,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libze1 \
       libze-intel-gpu1=25.13.33276.22-1133~24.04 \
       intel-opencl-icd=25.13.33276.22-1133~24.04 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && if id -u ubuntu >/dev/null 2>&1; then \
+         usermod -l varrovox -d /home/varrovox -m ubuntu && groupmod -n varrovox ubuntu; \
+       else \
+         useradd -m -u 1000 -U varrovox; \
+       fi
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 RUN python3 -m venv /app/.venv \
@@ -93,17 +98,19 @@ RUN python3 -m venv /app/.venv \
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN /app/.venv/bin/pip install --no-cache-dir --no-deps . \
-    && mkdir -p /data && chown -R 1000:1000 /app /data
+    && mkdir -p /data && chown varrovox:varrovox /data
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
 COPY --from=go-build /out/vv /usr/local/bin/vv
-ENV VARROVOX_ROOT=/app \
+ENV HOME=/home/varrovox \
+    VARROVOX_ROOT=/app \
     VARROVOX_DATA_DIR=/data \
     VARROVOX_PYTHON=/app/.venv/bin/python \
     HF_HOME=/data/cache/hf \
     XDG_CACHE_HOME=/data/cache
 EXPOSE 8080
 VOLUME ["/data"]
-USER 1000:1000
+# Runs as UID/GID 1000 (varrovox). When mounting /dev/dri, pass host render/video GIDs via --group-add / group_add.
+USER varrovox
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD /app/.venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)" || exit 1
 ENTRYPOINT ["/usr/local/bin/varrovox-server"]

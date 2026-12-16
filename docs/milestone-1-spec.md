@@ -1,5 +1,7 @@
 # Milestone 1 Specification — Synced Core & Open Formats (`varrovox`) *(Revised after Review)*
 
+> **Status:** Implemented (historical milestone specification).
+
 **Goal:** Evolve `varrovox` so converting an EPUB produces sentence-level synced audio and a standards-compliant **Readaloud EPUB3 (Media Overlays / SMIL)** alongside `.m4b`/`.mp3`, plus clean disk/JSON contracts ready for the Phase 2 Go server.
 
 **Dogfooding Exit Criteria:**

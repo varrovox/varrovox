@@ -121,6 +121,12 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 		return "", err
 	}
 
+	const (
+		maxSegmentedEntryBytes int64 = 64 << 20  // 64 MiB single EPUB member cap
+		maxSegmentedTotalBytes int64 = 512 << 20 // 512 MiB cumulative archive cap
+	)
+	var totalWritten int64
+
 	for _, f := range srcZip.File {
 		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") {
 			continue
@@ -141,20 +147,36 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			if int64(len(raw)) > maxSegmentedEntryBytes || totalWritten+int64(len(raw)) > maxSegmentedTotalBytes {
+				return "", fmt.Errorf("epub entry %q exceeds uncompressed safety limit", f.Name)
+			}
 			if _, err := w.Write(raw); err != nil {
 				return "", err
 			}
+			totalWritten += int64(len(raw))
 			continue
+		}
+		remaining := maxSegmentedTotalBytes - totalWritten
+		if remaining <= 0 {
+			return "", fmt.Errorf("epub uncompressed content exceeds %d MiB safety limit", maxSegmentedTotalBytes>>20)
+		}
+		entryCap := maxSegmentedEntryBytes
+		if remaining < entryCap {
+			entryCap = remaining
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return "", err
 		}
-		_, copyErr := io.Copy(w, rc)
+		n, copyErr := io.Copy(w, io.LimitReader(rc, entryCap+1))
 		rc.Close()
 		if copyErr != nil {
 			return "", copyErr
 		}
+		if n > entryCap {
+			return "", fmt.Errorf("epub entry %q exceeds uncompressed safety limit", f.Name)
+		}
+		totalWritten += n
 	}
 
 	zwClosed = true

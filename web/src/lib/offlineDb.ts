@@ -1,7 +1,17 @@
 import type { AlignmentFile, AnnotationRow, BookDetail, BookSummary, ServerMeta } from './api';
 
-const DB_NAME = 'varrovox_offline_v1';
+const DEFAULT_DB_NAME = 'varrovox_offline_v1';
+const USER_DB_PREFIX = 'varrovox_offline_v2_';
 const DB_VERSION = 1;
+
+export function normalizeOfflineUserId(userId: string | null | undefined): string {
+  return (userId || 'default').trim().toLowerCase() || 'default';
+}
+
+export function offlineDbNameForUser(userId: string | null | undefined): string {
+  const norm = normalizeOfflineUserId(userId);
+  return norm === 'default' ? DEFAULT_DB_NAME : `${USER_DB_PREFIX}${encodeURIComponent(norm)}`;
+}
 
 export interface OfflineAudioEntry {
   fname: string;
@@ -116,7 +126,33 @@ export function audioBlobKey(slug: string, fname: string): string {
   return `audio:${slug}:${fname}`;
 }
 
+let activeDbUser = 'default';
 let dbPromise: Promise<IDBDatabase> | null = null;
+
+export function getOfflineDbUser(): string {
+  return activeDbUser;
+}
+
+/**
+ * Switch the active IndexedDB database to the specified user so multi-user
+ * households sharing one browser/tablet never mix offline books, annotations,
+ * cached server metadata, or pending sync ops.
+ */
+export async function setOfflineDbUser(userId: string | null | undefined): Promise<void> {
+  const norm = normalizeOfflineUserId(userId);
+  if (norm === activeDbUser) return;
+  const prev = dbPromise;
+  dbPromise = null;
+  activeDbUser = norm;
+  if (prev) {
+    try {
+      const db = await prev;
+      db.close();
+    } catch {
+      // ignore failed previous open
+    }
+  }
+}
 
 export function isIndexedDBAvailable(): boolean {
   return typeof indexedDB !== 'undefined';
@@ -127,8 +163,10 @@ function openDB(): Promise<IDBDatabase> {
     return Promise.reject(new Error('Offline storage (IndexedDB) is not available in this browser'));
   }
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+  const expectedUser = activeDbUser;
+  const dbName = offlineDbNameForUser(expectedUser);
+  const p = new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(dbName, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('books')) {
@@ -148,18 +186,24 @@ function openDB(): Promise<IDBDatabase> {
     };
     req.onsuccess = () => {
       const db = req.result;
+      if (activeDbUser !== expectedUser) {
+        db.close();
+        resolve(openDB());
+        return;
+      }
       db.onversionchange = () => {
         db.close();
-        dbPromise = null;
+        if (dbPromise === p) dbPromise = null;
       };
       resolve(db);
     };
     req.onerror = () => {
-      dbPromise = null;
+      if (dbPromise === p) dbPromise = null;
       reject(req.error || new Error('Failed to open offline database'));
     };
   });
-  return dbPromise;
+  dbPromise = p;
+  return p;
 }
 
 function reqPromise<T>(request: IDBRequest<T>): Promise<T> {

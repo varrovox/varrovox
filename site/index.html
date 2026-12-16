@@ -528,12 +528,13 @@ docker compose up --build
 
           <div class="code-panel" id="panel-external" role="tabpanel" aria-labelledby="tab-external" hidden>
             <p class="code-note">
-              Mount existing Plex, Audiobookshelf, or Calibre folders read-only for zero-copy streaming and automatic
-              ebook-to-audiobook matching.
+              Uncomment the external library mounts in <code>docker-compose.yml</code> to index existing Plex,
+              Audiobookshelf, or Calibre folders read-only for zero-copy streaming and automatic ebook-to-audiobook
+              matching.
             </p>
             <div class="code-shell">
               <div class="code-bar">
-                <span class="code-label">docker-compose.yml</span>
+                <span class="code-label">docker-compose.yml (excerpt)</span>
                 <button type="button" class="btn btn-ghost btn-compact copy-btn" data-copy-target="code-external">
                   <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
                     <rect x="9" y="9" width="11" height="11" rx="2" />
@@ -547,17 +548,18 @@ docker compose up --build
     environment:
       VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
       VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"
+      VARROVOX_MEDIA_ROOT: "/media"
     volumes:
       - /path/to/books:/media/books:ro
       - /path/to/audiobooks:/media/audiobooks:ro
-      - ./data:/data</code></pre>
+      - varrovox_data:/data</code></pre>
             </div>
           </div>
 
           <div class="code-panel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent" hidden>
             <p class="code-note">
-              Keep the server running 24/7 on a NAS or mini-PC and let a faster Mac or GPU machine pull rendering jobs
-              when awake (<code>--ac-only</code> pauses on battery).
+              Set <code>VARROVOX_WORKER_TOKEN</code> on your always-on server, then run the agent on a faster Mac or GPU
+              machine to pull rendering jobs when awake (<code>--ac-only</code> pauses on battery).
             </p>
             <div class="code-shell">
               <div class="code-bar">
@@ -570,9 +572,9 @@ docker compose up --build
                   <span>Copy</span>
                 </button>
               </div>
-              <pre class="code-pre"><code id="code-agent">uv run varrovox agent \
+              <pre class="code-pre"><code id="code-agent">export VARROVOX_WORKER_TOKEN="your-shared-secret"
+uv run varrovox agent \
   --url http://your-server:8080 \
-  --token "$VARROVOX_WORKER_TOKEN" \
   --ac-only</code></pre>
             </div>
           </div>

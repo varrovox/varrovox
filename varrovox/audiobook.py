@@ -490,15 +490,21 @@ def probe_audiobook(inputs: list[Path], *, preserve_order: bool = False) -> Audi
 
 
 def extract_cover(probe: AudiobookProbe, book_dir: Path) -> str:
-    """Copy sidecar cover or extract embedded cover art into `book_dir`. Returns relative filename or ''."""
+    """Copy validated sidecar cover or extract embedded cover art into `book_dir`. Returns relative filename or ''."""
     if probe.cover_path and probe.cover_path.exists():
-        ext = probe.cover_path.suffix.lower()
-        if ext == ".jpeg":
-            ext = ".jpg"
-        dst = book_dir / f"cover{ext}"
-        if probe.cover_path.resolve() != dst.resolve():
-            shutil.copy2(probe.cover_path, dst)
-        return dst.name
+        from .epub import MAX_COVER_BYTES, _validate_raster_cover
+
+        try:
+            if probe.cover_path.stat().st_size <= MAX_COVER_BYTES:
+                raw = probe.cover_path.read_bytes()
+                ext = _validate_raster_cover(raw)
+                if ext:
+                    dst = book_dir / f"cover{ext}"
+                    if probe.cover_path.resolve() != dst.resolve():
+                        dst.write_bytes(raw)
+                    return dst.name
+        except OSError:
+            pass
 
     if probe.embedded_cover_track and probe.embedded_cover_track.exists():
         ext = ".png" if probe.embedded_cover_codec == "png" else ".jpg"

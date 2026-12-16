@@ -1,10 +1,11 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 
-// Minimal synchronous-microtask in-memory IndexedDB shim so offlineDb.ts
-// atomic transaction helpers can be unit-tested in Node with zero dependencies.
+// Minimal synchronous-microtask in-memory IndexedDB shim supporting multiple
+// named databases so offlineDb.ts atomic helpers and per-user DB isolation can
+// be unit-tested in Node with zero dependencies.
 function installFakeIndexedDB() {
-  const stores = new Map<string, { keyPath: string; rows: Map<string, any> }>();
+  const databases = new Map<string, Map<string, { keyPath: string; rows: Map<string, any> }>>();
 
   function makeReq<T>(resultFn: () => T) {
     const req: any = { result: undefined, error: null, onsuccess: null, onerror: null };
@@ -20,84 +21,94 @@ function installFakeIndexedDB() {
     return req;
   }
 
-  const fakeDB: any = {
-    objectStoreNames: {
-      contains: (name: string) => stores.has(name),
-    },
-    createObjectStore: (name: string, opts: { keyPath: string }) => {
-      const store = { keyPath: opts.keyPath, rows: new Map<string, any>() };
-      stores.set(name, store);
-      return { createIndex: () => ({}) };
-    },
-    close: () => {},
-    onversionchange: null,
-    transaction: (names: string | string[]) => {
-      const nameList = Array.isArray(names) ? names : [names];
-      let aborted = false;
-      let pending = 0;
-      let finishScheduled = false;
-      const tx: any = {
-        error: null,
-        oncomplete: null,
-        onerror: null,
-        onabort: null,
-        abort: () => {
-          aborted = true;
-          queueMicrotask(() => tx.onabort?.());
-        },
-        objectStore: (storeName: string) => {
-          if (!nameList.includes(storeName)) throw new Error(`Unknown store in tx: ${storeName}`);
-          const s = stores.get(storeName)!;
-          const scheduleComplete = () => {
-            if (finishScheduled) return;
-            finishScheduled = true;
-            queueMicrotask(() => {
+  function getOrCreateDB(name: string) {
+    let stores = databases.get(name);
+    if (!stores) {
+      stores = new Map();
+      databases.set(name, stores);
+    }
+    const dbStores = stores;
+    return {
+      name,
+      objectStoreNames: {
+        contains: (storeName: string) => dbStores.has(storeName),
+      },
+      createObjectStore: (storeName: string, opts: { keyPath: string }) => {
+        const store = { keyPath: opts.keyPath, rows: new Map<string, any>() };
+        dbStores.set(storeName, store);
+        return { createIndex: () => ({}) };
+      },
+      close: () => {},
+      onversionchange: null,
+      transaction: (names: string | string[]) => {
+        const nameList = Array.isArray(names) ? names : [names];
+        let aborted = false;
+        let pending = 0;
+        let finishScheduled = false;
+        const tx: any = {
+          error: null,
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          abort: () => {
+            aborted = true;
+            queueMicrotask(() => tx.onabort?.());
+          },
+          objectStore: (storeName: string) => {
+            if (!nameList.includes(storeName)) throw new Error(`Unknown store in tx: ${storeName}`);
+            const s = dbStores.get(storeName)!;
+            const scheduleComplete = () => {
+              if (finishScheduled) return;
+              finishScheduled = true;
               queueMicrotask(() => {
-                if (!aborted && pending === 0) tx.oncomplete?.();
+                queueMicrotask(() => {
+                  if (!aborted && pending === 0) tx.oncomplete?.();
+                });
               });
-            });
-          };
-          return {
-            get: (key: string) => {
-              pending++;
-              const req: any = { result: undefined, error: null, onsuccess: null, onerror: null };
-              queueMicrotask(() => {
-                const v = s.rows.get(key);
-                req.result = v === undefined ? undefined : structuredClone(v);
-                pending--;
-                if (!aborted) req.onsuccess?.();
+            };
+            return {
+              get: (key: string) => {
+                pending++;
+                const req: any = { result: undefined, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  const v = s.rows.get(key);
+                  req.result = v === undefined ? undefined : structuredClone(v);
+                  pending--;
+                  if (!aborted) req.onsuccess?.();
+                  scheduleComplete();
+                });
+                return req;
+              },
+              getAll: () => {
+                const req = makeReq(() => Array.from(s.rows.values()).map((v) => structuredClone(v)));
                 scheduleComplete();
-              });
-              return req;
-            },
-            getAll: () => {
-              const req = makeReq(() => Array.from(s.rows.values()).map((v) => structuredClone(v)));
-              scheduleComplete();
-              return req;
-            },
-            put: (val: any) => {
-              s.rows.set(val[s.keyPath], structuredClone(val));
-              scheduleComplete();
-            },
-            delete: (key: string) => {
-              s.rows.delete(key);
-              scheduleComplete();
-            },
-            count: (key: string) => {
-              const req = makeReq(() => (s.rows.has(key) ? 1 : 0));
-              scheduleComplete();
-              return req;
-            },
-          };
-        },
-      };
-      return tx;
-    },
-  };
+                return req;
+              },
+              put: (val: any) => {
+                s.rows.set(val[s.keyPath], structuredClone(val));
+                scheduleComplete();
+              },
+              delete: (key: string) => {
+                s.rows.delete(key);
+                scheduleComplete();
+              },
+              count: (key: string) => {
+                const req = makeReq(() => (s.rows.has(key) ? 1 : 0));
+                scheduleComplete();
+                return req;
+              },
+            };
+          },
+        };
+        return tx;
+      },
+    };
+  }
 
   (globalThis as any).indexedDB = {
-    open: () => {
-      const req: any = { result: fakeDB, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+    open: (name: string) => {
+      const db = getOrCreateDB(name);
+      const req: any = { result: db, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
       queueMicrotask(() => {
         req.onupgradeneeded?.();
         req.onsuccess?.();
@@ -107,8 +118,10 @@ function installFakeIndexedDB() {
   };
   return {
     clearStores() {
-      for (const s of stores.values()) {
-        s.rows.clear();
+      for (const stores of databases.values()) {
+        for (const s of stores.values()) {
+          s.rows.clear();
+        }
       }
     },
   };
@@ -116,19 +129,25 @@ function installFakeIndexedDB() {
 
 const fakeIdb = installFakeIndexedDB();
 
-beforeEach(() => {
-  fakeIdb.clearStores();
-});
-
 const {
   idbDeleteSyncOpIfUnchanged,
   idbGetBook,
+  idbGetMetaCache,
+  idbListBooks,
   idbListSyncOps,
   idbPutBook,
+  idbPutMetaCache,
   idbPutSyncOp,
   idbUpdateBook,
   idbUpdateSyncOp,
+  offlineDbNameForUser,
+  setOfflineDbUser,
 } = await import('../src/lib/offlineDb.ts');
+
+beforeEach(async () => {
+  await setOfflineDbUser('default');
+  fakeIdb.clearStores();
+});
 
 test('idbUpdateBook performs atomic read-modify-write', async () => {
   await idbPutBook({
@@ -249,4 +268,46 @@ test('idbUpdateSyncOp merges consecutive offline annotation patch fields', async
   if (ops[0].kind === 'annotation_update') {
     assert.deepEqual(ops[0].patch, { note: 'Great passage', color: 'green' });
   }
+});
+
+test('setOfflineDbUser partitions books, sync ops, and server_meta across users', async () => {
+  assert.equal(offlineDbNameForUser('default'), 'varrovox_offline_v1');
+  assert.equal(offlineDbNameForUser('Parent@Example.com'), 'varrovox_offline_v2_parent%40example.com');
+
+  await setOfflineDbUser('parent@example.com');
+  await idbPutBook({
+    slug: 'adult-book',
+    user_id: 'parent@example.com',
+    detail: { summary: { slug: 'adult-book', title: 'Private Book' } } as any,
+    alignment: null,
+    annotations: [{ id: 'a1', note: 'private note' } as any],
+    has_epub: true,
+    epub_bytes: 100,
+    has_cover: false,
+    cover_bytes: 0,
+    audio_files: {},
+    total_bytes: 100,
+    status: 'complete',
+    expected_audio_count: 1,
+    saved_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    rendered_chapters_at_save: 1,
+    total_duration_ms_at_save: 1000,
+    voice_at_save: 'bm_lewis',
+    lang_at_save: 'b',
+    speed_at_save: 1.0,
+  });
+  await idbPutMetaCache('server_meta', { is_admin: true, current_user: { id: 'parent@example.com' } } as any);
+
+  // Switching to a restricted kid user on the same device must isolate all cached data.
+  await setOfflineDbUser('kid@example.com');
+  assert.equal(await idbGetBook('adult-book'), null);
+  assert.deepEqual(await idbListBooks(), []);
+  assert.equal(await idbGetMetaCache('server_meta'), null);
+
+  // Switching back restores the parent's offline partition intact.
+  await setOfflineDbUser('parent@example.com');
+  const restored = await idbGetBook('adult-book');
+  assert.equal(restored?.slug, 'adult-book');
+  assert.equal((await idbGetMetaCache<any>('server_meta'))?.is_admin, true);
 });

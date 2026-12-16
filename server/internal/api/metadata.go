@@ -104,6 +104,7 @@ func (s *Server) handleMetadataPreviewCover(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }

@@ -462,7 +462,7 @@ func (s *Server) handleBrowseLibraryDirs(w http.ResponseWriter, r *http.Request)
 		"path":       cleanPath,
 		"parent":     parent,
 		"media_root": s.Cfg.MediaRoot,
-		"writable":   fsutil.ProbeDirWritable(cleanPath),
+		"writable":   fsutil.CheckDirWritable(cleanPath),
 		"dirs":       dirs,
 	})
 }

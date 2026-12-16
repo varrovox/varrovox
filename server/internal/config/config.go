@@ -202,6 +202,14 @@ func (c Config) Validate() error {
 			return fmt.Errorf("VARROVOX_LIBBY_URL must be a valid http(s) URL, got %q", c.DiscoverLibbyURL)
 		}
 	}
+	if c.DevOrigin != "" {
+		u, err := url.Parse(c.DevOrigin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+			strings.Contains(u.Host, "*") {
+			return fmt.Errorf("VARROVOX_DEV_ORIGIN must be an exact http(s) origin (e.g. http://localhost:5173), got %q", c.DevOrigin)
+		}
+	}
 	return nil
 }
 

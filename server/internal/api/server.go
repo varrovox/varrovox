@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -126,6 +128,9 @@ func New(cfg config.Config, database *db.DB, lib *library.Service, w worker.Conv
 		}
 	}
 	s.routes()
+	if s.Cfg.CacheDir != "" {
+		pruneStaleUploadSessions(filepath.Join(s.Cfg.CacheDir, "uploads"), uploadSessionTTL)
+	}
 	return s
 }
 
@@ -164,7 +169,7 @@ const (
 	contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' blob:; " +
 		"img-src 'self' blob: data:; font-src 'self' blob: data:; media-src 'self' blob: data:; " +
 		"connect-src 'self' blob: data:; frame-src 'self' blob:; worker-src 'self'; " +
-		"object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+		"object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 
 	maxJSONBodyBytes      = 8 << 20   // JSON API bodies (scripts, lexicons, annotations)
 	maxChapterUploadBytes = 512 << 20 // Remote worker chapter M4A + metadata upload
@@ -177,7 +182,10 @@ func (s *Server) Handler() http.Handler {
 	devOrigin := strings.TrimSpace(s.Cfg.DevOrigin)
 	csrf := http.NewCrossOriginProtection()
 	if devOrigin != "" {
-		_ = csrf.AddTrustedOrigin(devOrigin)
+		if err := csrf.AddTrustedOrigin(devOrigin); err != nil {
+			log.Printf("ignoring invalid VARROVOX_DEV_ORIGIN %q: %v", devOrigin, err)
+			devOrigin = ""
+		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
@@ -195,6 +203,7 @@ func (s *Server) Handler() http.Handler {
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		if devOrigin != "" {
+			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Origin", devOrigin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Cf-Access-Jwt-Assertion, Cf-Access-Authenticated-User-Email")

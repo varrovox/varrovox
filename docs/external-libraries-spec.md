@@ -74,17 +74,17 @@ Added to `server/internal/config/config.go` (preserving `VARROVOX_*` / legacy `E
 | `VARROVOX_LIBRARY_DIRS` | `""` | Mixed ebook+audiobook roots (Audiobookshelf / Storyteller style) |
 | `VARROVOX_MEDIA_ROOT` | `""` | Optional parent directory confining the Admin UI folder browser (e.g. `/media`) |
 | `VARROVOX_LIBRARY_SCAN_INTERVAL` | `15m` | Background incremental rescan cadence (`0` = startup + manual only) |
-| `VARROVOX_AUTO_PUBLISH_M4B` | `false` | Auto-package & publish `.m4b` when a full TTS / Full-Cast book render completes |
+| `VARROVOX_AUTO_PUBLISH_M4B` | `false` | Auto-package & publish `.m4b` when a full TTS book render completes |
 | `VARROVOX_TRANSCODE_CACHE_MAX_GB` | `5` | LRU size cap for `cache/transcode/` (non-native codecs like `.wma`) |
 
 Existing `VARROVOX_EXPORT_M4B_DIR`, `VARROVOX_EXPORT_READALOUD_DIR`, and `VARROVOX_WATCH_DIR` continue working unchanged.
 
-Example Docker Compose drop-in (`compose.yaml`):
+Example Docker Compose drop-in (`docker-compose.yml`):
 ```yaml
 volumes:
   - /path/to/books:/media/books:ro
   - /path/to/audiobooks:/media/audiobooks:rw   # or :ro if using a separate export folder
-  - ./data:/data
+  - varrovox_data:/data                        # or ./data:/data (run `mkdir -p data` first on Linux)
 environment:
   VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
   VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"

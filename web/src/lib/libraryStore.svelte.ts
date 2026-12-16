@@ -229,7 +229,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       const cachedMeta = await offline.getCachedServerMeta();
       if (cachedMeta) {
         meta = cachedMeta;
-        offline.setCurrentUser(cachedMeta.current_user?.id || 'default');
+        await offline.setCurrentUser(cachedMeta.current_user?.id || 'default');
       }
     }
     books = await offline.listOfflineBooksAsSummaries();

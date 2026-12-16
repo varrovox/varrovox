@@ -16,6 +16,7 @@ As a side project maintained on a best-effort basis, response times may vary, bu
 ## Security Model & Self-Hosting Notes
 
 - **Single-user default (`VARROVOX_AUTH_MODE=none`):** Intended for trusted local networks or loopback behind a reverse proxy. Never expose `VARROVOX_AUTH_MODE=none` directly to the public internet; configure Cloudflare Access (`VARROVOX_CF_ACCESS_TEAM_DOMAIN` + `VARROVOX_CF_ACCESS_AUD`) or trusted reverse-proxy headers (`VARROVOX_TRUST_PROXY_USER_HEADER` + `VARROVOX_TRUSTED_PROXIES`).
-- **EPUB script isolation:** Untrusted EPUBs are rendered inside `foliate-js` iframes protected by a strict `Content-Security-Policy` (`script-src 'self'`).
-- **Remote worker tokens:** `/worker/*` endpoints are disabled (`404`) unless `VARROVOX_WORKER_TOKEN` is configured; use a strong random secret (32+ bytes) and prefer LAN/Tailscale or TLS transport.
+- **EPUB script isolation:** Untrusted EPUBs are rendered inside `foliate-js` iframes protected by a strict `Content-Security-Policy` (`script-src 'self'; form-action 'none'; base-uri 'none'`), server-side stripping of `<script>`, `<form>`, `<iframe>`, and `on*` attributes during extraction, and external link URI-scheme allowlisting in the reader.
+- **External library browsing:** Set `VARROVOX_MEDIA_ROOT` (e.g., `/media` in Docker) whenever external libraries are mounted so the Admin UI folder browser and library registration stay confined to your media directory.
+- **Remote worker tokens:** `/worker/*` endpoints are disabled (`404`) unless `VARROVOX_WORKER_TOKEN` is configured; use a strong random secret (32+ bytes), pass it via `VARROVOX_WORKER_TOKEN` or `--token-file` (avoid `--token` on the command line), and prefer LAN/Tailscale or TLS transport.
 - **Scoped API tokens (`vv_...`):** Personal API tokens cannot access `/api/me/sync` e-reader credentials or mint/revoke API tokens.

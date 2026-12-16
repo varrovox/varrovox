@@ -3,6 +3,7 @@ package api_test
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -340,5 +342,111 @@ func TestLegacyProgressTableLosslessMigration(t *testing.T) {
 	p2, _ := database.GetProgress("wife@family.test", "golf-book")
 	if p1.PositionMS != 42000 || p2.PositionMS != 12345 {
 		t.Fatalf("multi-user progress conflict after migration: p1=%+v p2=%+v", p1, p2)
+	}
+}
+
+func TestUntaggedReaderSSEAndOPDSIsolation(t *testing.T) {
+	root := t.TempDir()
+	booksDir := filepath.Join(root, "books")
+	lexDir := filepath.Join(root, "lexicons")
+	_ = os.MkdirAll(lexDir, 0o755)
+
+	createTestBook(t, booksDir, "visible-book", "Public Tale", `tags = ["kids"]
+series = "Public Series"`)
+	createTestBook(t, booksDir, "hidden-book", "Secret Manuscript", `series = "Secret Series"`)
+
+	database, err := db.Open(filepath.Join(root, "varrovox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := config.Config{
+		BooksDir:        booksDir,
+		LexiconsDir:     lexDir,
+		CacheDir:        filepath.Join(root, "cache"),
+		AuthMode:        "proxy",
+		ProxyUserHeader: "Remote-User",
+		AdminUsers:      []string{"admin@example.com"},
+		TrustedProxies:  []string{"192.0.2.0/24"},
+	}
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
+	if err := lib.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	// Mark hidden-book hidden in SQLite so untagged readers cannot access it.
+	if err := database.SetBookHidden("hidden-book", true); err != nil {
+		t.Fatal(err)
+	}
+	// Set a distinct author on hidden-book so its author has 0 visible books for non-admins.
+	if b, _ := database.GetBook("hidden-book"); b != nil {
+		b.Author = "Secret Author"
+		if err := database.UpsertBook(*b); err != nil {
+			t.Fatal(err)
+		}
+		_ = database.BackfillOrganization()
+	}
+	// Create an untagged reader and a tag-restricted kid reader.
+	if err := database.UpsertUser(db.UserRow{ID: "reader@example.com", Role: "reader"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpsertUser(db.UserRow{ID: "kid@example.com", Role: "reader", AllowedTags: []string{"kids"}}); err != nil {
+		t.Fatal(err)
+	}
+	kidTok, err := database.EnsureUserSyncToken("kid@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hub := events.NewHub()
+	defer hub.Close()
+	fw := &fakeWorker{}
+	prepSvc := &prep.Service{Lib: lib, DB: database}
+	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
+	defer jm.Close()
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. OPDS series & author endpoints must return 404 when a non-admin has 0 visible EPUBs.
+	for _, p := range []string{
+		"/opds/" + kidTok + "/series/secret-series",
+		"/opds/" + kidTok + "/authors/secret-author",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", p, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: expected 404 for restricted series/author, got %d: %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Untagged reader SSE stream must NOT receive events for hidden books or global admin jobs.
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest("GET", "/api/events", nil).WithContext(ctx)
+	req.Header.Set("Remote-User", "reader@example.com")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(rec, req)
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	hub.Publish("job_updated", db.JobRow{ID: "j-hidden", BookSlug: "hidden-book", Kind: "render", Status: "running"})
+	hub.Publish("job_updated", db.JobRow{ID: "j-global", BookSlug: "", Kind: "enrich_metadata", Status: "running"})
+	hub.Publish("job_updated", db.JobRow{ID: "j-visible", BookSlug: "visible-book", Kind: "render", Status: "running"})
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+
+	body := rec.Body.String()
+	if strings.Contains(body, "j-hidden") || strings.Contains(body, "hidden-book") {
+		t.Fatalf("untagged reader SSE leaked hidden book event: %s", body)
+	}
+	if strings.Contains(body, "j-global") {
+		t.Fatalf("untagged reader SSE leaked global/admin job event: %s", body)
+	}
+	if !strings.Contains(body, "j-visible") {
+		t.Fatalf("expected untagged reader SSE to receive visible book event, got: %s", body)
 	}
 }

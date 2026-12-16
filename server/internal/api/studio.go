@@ -497,7 +497,7 @@ func (s *Server) handleStartRender(w http.ResponseWriter, r *http.Request) {
 				// while still allowing a priority chapter jump-start ahead of a background full-book render.
 				for _, ch := range jp.Only {
 					if ch == targetCh {
-						writeJSON(w, http.StatusAccepted, j)
+						writeJSON(w, http.StatusAccepted, sanitizeJobForUser(user, j))
 						return
 					}
 				}
@@ -523,7 +523,7 @@ func (s *Server) handleStartRender(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, job)
+	writeJSON(w, http.StatusAccepted, sanitizeJobForUser(user, *job))
 }
 
 func (s *Server) handleHotfix(w http.ResponseWriter, r *http.Request) {

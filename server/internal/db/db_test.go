@@ -1,6 +1,7 @@
 package db
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -156,5 +157,22 @@ func TestComputeChapterPercentage(t *testing.T) {
 	}
 	if pct := ComputeChapterPercentage(book, "02-ch2.md", 500000); pct != 1.0 {
 		t.Fatalf("expected over-end position clamped to 1.0, got %v", pct)
+	}
+}
+
+func TestOpenTightensDBPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "varrovox.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := st.Mode().Perm(); perm&0o077 != 0 {
+		t.Fatalf("expected varrovox.db to not be group/world-accessible, got mode %o", perm)
 	}
 }

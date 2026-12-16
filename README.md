@@ -40,7 +40,7 @@ docker compose up --build
 
 - **Default (`local-worker`):** All-in-one Go server + on-demand Python Kokoro/alignment worker (CPU). The Python worker spawns on demand, stays warm across Studio previews (~200 ms), and auto-exits after `VARROVOX_WORKER_IDLE` (default `5m`).
 - **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build varrovox-lean` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, and e-reader sync on already-prepared libraries—use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging, optionally paired with a remote `varrovox agent` for faster chapter rendering).
-- **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` and pass `/dev/dri:/dev/dri` (includes Small-BAR-safe Intel Level Zero driver pins).
+- **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` and pass both `/dev/dri:/dev/dri` and the host's `render`/`video` group IDs so the non-root container user can open `/dev/dri/renderD128` (e.g., `--device /dev/dri:/dev/dri --group-add $(stat -c '%g' /dev/dri/renderD128) --group-add $(stat -c '%g' /dev/dri/card0)` or `group_add:` in Compose; includes Small-BAR-safe Intel Level Zero driver pins).
 
 To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio duplication, uncomment the external library volumes/vars in [docker-compose.yml](docker-compose.yml):
 
@@ -54,7 +54,7 @@ services:
     volumes:
       - /path/to/books:/media/books:ro
       - /path/to/audiobooks:/media/audiobooks:ro # or :rw if opting into M4B publishing
-      - varrovox_data:/data # or ./data:/data (bundled lexicons seed into /data/lexicons on boot)
+      - varrovox_data:/data # or ./data:/data (on Linux, run `mkdir -p data` first so UID 1000 owns it; bundled lexicons seed into /data/lexicons on boot)
 ```
 
 ### Build from Source
@@ -71,7 +71,9 @@ VARROVOX_ADDR=127.0.0.1:8080 ./bin/varrovox-server  # open http://localhost:8080
 
 > **Network binding:** Without auth (`VARROVOX_AUTH_MODE=none`), `VARROVOX_ADDR` defaults to `:8080` so containers are reachable from the host. When running directly on a shared network, pass `VARROVOX_ADDR=127.0.0.1:8080` or configure auth below.
 
-> **Apple Silicon acceleration:** Installing `mlx` and `mlx-audio` into `.venv/` automatically enables Varrovox's fused Metal MLX Kokoro backend (~65× real time on Apple M4 Pro, ~2× faster than PyTorch MPS). Override any accelerator via `VARROVOX_DEVICE=mlx|cuda|xpu|mps|cpu`.
+> **Re-syncing Python dependencies:** `uv sync` removes unlisted packages (such as `en_core_web_sm` or `mlx`) by default; use `uv sync --inexact` after `git pull`, or re-run the spaCy download step.
+
+> **Apple Silicon acceleration:** Install `mlx` and `mlx-audio` into `.venv/` (`uv pip install mlx mlx-audio`) to automatically enable Varrovox's fused Metal MLX Kokoro backend (~65× real time on Apple M4 Pro, ~2× faster than PyTorch MPS). Override any accelerator via `VARROVOX_DEVICE=mlx|cuda|xpu|mps|cpu`.
 
 ---
 
@@ -83,9 +85,9 @@ Run the always-on server on a low-power NAS or mini-PC and transparently offload
 2. Start the outbound pull-based agent on the faster machine:
 
 ```bash
+export VARROVOX_WORKER_TOKEN="<your-32-byte-token>"   # or pass --token-file ~/.config/varrovox/worker.token
 uv run varrovox agent \
   --url http://your-server:8080 \
-  --token "$VARROVOX_WORKER_TOKEN" \
   --ac-only
 ```
 

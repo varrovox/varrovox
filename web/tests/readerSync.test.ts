@@ -5,6 +5,7 @@ import {
   HIGHLIGHT_LEAD_MS,
   findSegmentAtTime,
   formatRemainingClock,
+  sanitizeExternalLinkUrl,
   seekStartMSForSeg,
 } from '../src/lib/readerSync.ts';
 import { parseRouteHash } from '../src/lib/router.ts';
@@ -239,4 +240,17 @@ test('formatRemainingClock derives from displayed whole seconds, pairs cleanly w
       }
     }
   }
+});
+
+test('sanitizeExternalLinkUrl allows only http(s) and mailto URLs', () => {
+  assert.equal(sanitizeExternalLinkUrl('https://varrovox.com/docs'), 'https://varrovox.com/docs');
+  assert.equal(sanitizeExternalLinkUrl('http://example.com/page'), 'http://example.com/page');
+  assert.equal(sanitizeExternalLinkUrl('mailto:hello@example.com'), 'mailto:hello@example.com');
+  assert.equal(sanitizeExternalLinkUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeExternalLinkUrl('file:///etc/passwd'), null);
+  assert.equal(sanitizeExternalLinkUrl('smb://nas/share'), null);
+  assert.equal(sanitizeExternalLinkUrl('tel:+15551234567'), null);
+  assert.equal(sanitizeExternalLinkUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(sanitizeExternalLinkUrl(''), null);
+  assert.equal(sanitizeExternalLinkUrl(null), null);
 });

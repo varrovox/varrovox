@@ -43,6 +43,9 @@ func TestSecurityHeadersBodyCapAndImportSlug(t *testing.T) {
 	if scriptSrc != "script-src 'self'" {
 		t.Fatalf("script-src must be exactly 'self', got %q (full CSP: %q)", scriptSrc, csp)
 	}
+	if !strings.Contains(csp, "form-action 'none'") || !strings.Contains(csp, "base-uri 'none'") {
+		t.Fatalf("CSP must block EPUB forms and base-uri hijacking, got %q", csp)
+	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing X-Content-Type-Options: nosniff")
 	}
@@ -551,6 +554,9 @@ func TestReaderPriorityRenderDeduplicationAndCap(t *testing.T) {
 	if j1.ID == "" || j1.ID != j2.ID {
 		t.Fatalf("expected deduplicated job ID, got %q vs %q", j1.ID, j2.ID)
 	}
+	if j1.ParamsJSON != "" || j2.ParamsJSON != "" || j1.ResultJSON != "" || j2.ResultJSON != "" {
+		t.Fatalf("expected sanitized render job for non-admin, got j1=%+v j2=%+v", j1, j2)
+	}
 
 	// Enqueue chapters 2, 3, 4 (total 4 active); chapter 5 must be capped with 429.
 	for _, ch := range []int{2, 3, 4} {
@@ -561,5 +567,78 @@ func TestReaderPriorityRenderDeduplicationAndCap(t *testing.T) {
 	r5 := postRender(5)
 	if r5.Code != http.StatusTooManyRequests {
 		t.Fatalf("ch 5: expected 429 Too Many Requests, got %d: %s", r5.Code, r5.Body.String())
+	}
+}
+
+func TestDevOriginVaryAndBrowseNoProbeAndUploadPruning(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	// Valid DevOrigin emits Access-Control-Allow-Origin + Vary: Origin.
+	srv.Cfg.DevOrigin = "http://localhost:5173"
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
+	if rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:5173" {
+		t.Fatalf("expected ACAO header, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if !strings.Contains(rec.Header().Get("Vary"), "Origin") {
+		t.Fatalf("expected Vary: Origin when ACAO is set, got %q", rec.Header().Get("Vary"))
+	}
+
+	// Invalid DevOrigin (wildcard) is ignored rather than reflected.
+	srv.Cfg.DevOrigin = "*"
+	hBad := srv.Handler()
+	rec = httptest.NewRecorder()
+	hBad.ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("expected invalid DevOrigin ignored, got ACAO=%q", acao)
+	}
+
+	// GET /api/libraries/browse must not write probe files or alter directory mtime.
+	srv.Cfg.DevOrigin = ""
+	h = srv.Handler()
+	browseDir := t.TempDir()
+	srv.Cfg.MediaRoot = browseDir
+	oldTime := os.FileMode(0o755)
+	_ = os.Chmod(browseDir, oldTime)
+	beforeInfo, err := os.Stat(browseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/libraries/browse?path="+url.QueryEscape(browseDir), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("browse failed: %d %s", rec.Code, rec.Body.String())
+	}
+	afterInfo, err := os.Stat(browseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Fatalf("GET /api/libraries/browse mutated directory mtime: before=%v after=%v", beforeInfo.ModTime(), afterInfo.ModTime())
+	}
+	var browseResp struct {
+		Writable bool `json:"writable"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &browseResp); err != nil || !browseResp.Writable {
+		t.Fatalf("expected writable=true for temp dir, got %s", rec.Body.String())
+	}
+
+	// Abandoned upload session older than 24h is pruned on POST /api/uploads/init.
+	staleDir := filepath.Join(srv.Cfg.CacheDir, "uploads", "sess-00000000-0000-0000-0000-000000000001")
+	if err := os.MkdirAll(staleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleTime := beforeInfo.ModTime().Add(-48 * 60 * 60 * 1e9)
+	_ = os.Chtimes(staleDir, staleTime, staleTime)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/uploads/init", nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload init failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale upload session %s to be pruned, stat err=%v", staleDir, err)
 	}
 }

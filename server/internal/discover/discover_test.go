@@ -86,7 +86,7 @@ func TestParseAndSyncGutenbergCatalogAndSearchMerge(t *testing.T) {
 
 	cfg := config.Config{
 		CacheDir:         filepath.Join(root, "cache"),
-		DiscoverLibbyURL: "https://slco.overdrive.com",
+		DiscoverLibbyURL: "https://library.example.com",
 	}
 	svc := discover.New(cfg, database)
 	defer svc.Close()
@@ -238,7 +238,7 @@ func TestParseAndSyncGutenbergCatalogAndSearchMerge(t *testing.T) {
 		if lk.ID == "gutenberg" && strings.HasSuffix(lk.URL, "/ebooks/1342") {
 			hasGT = true
 		}
-		if lk.ID == "libby" && strings.HasPrefix(lk.URL, "https://slco.overdrive.com/search?query=") {
+		if lk.ID == "libby" && strings.HasPrefix(lk.URL, "https://library.example.com/search?query=") {
 			hasCustomLibby = true
 		}
 	}

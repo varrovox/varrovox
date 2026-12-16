@@ -107,7 +107,7 @@ def main(argv=None):
 
     s = sub.add_parser("agent", help="outbound pull-based remote render worker daemon")
     s.add_argument("--url", help="Varrovox server base URL (or VARROVOX_AGENT_URL)")
-    s.add_argument("--token", help="Bearer token matching server VARROVOX_WORKER_TOKEN (or set env var)")
+    s.add_argument("--token", help="Bearer token matching server VARROVOX_WORKER_TOKEN (prefer --token-file or VARROVOX_WORKER_TOKEN env var)")
     s.add_argument("--token-file", help="Path to file containing the worker bearer token")
     s.add_argument("--worker-id", help="Stable worker identifier (default: slugified hostname)")
     s.add_argument("--name", help="Display name shown in Varrovox UI (default: hostname)")

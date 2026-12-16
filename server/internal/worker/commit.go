@@ -165,7 +165,7 @@ func (b *RemoteBroker) CommitResult(leaseID, workerID, tmpM4APath string, meta C
 		b.mu.Unlock()
 		return ErrLeaseConflict
 	}
-	if workerID != "" && lease.WorkerID != workerID {
+	if workerID == "" || lease.WorkerID != workerID {
 		b.mu.Unlock()
 		return ErrWorkerMismatch
 	}

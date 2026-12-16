@@ -655,7 +655,7 @@ func (b *RemoteBroker) GetActiveLease(leaseID, workerID string) (*LeaseSnapshot,
 	if lease.Done || lease.Cancelled || !now.Before(lease.ExpiresAt) {
 		return nil, ErrLeaseConflict
 	}
-	if workerID != "" && lease.WorkerID != workerID {
+	if workerID == "" || lease.WorkerID != workerID {
 		return nil, ErrWorkerMismatch
 	}
 	return lease.toSnapshot(), nil
@@ -674,7 +674,7 @@ func (b *RemoteBroker) Heartbeat(leaseID, workerID string, hb HeartbeatRequest) 
 		b.mu.Unlock()
 		return HeartbeatResponse{}, ErrLeaseNotFound
 	}
-	if workerID != "" && lease.WorkerID != workerID {
+	if workerID == "" || lease.WorkerID != workerID {
 		b.mu.Unlock()
 		return HeartbeatResponse{}, ErrWorkerMismatch
 	}
@@ -743,7 +743,7 @@ func (b *RemoteBroker) FailLease(leaseID, workerID, errMsg string, retryable boo
 		b.mu.Unlock()
 		return ErrLeaseConflict
 	}
-	if workerID != "" && lease.WorkerID != workerID {
+	if workerID == "" || lease.WorkerID != workerID {
 		b.mu.Unlock()
 		return ErrWorkerMismatch
 	}

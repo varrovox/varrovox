@@ -6,10 +6,14 @@ services:
       context: .
       target: local-worker
     ports:
-      - "8080:8080"
+      # Loopback-only by default while VARROVOX_AUTH_MODE=none; use "8080:8080" on a trusted LAN
+      # or expose behind a reverse proxy / Cloudflare Tunnel with auth configured below.
+      - "127.0.0.1:8080:8080"
     environment:
       VARROVOX_ADDR: ":8080"
       VARROVOX_WORKER_IDLE: "5m"
+      # Optional: offload Kokoro rendering to a remote `varrovox agent` (use a 32+ byte random secret)
+      # VARROVOX_WORKER_TOKEN: ""
       # Optional: Family Multi-User Auth behind Cloudflare Access (JWT verified)
       # VARROVOX_CF_ACCESS_TEAM_DOMAIN: "your-team.cloudflareaccess.com"
       # VARROVOX_CF_ACCESS_AUD: "your-cloudflare-access-application-aud"
@@ -23,7 +27,7 @@ services:
       # VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
       # VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"
       # VARROVOX_LIBRARY_DIRS: "" # combined ebook+audiobook roots
-      # VARROVOX_MEDIA_ROOT: "/media" # optional sandbox for Admin UI folder browser
+      # VARROVOX_MEDIA_ROOT: "/media" # strongly recommended: confines the Admin UI folder browser to /media
       # VARROVOX_AUTO_PUBLISH_M4B: "false"
       # Optional: inbound watch folder & outbound eject directories
       # VARROVOX_WATCH_DIR: "/data/watch"
@@ -53,9 +57,11 @@ services:
       context: .
       target: server-only
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       VARROVOX_ADDR: ":8080"
+      # Optional: offload Kokoro rendering to a remote `varrovox agent`
+      # VARROVOX_WORKER_TOKEN: ""
     volumes:
       - varrovox_data:/data
     restart: unless-stopped

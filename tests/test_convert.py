@@ -587,6 +587,22 @@ A calm room restores attention better than any crowd.
             self.assertEqual(meta["source_format"], "md")
             self.assertEqual(len(meta["chapters"]), 1)
 
+    def test_check_zip_uncompressed_limit_streams_actual_bytes(self):
+        import zipfile
+        from varrovox.convert import _check_zip_uncompressed_limit
+
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "bomb.zip"
+            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("big.txt", b"A" * 2048)
+            # Even with tight byte limit (512 bytes), streaming verification catches actual size.
+            with self.assertRaises(ValueError):
+                _check_zip_uncompressed_limit(zp, max_bytes=512, max_entry_bytes=4096)
+            with self.assertRaises(ValueError):
+                _check_zip_uncompressed_limit(zp, max_bytes=4096, max_entry_bytes=512)
+            # Passes when limits exceed actual uncompressed size.
+            _check_zip_uncompressed_limit(zp, max_bytes=4096, max_entry_bytes=4096)
+
 
 if __name__ == "__main__":
     unittest.main()

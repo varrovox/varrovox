@@ -79,8 +79,10 @@ class _FakeHTTPResponse:
     def getcode(self) -> int:
         return self.status
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, n: int | None = None) -> bytes:
+        if n is None or n < 0:
+            return self._body
+        return self._body[:n]
 
     def __enter__(self):
         return self

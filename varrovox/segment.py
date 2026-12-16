@@ -124,8 +124,21 @@ def parse_xhtml(raw: bytes) -> etree._Element:
     if isinstance(root.tag, str) and not root.tag.startswith("{"):
         _apply_xhtml_ns(root)
 
-    # Defense-in-depth: strip <script> elements from untrusted EPUB XHTML (alongside CSP script-src 'self').
-    for el in [n for n in root.iter() if localname(n) == "script"]:
+    # Defense-in-depth: strip active/form/framing elements, inline event handlers,
+    # and dangerous URI schemes from untrusted EPUB XHTML (alongside strict CSP).
+    _STRIP_TAGS = {
+        "script", "iframe", "frame", "frameset", "object", "embed", "applet",
+        "base", "form", "input", "button", "textarea", "select",
+    }
+    _URL_ATTRS = {"href", "src", "action", "formaction", "poster"}
+    to_remove = []
+    for n in root.iter():
+        tag = localname(n)
+        if tag in _STRIP_TAGS:
+            to_remove.append(n)
+        elif tag == "meta" and any(k.rsplit("}", 1)[-1].lower() == "http-equiv" for k in n.attrib):
+            to_remove.append(n)
+    for el in to_remove:
         parent = el.getparent()
         if parent is None:
             continue
@@ -136,6 +149,19 @@ def parse_xhtml(raw: bytes) -> etree._Element:
             else:
                 parent.text = (parent.text or "") + el.tail
         parent.remove(el)
+
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        for attr_name in list(el.attrib):
+            attr_local = attr_name.rsplit("}", 1)[-1].lower()
+            if attr_local.startswith("on"):
+                del el.attrib[attr_name]
+                continue
+            if attr_local in _URL_ATTRS:
+                val_norm = re.sub(r"[\x00-\x20]+", "", (el.attrib.get(attr_name) or "")).lower()
+                if val_norm.startswith(("javascript:", "vbscript:", "data:text/html")):
+                    del el.attrib[attr_name]
     return root
 
 
