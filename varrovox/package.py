@@ -124,8 +124,16 @@ def package(
     send_ev = emit or (emit_event if json_progress else None)
     artifacts: dict[str, str] = {}
     m = book.meta
-    cover = book.dir / m["cover"] if m.get("cover") else None
-    cover = cover if cover and cover.exists() else None
+    cover = None
+    raw_cover = str(m.get("cover") or "").strip()
+    if raw_cover and not raw_cover.startswith("@"):
+        cand = (book.dir / raw_cover).resolve()
+        try:
+            cand.relative_to(book.dir.resolve())
+        except ValueError:
+            cand = None
+        if cand is not None and cand.is_file() and cand.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+            cover = cand
     t = tags(book)
 
     if m4b or mp3:

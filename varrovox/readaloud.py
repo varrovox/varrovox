@@ -44,6 +44,7 @@ from .xmlutil import (
     parse_opf_manifest_and_spine,
     rel_href,
     safe_xml_parser,
+    safe_zip_read,
 )
 
 ACTIVE_CLASS = "-epub-media-overlay-active"
@@ -406,7 +407,10 @@ def _upgrade_opf_for_overlays(
     smil_meta_by_spine_id: dict[str, tuple[str, str, int]],
 ) -> tuple[bytes, str | None, bytes | None, set[str]]:
     """Upgrade `content.opf` to EPUB 3.0 with Media Overlay manifest entries and duration metadata."""
-    opf_root = etree.fromstring(src_zip.read(opf_path), parser=safe_xml_parser())
+    opf_root = etree.fromstring(
+        safe_zip_read(src_zip, opf_path, max_bytes=16 * 1024 * 1024),
+        parser=safe_xml_parser(),
+    )
     opf_root.set("version", "3.0")
     ns = {"opf": OPF_NS, "dc": DC_NS}
 
@@ -539,10 +543,11 @@ def _write_readaloud_archive(
             # mimetype MUST be first and uncompressed per EPUB OCF spec
             dst_zip.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
 
+            copy_budget = [512 * 1024 * 1024]
             for info in src_zip.infolist():
                 if info.filename in skip_from_orig or info.is_dir():
                     continue
-                data = src_zip.read(info.filename)
+                data = safe_zip_read(src_zip, info.filename, budget=copy_budget)
                 comp = zipfile.ZIP_STORED if info.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
                 dst_zip.writestr(info.filename, data, compress_type=comp)
 

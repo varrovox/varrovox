@@ -5,12 +5,12 @@ lang = "b"
 
 ["Jr."]
 say = "Junior"
-example = "By Dave Stockton Jr. and Ron Stockton."
+example = "Martin Luther King Jr. spoke in Washington."
 note = "misaki reads it as the letters J R"
 
 ["per se"]
 ph = "pˌɜː sˈA"
-example = "The problems are not with fast or slow greens per se."
+example = "The issue is not the policy per se, but how it is applied."
 note = "per SAY, not per see"
 
 ["Des Moines"]

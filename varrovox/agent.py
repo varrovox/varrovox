@@ -313,6 +313,34 @@ class _MultipartFileStream(io.RawIOBase):
             super().close()
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse cross-origin and scheme-change redirects so Bearer worker tokens cannot leak."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        src = urllib.parse.urlsplit(req.full_url)
+        dst = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
+        if (src.scheme.lower(), src.netloc.lower()) != (dst.scheme.lower(), dst.netloc.lower()):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"refusing cross-origin redirect to {dst.scheme}://{dst.netloc}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_SAFE_URL_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _is_within_dir(root: Path, target: Path) -> bool:
+    try:
+        target.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 class AgentClient:
     """Stdlib HTTP client for `/worker/*` endpoints with injectable opener for offline testing."""
 
@@ -326,7 +354,7 @@ class AgentClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.worker_id = worker_id
-        self._opener = opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
+        self._opener = opener or (lambda req, timeout: _SAFE_URL_OPENER.open(req, timeout=timeout))
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         h = {
@@ -627,10 +655,19 @@ def process_lease(
 
             book = Book.load(str(work_dir))
             ch_idx, ch = _resolve_chapter(book, lease)
+            script_path = book.script(ch)
+            if not _is_within_dir(work_dir / "script", script_path):
+                raise BundleSecurityError(f"Chapter script path escapes bundle: {ch.get('file')!r}")
             stem = book.chapter_stem(ch)
+            if not stem or stem in (".", "..") or not _SAFE_ARC_NAME_RE.match(stem):
+                raise BundleSecurityError(f"Unsafe chapter stem: {stem!r}")
             seg_index = load_segments_index(book)
             m = book.meta
-            lex = Lexicon(book.lexicon_paths(lexicons_dir=work_dir / "lexicons", ignore_missing=True), m["lang"])
+            lex_paths = book.lexicon_paths(lexicons_dir=work_dir / "lexicons", ignore_missing=True)
+            for lp in lex_paths:
+                if not _is_within_dir(work_dir, lp):
+                    raise BundleSecurityError(f"Lexicon path escapes bundle: {lp!s}")
+            lex = Lexicon(lex_paths, m["lang"])
             tts = pool.acquire_tts(m["voice"], m["lang"], float(m.get("speed", 1.0)), need_model=False)
 
             if not hb.send_start():
@@ -716,7 +753,7 @@ def process_lease(
             err_msg = format_exception(exc)
             _log(f"lease {lease_id[:8]} failed: {err_msg}")
             try:
-                client.fail(lease_id, err_msg, retryable=True)
+                client.fail(lease_id, err_msg, retryable=not isinstance(exc, BundleSecurityError))
             except Exception as fail_exc:
                 _log(f"could not report failure for lease {lease_id[:8]}: {fail_exc}")
             return False

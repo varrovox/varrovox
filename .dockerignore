@@ -28,5 +28,6 @@ server/internal/api/dist/assets
 
 # Static landing site & docs not needed in the container image
 site
+cloudflare.config.ts
 docs
 tests

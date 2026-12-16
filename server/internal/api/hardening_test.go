@@ -15,7 +15,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/varrovox/varrovox/server/internal/api"
+	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
+	"github.com/varrovox/varrovox/server/internal/jobs"
+	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
+	"github.com/varrovox/varrovox/server/internal/prep"
 )
 
 func TestSecurityHeadersBodyCapAndImportSlug(t *testing.T) {
@@ -38,6 +45,9 @@ func TestSecurityHeadersBodyCapAndImportSlug(t *testing.T) {
 	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing X-Content-Type-Options: nosniff")
+	}
+	if rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected Referrer-Policy: no-referrer, got %q", rec.Header().Get("Referrer-Policy"))
 	}
 
 	// JSON bodies are capped, so a reader cannot post an arbitrarily large annotation.
@@ -385,5 +395,171 @@ func TestLazyEPUBEndpointsSecurityAndGzip(t *testing.T) {
 	gr.Close()
 	if err != nil || string(alignOut) != bigAlign {
 		t.Fatalf("gunzipped alignment mismatch: err=%v len=%d want=%d", err, len(alignOut), len(bigAlign))
+	}
+}
+
+func TestCoverEndpointRejectsNonRasterAndSandboxesCSP(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	dir, err := srv.Lib.BookDir("demo-book")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. A .js cover written into the book folder + DB must never be served.
+	if err := os.WriteFile(filepath.Join(dir, "cover.js"), []byte("alert(1);"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := srv.DB.GetBook("demo-book")
+	row.CoverPath = "cover.js"
+	if err := srv.DB.UpsertBook(*row); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/demo-book/cover", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for .js cover, got %d (ct=%q)", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	// 2. Non-image bytes disguised with a .jpg extension must also be rejected.
+	if err := os.WriteFile(filepath.Join(dir, "cover.jpg"), []byte("<script>alert(1)</script>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	row.CoverPath = "cover.jpg"
+	if err := srv.DB.UpsertBook(*row); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/demo-book/cover", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for non-raster bytes in cover.jpg, got %d", rec.Code)
+	}
+
+	// 3. Valid PNG cover is served with explicit image/png MIME and sandbox CSP.
+	validPNG := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte{0}, 64)...)
+	if err := os.WriteFile(filepath.Join(dir, "cover.png"), validPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	row.CoverPath = "cover.png"
+	if err := srv.DB.UpsertBook(*row); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/demo-book/cover", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid PNG cover, got %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("expected Content-Type image/png, got %q", ct)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); csp != "sandbox; default-src 'none'" {
+		t.Fatalf("expected sandbox CSP on cover, got %q", csp)
+	}
+}
+
+func TestLegacyDefaultSyncTokenBlockedInMultiUserMode(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	// Mint sync token for legacy default user (single-user mode).
+	tok, err := srv.DB.EnsureUserSyncToken(model.DefaultUserID)
+	if err != nil || tok == "" {
+		t.Fatalf("EnsureUserSyncToken: %v", err)
+	}
+
+	// Re-mount server with multi-user proxy auth enabled on the same DB.
+	cfg := srv.Cfg
+	cfg.AuthMode = "proxy"
+	cfg.ProxyUserHeader = "Remote-User"
+	cfg.AdminUsers = []string{"admin@example.com"}
+	muSrv := api.New(cfg, srv.DB, srv.Lib, srv.Worker, nil, srv.Jobs, srv.Prep, srv.Hub)
+	defer muSrv.Close()
+	h := muSrv.Handler()
+
+	for _, path := range []string{
+		"/opds/" + tok,
+		"/kosync/" + tok + "/users/auth",
+		"/kobo/" + tok + "/v1/initialization",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s with legacy default sync token in multi-user mode: expected 401, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestReaderPriorityRenderDeduplicationAndCap(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	_ = os.MkdirAll(lexDir, 0o755)
+	createTestBook(t, booksDir, "demo-book", "Demo Book", `tags = ["family"]`)
+
+	database, err := db.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
+	if err := lib.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	hub := events.NewHub()
+	defer hub.Close()
+	fw := &fakeWorker{}
+	prepSvc := &prep.Service{Lib: lib, DB: database, Worker: fw}
+	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
+	// Stop workers from immediately draining queued jobs so active-job cap & dedup are deterministic.
+	jm.BeginShutdown()
+	defer jm.Close()
+
+	cfg := config.Config{
+		BooksDir:          booksDir,
+		LexiconsDir:       lexDir,
+		AuthMode:          "proxy",
+		ProxyUserHeader:   "Remote-User",
+		AdminUsers:        []string{"admin@example.com"},
+		DefaultReaderTags: []string{"family"},
+	}
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
+	defer srv.Close()
+	h := srv.Handler()
+
+	postRender := func(ch int) *httptest.ResponseRecorder {
+		body := `{"only":[` + string(rune('0'+ch)) + `],"priority":true}`
+		req := httptest.NewRequest("POST", "/api/books/demo-book/render", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Remote-User", "reader@example.com")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Duplicate priority render for chapter 1 returns the exact same job ID.
+	r1 := postRender(1)
+	r2 := postRender(1)
+	if r1.Code != http.StatusAccepted || r2.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d and %d (%s)", r1.Code, r2.Code, r1.Body.String())
+	}
+	var j1, j2 db.JobRow
+	_ = json.Unmarshal(r1.Body.Bytes(), &j1)
+	_ = json.Unmarshal(r2.Body.Bytes(), &j2)
+	if j1.ID == "" || j1.ID != j2.ID {
+		t.Fatalf("expected deduplicated job ID, got %q vs %q", j1.ID, j2.ID)
+	}
+
+	// Enqueue chapters 2, 3, 4 (total 4 active); chapter 5 must be capped with 429.
+	for _, ch := range []int{2, 3, 4} {
+		if r := postRender(ch); r.Code != http.StatusAccepted {
+			t.Fatalf("ch %d: expected 202, got %d: %s", ch, r.Code, r.Body.String())
+		}
+	}
+	r5 := postRender(5)
+	if r5.Code != http.StatusTooManyRequests {
+		t.Fatalf("ch 5: expected 429 Too Many Requests, got %d: %s", r5.Code, r5.Body.String())
 	}
 }

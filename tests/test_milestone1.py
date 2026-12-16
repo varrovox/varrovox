@@ -425,6 +425,68 @@ class TestUntrustedEpubPaths(unittest.TestCase):
                     extract(epub_path, slug=bad, force=True, books_dir=books)
             self.assertFalse((tmp / "escape").exists())
 
+    def test_untrusted_cover_rejects_script_and_retypes_valid_png(self):
+        import io
+        import tomllib
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            books = tmp / "books"
+            books.mkdir()
+
+            # 1. JavaScript disguised as image/jpeg cover must never be written to disk.
+            js_epub = tmp / "js-cover.epub"
+            self._write_epub(
+                js_epub,
+                "JS Cover Book",
+                extra_item='<item id="cover" href="pwn.js" media-type="image/jpeg" properties="cover-image"/>',
+                extra_files={"OEBPS/pwn.js": b"alert(document.cookie);"},
+            )
+            b1 = extract(js_epub, slug="js-cover", force=True, books_dir=books)
+            self.assertFalse((b1 / "cover.js").exists())
+            self.assertEqual(tomllib.loads((b1 / "book.toml").read_text())["cover"], "")
+
+            # 2. Valid PNG bytes declared with a misleading .js href must be saved with canonical .png extension.
+            png_buf = io.BytesIO()
+            Image.new("RGB", (8, 8), color=(40, 80, 120)).save(png_buf, format="PNG")
+            png_epub = tmp / "png-cover.epub"
+            self._write_epub(
+                png_epub,
+                "PNG Cover Book",
+                extra_item='<item id="cover" href="cover.js" media-type="image/png" properties="cover-image"/>',
+                extra_files={"OEBPS/cover.js": png_buf.getvalue()},
+            )
+            b2 = extract(png_epub, slug="png-cover", force=True, books_dir=books)
+            self.assertFalse((b2 / "cover.js").exists())
+            self.assertTrue((b2 / "cover.png").exists())
+            self.assertEqual(tomllib.loads((b2 / "book.toml").read_text())["cover"], "cover.png")
+
+    def test_segment_strips_script_tags_and_safe_zip_read_caps_size(self):
+        from varrovox.xmlutil import safe_zip_read
+
+        html_with_script = (
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><head><script src="/api/books/x/cover"></script></head>'
+            b'<body><p>Before.<script>alert(1)</script> After.</p></body></html>'
+        )
+        tagged, blocks = segment_xhtml(html_with_script, 0, "ch1.xhtml")
+        self.assertNotIn(b"<script", tagged)
+        self.assertNotIn(b"alert(1)", tagged)
+        spoken = " ".join(seg.spoken_text for b in blocks for seg in b.segments)
+        self.assertIn("Before.", spoken)
+        self.assertIn("After.", spoken)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "bomb.epub"
+            with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("big.xhtml", b"A" * 1024)
+            with zipfile.ZipFile(zpath, "r") as zf:
+                with self.assertRaises(ValueError):
+                    safe_zip_read(zf, "big.xhtml", max_bytes=256)
+                budget = [512]
+                with self.assertRaises(ValueError):
+                    safe_zip_read(zf, "big.xhtml", max_bytes=4096, budget=budget)
+
 
 class TestRealEpubEndToEnd(unittest.TestCase):
     def test_epub2_multi_spine_and_epub3_readaloud_builds(self):

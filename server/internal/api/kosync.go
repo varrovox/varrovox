@@ -2,6 +2,7 @@ package api
 
 import (
 	"crypto/md5"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -43,7 +44,9 @@ func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, 
 	if authUser != "" {
 		if row, err := s.DB.GetUser(authUser); err == nil && row != nil && row.SyncToken != "" {
 			sum := md5.Sum([]byte(row.SyncToken))
-			if strings.EqualFold(hex.EncodeToString(sum[:]), authKey) {
+			want := hex.EncodeToString(sum[:])
+			got := strings.ToLower(authKey)
+			if subtle.ConstantTimeCompare([]byte(want), []byte(got)) == 1 {
 				if u, ok := s.authBySyncToken(row.SyncToken); ok {
 					return u, true
 				}

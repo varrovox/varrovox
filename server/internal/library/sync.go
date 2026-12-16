@@ -92,9 +92,13 @@ func validateCoverRef(dir, coverRef string) string {
 		return ""
 	}
 	if strings.HasPrefix(coverRef, model.CacheCoverPrefix) {
+		name := strings.TrimPrefix(coverRef, model.CacheCoverPrefix)
+		if !fsutil.IsCoverExt(name) {
+			return ""
+		}
 		return coverRef
 	}
-	if fsutil.IsSafeSubpath(dir, coverRef) && fsutil.FileExists(filepath.Join(dir, coverRef)) {
+	if fsutil.IsCoverExt(coverRef) && fsutil.IsSafeSubpath(dir, coverRef) && fsutil.FileExists(filepath.Join(dir, coverRef)) {
 		return filepath.ToSlash(filepath.Clean(coverRef))
 	}
 	return ""

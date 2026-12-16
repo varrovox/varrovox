@@ -70,4 +70,5 @@ jobs:
             tests.test_pipeline_hardening \
             tests.test_milestone1.TestPhonemesAndLexicon \
             tests.test_milestone1.TestSegmentation \
-            tests.test_milestone1.TestScriptParsingAndLegacyCompat -v
+            tests.test_milestone1.TestScriptParsingAndLegacyCompat \
+            tests.test_milestone1.TestUntrustedEpubPaths -v

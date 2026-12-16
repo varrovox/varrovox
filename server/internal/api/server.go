@@ -182,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.Body != nil && r.Body != http.NoBody {
 			limit := int64(maxJSONBodyBytes)
 			if r.URL.Path == "/api/books/import" {

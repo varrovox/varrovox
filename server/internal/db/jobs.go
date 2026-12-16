@@ -233,6 +233,20 @@ func (d *DB) CountActiveJobsByKind(kind string) (int, error) {
 	return n, err
 }
 
+func (d *DB) ListActiveJobsForSlugAndKind(bookSlug, kind string) ([]JobRow, error) {
+	rows, err := d.sql.Query(`
+		SELECT `+jobSelectColumns+`
+		FROM jobs
+		WHERE book_slug = ? AND kind = ? AND status IN ('queued', 'running')
+		ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, priority DESC, created_at ASC
+	`, bookSlug, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanJobRows(rows)
+}
+
 func (d *DB) CancelQueuedJobs(excludeIDs []string) (int64, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	args := []any{now}

@@ -16,7 +16,7 @@ services:
       # VARROVOX_ADMIN_USERS: "you@example.com,spouse@example.com"
       # VARROVOX_DEFAULT_READER_TAGS: "kids,family"
       # Or trust a reverse-proxy header (e.g. Tailscale / Authelia / Authentik):
-      # VARROVOX_TRUST_PROXY_USER_HEADER: "Cf-Access-Authenticated-User-Email"
+      # VARROVOX_TRUST_PROXY_USER_HEADER: "Tailscale-User-Login" # or "Remote-User"
       # VARROVOX_TRUSTED_PROXIES: "172.18.0.0/16" # required with the header above: your proxy's IP/CIDR as seen from this container
       # Optional: drop-in external libraries (Plex / Jellyfin / Audiobookshelf / Calibre)
       # Mount your existing media folders (read-only :ro, or :rw for audiobooks if auto-publishing M4Bs):
@@ -29,17 +29,17 @@ services:
       # VARROVOX_WATCH_DIR: "/data/watch"
       # VARROVOX_EXPORT_M4B_DIR: "/data/exports/m4b"
       # VARROVOX_EXPORT_READALOUD_DIR: "/data/exports/readaloud"
-      # Auto-Prep defaults to "local" (IPA dictionary + ByT5-tiny G2P + ModernBERT NLI on GPU/CPU).
+      # Auto-Prep defaults to "local" (IPA dictionary + Wikipedia/Wiktionary + ModernBERT NLI; optional neural G2P).
       # Set VARROVOX_LLM_PROVIDER to "anthropic", "openai", "local", or "off" to override:
       # VARROVOX_LLM_PROVIDER: "local" # or "anthropic" | "openai" | "off"
       # VARROVOX_LLM_API_KEY: ""
       # VARROVOX_LLM_MODEL: ""
       # VARROVOX_LLM_BASE_URL: ""
     volumes:
-      - ./data:/data
-      - ./books:/data/books
-      - ./lexicons:/data/lexicons
-      - ./cache:/data/cache
+      # Bundled shared lexicons are seeded automatically into /data/lexicons on first boot.
+      - varrovox_data:/data
+      # Or use a host bind mount instead (run `mkdir -p data` first on Linux so it's owned by UID 1000):
+      # - ./data:/data
     restart: unless-stopped
 
   # Ultra-lean Go-only profile (~25-40 MB RAM; includes ffmpeg/ffprobe for external
@@ -57,8 +57,8 @@ services:
     environment:
       VARROVOX_ADDR: ":8080"
     volumes:
-      - ./data:/data
-      - ./books:/data/books
-      - ./lexicons:/data/lexicons
-      - ./cache:/data/cache
+      - varrovox_data:/data
     restart: unless-stopped
+
+volumes:
+  varrovox_data:

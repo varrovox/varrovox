@@ -16,7 +16,7 @@
 varrovox/
 ├── varrovox/                     # Existing Python TTS/EPUB worker (+ warm idle-timeout worker mode)
 ├── lexicons/                     # Shared topic lexicons (*.toml)
-├── server/                       # Go 1.27+ server (single static binary, pure-Go SQLite)
+├── server/                       # Go 1.26+ server (single static binary, pure-Go SQLite)
 │   ├── go.mod
 │   ├── cmd/varrovox-server/main.go
 │   └── internal/
@@ -27,9 +27,9 @@ varrovox/
 │       ├── jobs/                 # Persistent job queue (SQLite-backed) + SSE event hub
 │       ├── prep/                 # Optional BYO-key LLM prep client (scan.json -> reviewable proposals)
 │       ├── watch/                # Inbound watch folder + outbound auto-export adapters
-│       └── api/                  # net/http REST API + HTTP Range audio streaming + embedded web/dist
+│       └── api/                  # net/http REST API + HTTP Range audio streaming + embedded server/internal/api/dist
 ├── web/                          # Svelte 5 + Vite + TypeScript SPA (compiled to static assets)
-└── docker-compose.yml            # Lean Go-only profile + local-worker sidecar profile
+└── docker-compose.yml            # All-in-one local-worker service + lean Go-only profile
 ```
 
 ### Low-Resource "Warm-on-Demand" Local Worker Design
@@ -39,7 +39,7 @@ Spawning cold Python + PyTorch + Kokoro takes ~3–4 seconds, which feels sluggi
 - **At idle:** `varrovox worker` is **not running** → server uses **~25–40 MB RAM**.
 - **On first job / `say` click:** Go spawns `varrovox worker`; Kokoro loads once (~3s), then every subsequent `say` / `proof` preview responds in **~100–200 ms**.
 - **Auto-unload:** After a configurable idle timeout (default **5 minutes**), Go shuts down the worker cleanly and RAM drops right back to ~30 MB.
-- **Future cloud swap:** Go talks exclusively to a `ConversionWorker` interface (`Extract`, `Scan`, `Say`, `Proof`, `Render`, `Package`), so Phase 5’s paid cloud GPU backend is just a second implementation (`RemoteHTTPWorker`).
+- **Remote compute swap:** Go talks exclusively to a `ConversionWorker` interface (`Extract`, `Scan`, `Say`, `Proof`, `Render`, `Package`), enabling `RemoteBroker` + `HybridWorker` (`varrovox agent`) without changing job orchestration.
 
 ---
 

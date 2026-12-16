@@ -123,6 +123,19 @@ def parse_xhtml(raw: bytes) -> etree._Element:
     # Ensure root and unnamespaced HTML descendants are in XHTML_NS
     if isinstance(root.tag, str) and not root.tag.startswith("{"):
         _apply_xhtml_ns(root)
+
+    # Defense-in-depth: strip <script> elements from untrusted EPUB XHTML (alongside CSP script-src 'self').
+    for el in [n for n in root.iter() if localname(n) == "script"]:
+        parent = el.getparent()
+        if parent is None:
+            continue
+        if el.tail:
+            prev = el.getprevious()
+            if prev is not None:
+                prev.tail = (prev.tail or "") + el.tail
+            else:
+                parent.text = (parent.text or "") + el.tail
+        parent.remove(el)
     return root
 
 

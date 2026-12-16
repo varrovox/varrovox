@@ -485,6 +485,32 @@ func (s *Server) handleStartRender(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("only admins can queue bulk book renders"))
 		return
 	}
+	if len(req.Only) == 1 && req.Priority {
+		targetCh := req.Only[0]
+		if existing, aErr := s.DB.ListActiveJobsForSlugAndKind(slug, model.JobKindRender); aErr == nil {
+			for _, j := range existing {
+				var jp struct {
+					Only []int `json:"only"`
+				}
+				_ = json.Unmarshal([]byte(j.ParamsJSON), &jp)
+				// Deduplicate active single/targeted renders already covering targetCh,
+				// while still allowing a priority chapter jump-start ahead of a background full-book render.
+				for _, ch := range jp.Only {
+					if ch == targetCh {
+						writeJSON(w, http.StatusAccepted, j)
+						return
+					}
+				}
+			}
+		}
+	}
+	if !user.IsAdmin {
+		if activeCount, cErr := s.DB.CountActiveJobsByKind(model.JobKindRender); cErr == nil && activeCount >= 4 {
+			w.Header().Set("Retry-After", "15")
+			writeErr(w, http.StatusTooManyRequests, fmt.Errorf("too many audio renders are already in progress; try again shortly"))
+			return
+		}
+	}
 	params := map[string]any{}
 	if len(req.Only) > 0 {
 		params["only"] = req.Only

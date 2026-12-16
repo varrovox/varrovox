@@ -1,13 +1,13 @@
 # Varrovox CLI (`vv`) & Scoped API Tokens Spec
 
-> **Status:** Reviewed & Approved for Implementation  
+> **Status:** Implemented  
 > **Primary goal:** Give LLM agents, automation scripts, and operators a first-class, context-efficient CLI (`vv`) backed by revocable, scoped Personal API Tokens (`vv_...`) so agents can inspect and manage a Varrovox library (books, series, collections, authors, external libraries, metadata, pronunciation lexicons/hotfixes, audio synthesis/alignment, and jobs) over LAN/Tailscale or through Cloudflare Access—without needing host SSH access, browser cookies, or direct SQLite/filesystem access.
 
 ---
 
 ## 1. Why This Architecture Fits Varrovox
 
-- **The REST API already exists:** `server/internal/api/api.go` already exposes ~85 endpoints covering books, series, collections, authors, external libraries, metadata enrichment, pronunciation scanning/lexicons/scripts/proposals/hotfixes, TTS rendering, forced alignment, packaging, jobs, SSE events, discovery, users, and requests.
+- **The REST API already exists:** `server/internal/api/` (`server.go` and domain handlers) already exposes ~85 endpoints covering books, series, collections, authors, external libraries, metadata enrichment, pronunciation scanning/lexicons/scripts/proposals/hotfixes, TTS rendering, forced alignment, packaging, jobs, SSE events, discovery, users, and requests.
 - **Keep Python `varrovox` focused on local ML/media work:** `varrovox` (`pyproject.toml` → `varrovox/cli.py`) stays the local pipeline & remote render worker CLI (`extract`, `render`, `align`, `worker`, `agent`). The new Go binary **`vv`** (`server/cmd/vv/`) is the fast, zero-Python server control CLI.
 - **CLI beats a massive MCP schema for library management:** Coding and desktop agents use shell CLIs with near-zero context overhead, compose cleanly with `jq` / local files / web lookup, and benefit from `--json`, compact listings, `--dry-run`, and `--wait`. If a chat-only client ever needs MCP later, `vv mcp` can wrap the exact same `server/internal/cli` client.
 - **No SSH required, defense-in-depth over the public internet:** Personal API tokens work identically in `none`, `proxy`, and `cloudflare` auth modes—directly over LAN/Tailscale or through `https://books.example.com` paired with a Cloudflare Access Service Token.
@@ -23,7 +23,7 @@
    - Strict security & anti-escalation guardrails (fail-closed `Authorization` parsing, `DefaultUserID` mode isolation, explicit CF Service Token JWT rejection when no bearer token is supplied, blocking ALL `/api/me/sync*` routes and `/api/me/tokens` mutations for API-token sessions).
    - Token management API (`/api/me/tokens`), plus `GET /api/jobs/{id}` and optional `?limit=` on `GET /api/jobs` for clean async job tracking.
 2. **Quiet Shelf Web UI (`ApiTokensDialog.svelte`):**
-   - Linked from `ManageSheet.svelte` under `"Library and server"` (`"API tokens"`, admin-focused in UI to keep reader/kid shelves uncluttered while `/api/me/tokens` works for any authenticated user) and wired into `App.svelte`'s `pushBackLayer` back-stack.
+   - Linked from `ManageSheet.svelte` under `"Server and activity"` (`"API tokens"`, admin-focused in UI to keep reader/kid shelves uncluttered while `/api/me/tokens` works for any authenticated user), with `Dialog.svelte` managing the back-stack automatically.
    - List active tokens (prefix, scope, last used, expiry), create new tokens with one-time copy reveal + ready-to-paste `vv config init` snippet (cleared immediately on dialog close), and revoke tokens with confirmation.
 3. **Go CLI (`vv` — `server/cmd/vv/` + `server/internal/cli/`):**
    - Single static binary built with zero new Go dependencies (reusing Go stdlib + promoting existing `BurntSushi/toml` and `mattn/go-isatty` in `server/go.mod`).
@@ -66,10 +66,10 @@ CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id);
 ```
 
 - **Expiry checking:** Compare `expires_at` in Go via `time.Parse(time.RFC3339, row.ExpiresAt)` (not lexical SQL string comparison). Treat malformed non-empty timestamps as expired (fail closed).
-- **Throttled `last_used_at`:** Mirror `shouldTouchSeen` / `markSeen` in `db.go` with an in-memory per-token-ID timestamp map updating synchronously at most once per minute (no background goroutines racing with `db.Close()`). Clean up map entries on `RevokeAPIToken` and `DeleteUser`.
-- **User deletion cleanup:** `DeleteUser(id)` in `db.go` also deletes/revokes rows in `api_tokens` for that `user_id` so deleted users' tokens stop working immediately.
+- **Throttled `last_used_at`:** Mirror `shouldTouchSeen` / `markSeen` in `users.go` with an in-memory per-token-ID timestamp map updating synchronously at most once per minute (no background goroutines racing with `db.Close()`). Clean up map entries on `RevokeAPIToken` and `DeleteUser`.
+- **User deletion cleanup:** `DeleteUser(id)` in `users.go` also deletes/revokes rows in `api_tokens` for that `user_id` so deleted users' tokens stop working immediately.
 
-### 3.2 Authentication & Scope Enforcement (`server/internal/auth/auth.go`, `server/internal/api/api.go`)
+### 3.2 Authentication & Scope Enforcement (`server/internal/auth/auth.go`, `server/internal/api/server.go`)
 
 Add optional token metadata to `auth.User`:
 ```go
@@ -124,12 +124,12 @@ No server-side bypass of Cloudflare Access is required:
 ## 4. Part 2 — Web UI (`ApiTokensDialog.svelte`)
 
 - **Icon:** Add a Quiet Shelf `key` icon (24×24, `stroke-width="1.75"`, round caps/joins) to `web/src/lib/ui/icons.ts`.
-- **Entry point:** Add an `"API tokens"` row (meta `"Tools and automation"`) to `web/src/shell/ManageSheet.svelte` under `"Library and server"` (admin-only in the UI so household/kid reader menus stay clean per `PRODUCT.md`, while `/api/me/tokens` still works for any authenticated user). Gate on `{#if !isOffline}` via `showAdminSection`.
-- **Back-stack wiring (`web/src/App.svelte`):** Add `tokensOpen` state and `pushBackLayer(() => (tokensOpen = false))` matching `syncOpen`.
+- **Entry point:** Add an `"API tokens"` row (meta `"Tools and automation"`) to `web/src/shell/ManageSheet.svelte` under `"Server and activity"` (admin-only in the UI so household/kid reader menus stay clean per `PRODUCT.md`, while `/api/me/tokens` still works for any authenticated user). Gate on `{#if !isOffline}` via `showAdminSections`.
+- **Back-stack wiring (`web/src/App.svelte`):** Add `tokensOpen` state (`Dialog.svelte` owns `pushBackLayer` automatically).
 - **Dialog design (`web/src/shell/ApiTokensDialog.svelte`):**
-  - Reuses Quiet Shelf primitives (`Dialog`, `Button`, `Field`, `RadioList`, `Select`, `ConfirmDialog`, `Skeleton`, `focusAfterRowRemoval`), sentence-case copy, 44×44 px touch targets, accessible live announcements, and zero env-var/schema jargon.
+  - Reuses Quiet Shelf primitives (`Dialog`, `Button`, `Field`, `RadioList`, `ConfirmDialog`, `Skeleton`, `focusAfterRowRemoval`), sentence-case copy, 44×44 px touch targets, accessible live announcements, and zero env-var/schema jargon.
   - **Lifecycle hygiene:** Reloads the token list every time the dialog opens (so `last_used_at` stays fresh) and **clears the one-time raw `vv_...` token from component state immediately on close**.
-  - **Create section:** Name field (e.g. `"MacBook CLI"` or `"Library assistant"`), Scope `RadioList` (`Read only` vs `Read and write` with plain-English hints), Expiration `Select` (`Never`, `30 days`, `90 days`, `1 year`), and `"Create token"` button.
+  - **Create section:** Name field (e.g. `"MacBook CLI"` or `"Library assistant"`), Scope `RadioList` (`Read only` vs `Read and write` with plain-English hints), Expiration `Field as="select"` (`Never`, `30 days`, `90 days`, `1 year`), and `"Create token"` button.
   - **One-time reveal card:** Shown immediately after creation with the raw `vv_...` token, `"Copy token"` button, `"Copy setup command"` button (`vv config init --url <origin> --token-stdin`), and a clear notice that the secret won't be shown again. When `auth_mode === 'cloudflare'`, includes a short plain-English note that remote access also uses a Cloudflare service token.
   - **Active tokens list:** Shows each token's name, masked 12-char prefix (`vv_8fK2a9LmN…`), scope label, last-used / created / expiry metadata, and a `"Revoke"` button backed by `ConfirmDialog`.
 
@@ -171,7 +171,7 @@ Precedence (highest wins):
 
 Secret hygiene:
 - `vv config show` redacts `token` (first 12 chars + `…`) and `cf_client_secret` (`****`) unless `--show-secrets` is passed.
-- `vv config init` supports `--token-stdin` (and hidden terminal prompt when TTY) in addition to `--token` so secrets don't have to appear in shell history.
+- `vv config init` supports `--token-stdin` (reading from stdin or an interactive prompt) in addition to `--token` so secrets don't have to appear in shell history.
 
 ### 5.3 LLM-First Ergonomics & Safety
 
@@ -217,15 +217,15 @@ Secret hygiene:
 |---|---|
 | **Setup & Info** | `vv health`, `vv whoami` (uses `GET /api/meta` → `current_user`), `vv config init [--url --token --token-stdin --cf-client-id --cf-client-secret --profile]`, `set`, `show [--show-secrets]`, `profiles`, `use <name>` |
 | **Books** | `vv books list [filters]`, `get <slug>`, `import <epub> [--slug --wait]`, `import-audio <files...> [--title --author --narrator --slug --wait]` (chunked 32 MiB upload w/ cleanup), `prepare <slug> [--wait]`, `update <slug> [--title --subtitle --author --narrator --series --series-index --clear-series --year --genre --isbn --description --voice --lang --speed --tags --add-tag --remove-tag --lexicons --unlock --dry-run]`, `set-series <slug> (--series <name> [--index N] \| --clear) [--dry-run]`, `bulk --slugs a,b (--series ... [--auto-number --start-index N] \| --clear-series \| --add-collection <slug> \| --remove-collection <slug> \| --author <name> [--narrator <name>] \| --swap-author-narrator \| --add-tag <t> \| --remove-tag <t> \| --hide \| --unhide) [--dry-run]`, `link <slug> <target-slug> [--audio ... \| --epub ...]`, `unlink <slug>`, `hide <slug>`, `unhide <slug>`, `delete <slug> [--dry-run]`, `sync [--full]`, `cover <slug> <image>`, `fetch-summary <slug>`, `annotations <slug> [--export-md]` |
-| **Series** | `vv series list`, `get <slug>`, `create <name> [--description --sort-name]`, `ensure <name> [--description]`, `update <slug> [--name --description --sort-name]`, `delete <slug> [--dry-run]`, `merge <from-slug> --into <to-slug> [--dry-run]`, `set-books <slug> <book[:seq]... \| --file -> [--replace-all --dry-run]`, `sync-order <slug> [--apply]` (preview-only unless `--apply`), `tag <slug> [--add ... --remove ...]` |
+| **Series** | `vv series list`, `get <slug>`, `create <name> [--description]`, `ensure <name> [--description]`, `update <slug> [--name --description]`, `delete <slug> [--dry-run]`, `merge <from-slug> --into <to-slug> [--dry-run]`, `set-books <slug> <book[:seq]... \| --file -> [--replace-all --dry-run]`, `sync-order <slug> [--apply]` (preview-only unless `--apply`), `tag <slug> [--add ... --remove ...]` |
 | **Collections** | `vv collections list`, `get <slug>`, `create <name> [--kind --description --private \| --shared=false --collapse]`, `update <slug> [--name --description --kind --shared --collapse]`, `delete <slug> [--dry-run]`, `add <slug> [--book ... --series ...]`, `remove <slug> [--book ... --series ...]` (JSON body on DELETE), `tag <slug> [--add ... --remove ...]` |
 | **Authors** | `vv authors list`, `get <slug>`, `update <slug> [--name --bio]`, `merge <from-slug> --into <to-slug> [--dry-run]`, `swap-narrator <slug> --replacement-author <name> [--dry-run]` |
 | **Audio & Prep** | `vv audio voices`, `scan <slug> [--run --wait --section ... --limit N]`, `prep <slug> [--wait]`, `proposals <slug>`, `apply-proposal <slug> <id> [--accept \| --reject]`, `render <slug> [--only 1,2 --priority --wait]`, `align <slug> [--audio <files...> --epub <file> --narrator ... --force --no-cache --wait]`, `hotfix <slug> (--word <w> [--ipa --respell --say --ph --example --note --case] \| --seg <id> --text <str> \| --seg <id> --skip) [--chapter <idx\|file>] [--no-rerender --wait]`, `package <slug> [--mp3 --no-readaloud --readaloud-only --no-publish --auto-export --wait]`, `revert-tts <slug> [--dry-run]`, `say <slug> <text> [--raw --out file.wav]`, `proof <slug> [--no-compare --out file.wav]` |
 | **Lexicons** | `vv lexicon list`, `get (<slug> \| --shared <name>)`, `set (<slug> \| --shared <name>) <word> [--ipa ... --respell ... --say ... --ph ... --example ... --note ... --case] [--dry-run]`, `remove (<slug> \| --shared <name>) <word> [--dry-run]`, `recommended <slug>` |
 | **Scripts** | `vv script get <slug> <chapter-file> [--raw]`, `patch <slug> <chapter-file> --seg <id> (--text <str> \| --skip \| --restore)` |
 | **External Libraries** | `vv libraries list`, `scan [--root <id> --sync --wait]`, `cleanup`, `matches`, `accept-match <id>`, `dismiss-match <id>`, `accept-all-matches [--dry-run]`, `hidden`, `reorganize [--dry-run]` |
-| **Metadata** | `vv metadata search <slug> [--query ...]`, `apply <slug> [--json-file - \| flags]`, `enrich [--slugs ... --series ... --scope ... --provider ... --overwrite --fields ... --wait]`, `stats` |
-| **Jobs** | `vv jobs list [--status ... --book ... --limit N]`, `get <id>`, `watch <id>`, `retry <id>`, `cancel <id>` |
+| **Metadata** | `vv metadata search <slug> [--query ...]`, `apply <slug> [--json-file - \| flags]`, `enrich [--slugs ... --series ... --scope ... --provider ... --overwrite --fields-list ... --wait]`, `stats` |
+| **Jobs** | `vv jobs list [--status ... --book ... --limit N]`, `get <id>`, `watch <id>`, `retry <id>`, `cancel <id>`, `cancel-queued`, `remove <id>`, `clear [--status ...]` |
 | **Discover & Requests** | `vv discover search <query>`, `detail (--gutenberg <id> \| --ol <work-id>) [--title --author --year --isbn]`, `import <gutenberg-id> [--title --author --request-id --wait]`, `vv requests list`, `create`, `update <id>`, `delete <id>` |
 | **Users** | `vv users list`, `upsert <id> [--name --role --tags --can-discover=true\|false\|default --dry-run]`, `delete <id> [--dry-run]` |
 | **Raw Escape Hatch** | `vv api <METHOD> <path> [-d <json> \| --data-file <path> \| -H k:v]` (strict relative `/...` paths only) |

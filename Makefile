@@ -1,4 +1,4 @@
-.PHONY: build build-web build-server build-cli install-cli run dev test test-go test-py clean
+.PHONY: build build-web build-server build-cli install-cli run dev-server dev-web test test-web test-go test-py deploy-site clean
 
 build: build-web build-server build-cli
 
@@ -21,18 +21,25 @@ run: build
 	./bin/varrovox-server
 
 dev-server:
-	VARROVOX_DEV_ORIGIN=http://localhost:5173 cd server && go run ./cmd/varrovox-server
+	cd server && VARROVOX_DEV_ORIGIN=http://localhost:5173 go run ./cmd/varrovox-server
 
 dev-web:
 	cd web && npm run dev
 
-test: test-go test-py
+test: test-web test-go test-py
+
+test-web:
+	npm --prefix web run check
+	npm --prefix web test
 
 test-go:
 	cd server && go test -v -race ./...
 
 test-py:
 	.venv/bin/python -m unittest discover -s tests -v
+
+deploy-site:
+	cf deploy ./site
 
 clean:
 	rm -rf bin/ server/internal/api/dist/assets/

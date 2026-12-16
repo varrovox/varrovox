@@ -3,10 +3,13 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"mime"
 	"net/http"
+	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -25,26 +28,40 @@ type syncConfigResponse struct {
 	KoboEndpoint string `json:"kobo_endpoint"`
 }
 
-func requestOrigin(r *http.Request) string {
+func (s *Server) trustForwardedHeaders(remoteAddr string) bool {
+	if s.Auth != nil && s.Auth.PeerTrusted(remoteAddr) {
+		return true
+	}
+	ap, err := netip.ParseAddrPort(remoteAddr)
+	if err != nil {
+		return false
+	}
+	addr := ap.Addr().Unmap()
+	return addr.IsLoopback() || addr.IsPrivate()
+}
+
+func (s *Server) requestOrigin(r *http.Request) string {
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if xfProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfProto != "" {
-		if i := strings.IndexByte(xfProto, ','); i >= 0 {
-			xfProto = strings.TrimSpace(xfProto[:i])
-		}
-		if xfProto == "https" || xfProto == "http" {
-			scheme = xfProto
-		}
-	}
 	host := r.Host
-	if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
-		if i := strings.IndexByte(xfHost, ','); i >= 0 {
-			xfHost = strings.TrimSpace(xfHost[:i])
+	if s.trustForwardedHeaders(r.RemoteAddr) {
+		if xfProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfProto != "" {
+			if i := strings.IndexByte(xfProto, ','); i >= 0 {
+				xfProto = strings.TrimSpace(xfProto[:i])
+			}
+			if xfProto == "https" || xfProto == "http" {
+				scheme = xfProto
+			}
 		}
-		if xfHost != "" && !strings.ContainsAny(xfHost, " \t\r\n/\\@") {
-			host = xfHost
+		if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
+			if i := strings.IndexByte(xfHost, ','); i >= 0 {
+				xfHost = strings.TrimSpace(xfHost[:i])
+			}
+			if xfHost != "" && !strings.ContainsAny(xfHost, " \t\r\n/\\@") {
+				host = xfHost
+			}
 		}
 	}
 	if host == "" {
@@ -53,8 +70,8 @@ func requestOrigin(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-func buildSyncConfigResponse(r *http.Request, userID, token string) syncConfigResponse {
-	origin := requestOrigin(r)
+func (s *Server) buildSyncConfigResponse(r *http.Request, userID, token string) syncConfigResponse {
+	origin := s.requestOrigin(r)
 	return syncConfigResponse{
 		UserID:       userID,
 		SyncToken:    token,
@@ -76,7 +93,7 @@ func (s *Server) handleGetMySync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, buildSyncConfigResponse(r, u.ID, tok))
+	writeJSON(w, http.StatusOK, s.buildSyncConfigResponse(r, u.ID, tok))
 }
 
 func (s *Server) handleRotateMySync(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +108,7 @@ func (s *Server) handleRotateMySync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, buildSyncConfigResponse(r, u.ID, tok))
+	writeJSON(w, http.StatusOK, s.buildSyncConfigResponse(r, u.ID, tok))
 }
 
 func (s *Server) handleGetBookKobo(w http.ResponseWriter, r *http.Request) {
@@ -131,6 +148,9 @@ func (s *Server) handlePutBookKobo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) authBySyncToken(token string) (auth.User, bool) {
 	row, err := s.DB.GetUserBySyncToken(token)
 	if err != nil || row == nil {
+		return auth.User{}, false
+	}
+	if row.ID == model.DefaultUserID && s.Auth != nil && s.Auth.Mode != "" && s.Auth.Mode != "none" {
 		return auth.User{}, false
 	}
 	return s.Auth.UserFromRow(row), true
@@ -244,6 +264,53 @@ ready:
 	http.ServeFile(w, r, epubPath)
 }
 
+func isAllowedCoverMIME(ct string) bool {
+	switch ct {
+	case "image/jpeg", "image/png", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
+
+// serveSafeCoverFile serves a raster cover image with strict extension + magic-byte validation
+// and a sandboxed CSP so an untrusted EPUB cover can never execute script or satisfy script-src 'self'.
+func serveSafeCoverFile(w http.ResponseWriter, r *http.Request, coverPath string) {
+	if !fsutil.IsCoverExt(coverPath) {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(coverPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	var head [512]byte
+	n, rerr := f.Read(head[:])
+	if rerr != nil && rerr != io.EOF {
+		http.NotFound(w, r)
+		return
+	}
+	sniffed := http.DetectContentType(head[:n])
+	if !isAllowedCoverMIME(sniffed) {
+		http.NotFound(w, r)
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", sniffed)
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	http.ServeContent(w, r, filepath.Base(coverPath), st.ModTime(), f)
+}
+
 func (s *Server) serveBookCoverFile(w http.ResponseWriter, r *http.Request, slug string) {
 	book, err := s.DB.GetBook(slug)
 	if err != nil || book == nil || book.CoverPath == "" {
@@ -255,5 +322,5 @@ func (s *Server) serveBookCoverFile(w http.ResponseWriter, r *http.Request, slug
 		http.NotFound(w, r)
 		return
 	}
-	http.ServeFile(w, r, coverPath)
+	serveSafeCoverFile(w, r, coverPath)
 }

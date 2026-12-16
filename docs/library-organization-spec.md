@@ -1,6 +1,6 @@
 # Library Organization Spec: Series, Collections & Authors
 
-> **Status:** Active implementation spec  
+> **Status:** Implemented  
 > **Primary goal:** Turn large, real-world, messy ebook & audiobook libraries (1,000+ books across Calibre, Plex, Audiobookshelf, LibriVox, multi-author series, and lecture catalogs) into a clean, browsable, Plex/Audiobookshelf-grade shelf—**both visually and under the covers**—without ever moving or modifying user-owned external files on disk.
 
 ---
@@ -11,8 +11,8 @@ Instead of recursive series trees or overloading `books.tags` for everything, Va
 
 | Primitive | Purpose | Rules & Examples |
 | --- | --- | --- |
-| **Series** | Canonical **ordered** sequence (`#1`, `#2`, `#2.5`, …). Supports multi-author series and books belonging to >1 series, with one **primary series** used to collapse on the shelf. | *The Horus Heresy* (#1–54 across 18+ authors), *The Wheel of Time* (#1–14), *Mistborn* (#1–7), *Hardy Boys* (#1–142), *A to Z Mysteries*, *Magic Tree House*. |
-| **Collections** | Curated or catalog groupings that can hold **Books AND/OR entire Series**, with an optional **`collapse_on_shelf`** switch (Plex Collections style). | **Universes:** *Warhammer 40,000* (*Horus Heresy* + *Siege of Terra* + standalones), *Cosmere* (*Mistborn* + *Stormlight Archive* + *Elantris*).<br>**Catalogs (collapsed):** *The Teaching Company / Great Courses* (274 courses → 1 shelf card).<br>**Playlists (uncollapsed):** *Up Next*, *Favorites*, *Road Trip* (shared or per-user). |
+| **Series** | Canonical **ordered** sequence (`#1`, `#2`, `#2.5`, …). Supports multi-author series and books belonging to >1 series, with one **primary series** used to collapse on the shelf. | Multi-author series (e.g., 50+ volumes across 18+ authors), long fantasy epics (#1–14), children's chapter-book series, and classic mystery runs. |
+| **Collections** | Curated or catalog groupings that can hold **Books AND/OR entire Series**, with an optional **`collapse_on_shelf`** switch (Plex Collections style). | **Universes:** Shared-world multi-series groupings.<br>**Catalogs (collapsed):** Large lecture or anthology catalogs (dozens or hundreds of unnumbered courses → 1 shelf card).<br>**Playlists (uncollapsed):** *Up Next*, *Favorites*, *Road Trip* (shared or per-user). |
 | **Authors** | Normalized, **multi-author-aware** entities (not raw `GROUP BY books.author` strings). | *Robert Jordan* lists all 15 books including the 3 co-authored with *Brandon Sanderson*; *Brown, Dan* ↔ *Dan Brown* and *J.K. Rowling* ↔ *J. K. Rowling* unify automatically. |
 | **Access Shelves (`tags`)** | Existing household permission boundaries (`users.allowed_tags`: `kids`, `family`). | Remains clean & backward-compatible for multi-user auth, OPDS, and Kobo—enhanced with 1-click **"Apply shelf tag to Series / Collection"**. |
 
@@ -25,7 +25,7 @@ Instead of recursive series trees or overloading `books.tags` for everything, Va
 
 ---
 
-## 2. SQLite Schema (`server/internal/db/organize.go`)
+## 2. SQLite Schema (`server/internal/db/series.go`, `collections.go`, `authors.go`, `schema.go`)
 
 All tables and column additions migrate idempotently in `db.Open()`:
 
@@ -128,26 +128,26 @@ Additional column on `books`:
      - `Magic Tree House 1 - Dinosaurs Before Dark` / `04. The Flight of the Eisenstein`
    - Strips redundant leading numbering (`04. `) from clean display title once captured in `series_index`.
 4. **Author & Narrator Hygiene:**
-   - Splits co-authors (`Robert Jordan, Brandon Sanderson`, `Neil Gaiman & Terry Pratchett`, `;`-separated lists) while flipping single `Last, First` (`Brown, Dan` → `Dan Brown`), normalizing initials (`J.K.` → `J. K.`), extracting `- translator` / `(translator)` into `role='translator'`, and stripping folder noise (`Audiobooks`, `Books`, `~ReleaseGroup~`).
+   - Splits co-authors (`Author One, Author Two`, `Author A & Author B`, `;`-separated lists) while flipping single `Last, First` (`Austen, Jane` → `Jane Austen`), normalizing initials (`J.K.` → `J. K.`), extracting `- translator` / `(translator)` into `role='translator'`, and stripping noisy folder suffixes/tags (`Audiobooks`, `Books`, `[...]`, `~...~`).
    - Detects `"<Title> by <Author>"` when `artist` is generic/narrator/publisher.
 
 ### Stage 2 — Sibling-Folder Context Pass (`ApplyFolderHeuristics`)
 Runs after each root scan (and on-demand via `POST /api/libraries/scan { "reorganize": true }`) across all unlocked books grouped by their parent directory on disk:
 
-1. **Numbered Series Folder Detection** (e.g. `Warhammer 40k The Horus Heresy - complete/01. Horus Rising` … `54. The Buried Dagger`):
+1. **Numbered Series Folder Detection** (e.g. `Chronicles Series - Complete/01. Book One` … `12. Book Twelve`):
    - Trigger: ≥3 sibling books under one parent directory with numeric folder/filename prefixes (or ≥2 numbered siblings with distinct authors).
-   - Action: Derive clean Series name from parent folder (stripping `- complete`, `Complete Series`, `Audiobooks`, `Books`, `~...~`, and preferring a cleaner shared series substring found in child tags/titles such as `"The Horus Heresy"` when present). Assign `series` + `series_index`, strip leading `"NN. "` from titles, and remove the series name if it polluted `author`.
-2. **Broken / Identical Tag Override** (e.g. `Magic Tree House Books/Magic Tree House 1 - Dinosaurs Before Dark` where ID3 tags all say `album="Magic Tree House"` or `Disc_01`):
+   - Action: Derive clean Series name from parent folder (stripping `- complete`, `Complete Series`, `Audiobooks`, `Books`, `~...~`, and preferring a cleaner shared series substring found in child tags/titles when present). Assign `series` + `series_index`, strip leading `"NN. "` from titles, and remove the series name if it polluted `author`.
+2. **Broken / Identical Tag Override** (e.g. `Adventure Books/Adventure 1 - First Volume` where ID3 tags all say `album="Adventure"` or `Disc_01`):
    - Trigger: ≥3 distinct sibling subfolders whose scanned titles collide identically or look like disc/track placeholders (`Disc_*`, `Track*`) while folder names are distinct.
    - Action: Parse each child's folder name for `(series, series_index, title)` and recover clean titles + sequence numbers.
-3. **Shared-Prefix Flat Multi-Book Folder** (e.g. `A to Z Mysteries/A-Z Mysteries - The Absent Author.m4b` …):
+3. **Shared-Prefix Flat Multi-Book Folder** (e.g. `Mystery Series/Mystery Series - Book One.m4b` …):
    - Trigger: ≥3 books in the same folder whose titles/filenames share `<Prefix> - <Title>`.
    - Action: Extract `<Prefix>` (or cleaned folder name) as `Series`, strip `<Prefix> - ` from `Title`, and assign natural/alphabetical `series_index` if unnumbered.
-4. **Sibling Author/Narrator Disambiguation** (e.g. `James Swallow/Jonathan Keeble` or `Wolfsbane by Guy Haley` with `artist=Jonathan Keeble`):
+4. **Sibling Author/Narrator Disambiguation** (e.g. `Author Name/Narrator Name` or `Book Title by Real Author` with `artist=Narrator Name`):
    - Collect names appearing as `narrator` across ≥2 siblings; split `<Author>/<KnownNarrator>` into `author` + `narrator`, and recover `<Title> by <RealAuthor>` when `author` matches a sibling narrator.
-5. **Large Publisher / Course Catalog Collection** (e.g. `The Teaching Company~Archive~/` with 274 unnumbered courses):
+5. **Large Publisher / Course Catalog Collection** (e.g. `History Lecture Series/` with dozens of unnumbered courses):
    - Trigger: Non-series parent folder containing ≥15 unnumbered books matching publisher/course folder patterns (`Teaching Company`, `Great Courses`, `Lectures`, `Courses`) or ≥30 unnumbered books with uniform publisher/generic author.
-   - Action: Auto-create a `catalog` Collection with `collapse_on_shelf = true` so those 274 courses collapse to 1 card on the main Library shelf.
+   - Action: Auto-create a `catalog` Collection with `collapse_on_shelf = true` so the whole catalog collapses to 1 card on the main Library shelf.
 
 ### M4B Export & Publishing Parity (`package.py`, `publish.go`)
 - Write `series`, `series-part`, `mvnm`, `mvin` MP4 tags when packaging `.m4b` files.
@@ -189,25 +189,25 @@ Runs after each root scan (and on-demand via `POST /api/libraries/scan { "reorga
 
 ### OPDS 1.2 Navigation Feeds (`server/internal/api/opds.go`)
 - `GET /opds/{token}` — Root navigation catalog (`All Books`, `Series`, `Authors`, `Collections`, plus backward-compatible `?q=` search and direct acquisition fallback if `?all=1`)
-- `GET /opds/{token}/all`, `/series`, `/series/{slug}`, `/authors`, `/authors/{slug}`, `/collections`, `/collections/{slug}`
+- `GET /opds/{token}/series`, `/series/{slug}`, `/authors`, `/authors/{slug}`, `/collections`, `/collections/{slug}`
 
 ---
 
-## 5. Visual UX (`web/src/components/`)
+## 5. Visual UX (`web/src/screens/` & `web/src/shell/`)
 
-1. **Unified Library Tabs (`Bookshelf.svelte`):**
-   - Clean segmented tabs: **`Library`** · **`Series`** · **`Authors`** · **`Collections`** (persisted in URL hash `#/`, `#/series`, `#/authors`, `#/collections`).
+1. **Unified Library Tabs (`ShelfScreen.svelte`):**
+   - Clean tabs: **`Library`** · **`Series`** · **`Authors`** · **`Collections`** (persisted in URL hash `#/`, `#/series`, `#/authors`, `#/collections`).
    - **`Collapse series` toggle** on the `Library` tab (default **ON**, persisted in `localStorage`), plus automatic collapsing of Collections with `collapse_on_shelf = true`.
-   - **Stacked-cover cards** for collapsed Series & Collections: layered edge silhouette + cover collage, `N books` pill, progress bar, `"Next: #5 Fulgrim"`, and distinct visual hierarchy vs single books.
+   - **Stacked-cover cards** for collapsed Series & Collections: layered edge silhouette + cover collage, `N books` count, progress bar, `"Next: #3"`, and distinct visual hierarchy vs single books.
    - **Flat search bypass:** Typing in search surfaces matching Series, Collections, Authors, and individual Books directly.
-   - **Continue Reading + "Up Next in Series":** Active in-progress books stay at top; if the user recently finished a book in a series and the next unread installment exists, show a sleek **"Up next in <Series>: #<N> <Title>"** card.
-2. **Dedicated Detail Views:**
-   - `SeriesDetail.svelte` (`#/series/<slug>`): Hero collage, series progress, Continue/Start CTA, ordered `#N` book grid/list, and Admin controls (Rename, Merge Series, Renumber/Reorder, Add Books, Add to Collection, Apply Shelf Tags).
-   - `CollectionDetail.svelte` (`#/collections/<slug>`): Renders member Series as stacked cards alongside standalone Books, `Collapse on Library shelf` toggle, Add Books/Series modal, and Bulk Shelf Tags.
-   - `AuthorDetail.svelte` (`#/authors/<slug>`): Grouped by Series + Standalone Books, plus Admin Rename / Merge Author / Swap to Narrator tools.
-3. **Upgraded `BookDetail.svelte`:**
-   - Hero series & collection pills (`The Horus Heresy · Book 1 of 54`), **← Prev / Next in series →** bar.
-   - Full **Metadata & Organization** section in Settings for **all** book types (TTS, imported, external): Title, Author, Narrator, Series (autocomplete + create), Book `#`, Collections picker, Shelf Tags, and Reset Overrides.
+   - **Continue Reading + "Up Next in Series":** Active in-progress books stay at top; if the user recently finished a book in a series and the next unread installment exists, show an **"Up next in <Series>: #<N> <Title>"** card.
+2. **Dedicated Detail Views (`web/src/screens/detail/` & `web/src/screens/organize/`):**
+   - `SeriesDetailScreen.svelte` (`#/series/<slug>`) + `SeriesManageScreen.svelte`: Hero collage, series progress, Continue/Start CTA, ordered `#N` book grid/list, and Admin controls (Rename, Merge Series, Renumber/Reorder, Add Books, Add to Collection, Apply Shelf Tags).
+   - `CollectionDetailScreen.svelte` (`#/collections/<slug>`) + `CollectionManageScreen.svelte`: Renders member Series as stacked cards alongside standalone Books, `Collapse on Library shelf` toggle, Add Books/Series modal, and Bulk Shelf Tags.
+   - `AuthorDetailScreen.svelte` (`#/authors/<slug>`) + `AuthorManageScreen.svelte`: Grouped by Series + Standalone Books, plus Admin Rename / Merge Author / Swap to Narrator tools.
+3. **Upgraded `BookScreen.svelte` & `ManageBookScreen.svelte`:**
+   - Hero series & collection links, **← Prev / Next in series →** bar.
+   - Full **Metadata & Organization** section in Book Settings for **all** book types (TTS, imported, external): Title, Author, Narrator, Series (autocomplete + create), Book `#`, Collections picker, Shelf Tags, and Reset Overrides.
 4. **Multi-Select Bulk Organize & Cleanup Suggestions:**
-   - `Select` toggle on `Bookshelf.svelte` with floating bottom action bar (`Set Series` with auto-numbering preview, `Add to Collection`, `Edit Author`, `Set Shelf Tags`).
-   - Cleanup Suggestions section in `LibrariesDrawer.svelte` for 1-click duplicate Series/Author merges and catalog Collection creation.
+   - Choosing mode on `ShelfScreen.svelte` with `BulkActionsSheet.svelte` (`Set Series` with auto-numbering preview, `Add to Collection`, `Edit Author`, `Set Shelf Tags`).
+   - Cleanup Suggestions in `OrganizeSheet.svelte` for 1-click duplicate Series/Author merges and catalog Collection creation.

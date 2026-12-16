@@ -106,7 +106,7 @@ func (a *App) cmdAudioScan(ctx context.Context, args []string) error {
 	var limit int
 	fs.Bool(&run, "run", "", false, "Trigger a fresh pronunciation scan job")
 	fs.Bool(&wait, "wait", "", false, "Wait for scan job to complete (implies --run)")
-	fs.String(&section, "section", "", "", "Filter scan report to one top-level section key (e.g. unknowns, heteronyms)")
+	fs.String(&section, "section", "", "", "Filter scan report to one top-level section key (e.g. unknown, heteronyms)")
 	fs.Int(&limit, "limit", "n", 0, "Cap array lengths in scan output to protect context budget")
 	if a.Global.Help {
 		fmt.Fprintf(a.Out, "Usage: vv audio scan <slug> [--run] [--wait] [--section <key>] [--limit N]\n\nFlags:\n%s", fs.FormatUsage())
@@ -140,6 +140,9 @@ func (a *App) cmdAudioScan(ctx context.Context, args []string) error {
 	}
 	if section != "" {
 		val, ok := report[section]
+		if !ok && section == "unknowns" {
+			val, ok = report["unknown"]
+		}
 		if !ok {
 			return &CLIError{Code: ExitNotFound, Message: fmt.Sprintf("scan section %q not found", section)}
 		}

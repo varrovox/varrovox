@@ -55,7 +55,7 @@ func (s *Server) handleKoboInit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	origin := requestOrigin(r)
+	origin := s.requestOrigin(r)
 	base := origin + "/kobo/" + token
 	writeJSON(w, http.StatusOK, map[string]any{
 		"Resources": map[string]any{
@@ -78,7 +78,7 @@ func (s *Server) handleKoboInit(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) koboBookMetadata(r *http.Request, token string, b db.BookRow) map[string]any {
 	id := koboBookID(b.Slug)
-	origin := requestOrigin(r)
+	origin := s.requestOrigin(r)
 	base := origin + "/kobo/" + token
 	slugEsc := url.PathEscape(b.Slug)
 

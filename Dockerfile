@@ -16,27 +16,41 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/varrovox-server ./
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/vv ./cmd/vv
 
 FROM alpine:3.21 AS server-only
-RUN apk add --no-cache ca-certificates tzdata ffmpeg
+RUN apk add --no-cache ca-certificates tzdata ffmpeg \
+    && adduser -D -u 1000 varrovox
 WORKDIR /app
 COPY LICENSE ./
 COPY lexicons/ ./lexicons/
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
 COPY --from=go-build /out/vv /usr/local/bin/vv
+RUN mkdir -p /data && chown -R varrovox:varrovox /app /data
 ENV VARROVOX_ROOT=/app VARROVOX_DATA_DIR=/data
 EXPOSE 8080
 VOLUME ["/data"]
+USER varrovox
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8080/api/health >/dev/null || exit 1
 ENTRYPOINT ["/usr/local/bin/varrovox-server"]
 
 # All-in-one self-hosted image: Go server + on-demand Python Kokoro varrovox worker + ffmpeg (CPU)
 FROM python:3.12-slim AS local-worker
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng ca-certificates && rm -rf /var/lib/apt/lists/*
+ENV UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1000 -U varrovox
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md LICENSE ./
-RUN pip install --no-cache-dir uv && uv sync --frozen --no-dev --no-install-project \
+COPY pyproject.toml README.md LICENSE ./
+RUN pip install --no-cache-dir uv \
+    && uv venv /app/.venv \
+    && uv pip install --python /app/.venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch \
+    && /app/.venv/bin/python -c "import torch; print('torch==' + torch.__version__)" > /tmp/torch-cpu-constraint.txt \
+    && /app/.venv/bin/python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
+    && uv pip install --python /app/.venv/bin/python --index-strategy unsafe-best-match -c /tmp/torch-cpu-constraint.txt --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/requirements.txt \
+    && rm -f /tmp/torch-cpu-constraint.txt /tmp/requirements.txt \
     && /app/.venv/bin/python -m spacy download en_core_web_sm
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
-RUN uv sync --frozen --no-dev --no-editable --inexact
+RUN uv pip install --python /app/.venv/bin/python --no-deps . \
+    && mkdir -p /data && chown -R varrovox:varrovox /app /data
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
 COPY --from=go-build /out/vv /usr/local/bin/vv
 ENV VARROVOX_ROOT=/app \
@@ -46,13 +60,16 @@ ENV VARROVOX_ROOT=/app \
     XDG_CACHE_HOME=/data/cache
 EXPOSE 8080
 VOLUME ["/data"]
+USER varrovox
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD /app/.venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)" || exit 1
 ENTRYPOINT ["/usr/local/bin/varrovox-server"]
 
 # Intel Arc GPU (torch.xpu) all-in-one image on Ubuntu 24.04 + Intel Level Zero runtime
 # Pin libze-intel-gpu1 and intel-opencl-icd to 25.13: newer builds (>= 25.18) fail zeInit
 # on PCIe hosts with 256 MB Small BAR (no BIOS ReBAR), causing torch.xpu.is_available() to be False.
 FROM ubuntu:24.04 AS local-worker-xpu
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl gpg ffmpeg espeak-ng \
       python3 python3-venv python3-pip \
@@ -75,7 +92,8 @@ RUN python3 -m venv /app/.venv \
     && /app/.venv/bin/python -m spacy download en_core_web_sm
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
-RUN /app/.venv/bin/pip install --no-cache-dir --no-deps .
+RUN /app/.venv/bin/pip install --no-cache-dir --no-deps . \
+    && mkdir -p /data && chown -R 1000:1000 /app /data
 COPY --from=go-build /out/varrovox-server /usr/local/bin/varrovox-server
 COPY --from=go-build /out/vv /usr/local/bin/vv
 ENV VARROVOX_ROOT=/app \
@@ -85,4 +103,7 @@ ENV VARROVOX_ROOT=/app \
     XDG_CACHE_HOME=/data/cache
 EXPOSE 8080
 VOLUME ["/data"]
+USER 1000:1000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD /app/.venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)" || exit 1
 ENTRYPOINT ["/usr/local/bin/varrovox-server"]

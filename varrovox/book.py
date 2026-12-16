@@ -12,8 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-ROOT = Path(__file__).resolve().parents[1]
-
 DEFAULT_VOICE = "bm_lewis"
 DEFAULT_LANG = "b"
 DEFAULT_SPEED = 1.0
@@ -27,7 +25,7 @@ DEFAULT_PAUSES: dict[str, float] = {
 }
 
 _TOML_BAD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-SAFE_SLUG_RE = re.compile(r"[a-zA-Z0-9._-]+")  # mirrors library.ValidateSlug in the Go server
+SAFE_SLUG_RE = re.compile(r"[a-zA-Z0-9._-]+")  # mirrors fsutil.ValidateSlug in the Go server
 
 
 def env_get(suffix: str, default: str = "") -> str:
@@ -39,9 +37,20 @@ def env_get(suffix: str, default: str = "") -> str:
     return default
 
 
-BOOKS = Path(env_get("BOOKS_DIR") or (ROOT / "books"))
-LEXICONS = Path(env_get("LEXICONS_DIR") or (ROOT / "lexicons"))
-CACHE = Path(env_get("CACHE_DIR") or (ROOT / "cache"))
+def _default_root() -> Path:
+    configured = env_get("ROOT")
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parents[1]
+
+
+ROOT = _default_root()
+_DATA_DIR = env_get("DATA_DIR")
+_BASE_STATE_DIR = Path(_DATA_DIR) if _DATA_DIR else ROOT
+
+BOOKS = Path(env_get("BOOKS_DIR") or (_BASE_STATE_DIR / "books"))
+LEXICONS = Path(env_get("LEXICONS_DIR") or (_BASE_STATE_DIR / "lexicons"))
+CACHE = Path(env_get("CACHE_DIR") or (_BASE_STATE_DIR / "cache"))
 
 
 def slugify(s: str) -> str:

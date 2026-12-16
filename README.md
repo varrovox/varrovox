@@ -54,10 +54,7 @@ services:
     volumes:
       - /path/to/books:/media/books:ro
       - /path/to/audiobooks:/media/audiobooks:ro # or :rw if opting into M4B publishing
-      - ./data:/data
-      - ./books:/data/books
-      - ./lexicons:/data/lexicons
-      - ./cache:/data/cache
+      - varrovox_data:/data # or ./data:/data (bundled lexicons seed into /data/lexicons on boot)
 ```
 
 ### Build from Source
@@ -69,8 +66,10 @@ uv sync                          # install Python pipeline dependencies into .ve
 uv run python -m spacy download en_core_web_sm
 npm --prefix web ci              # install frontend dependencies
 make build                       # compiles web/ SPA (embedded into Go) -> bin/varrovox-server + bin/vv
-./bin/varrovox-server            # open http://localhost:8080
+VARROVOX_ADDR=127.0.0.1:8080 ./bin/varrovox-server  # open http://localhost:8080
 ```
+
+> **Network binding:** Without auth (`VARROVOX_AUTH_MODE=none`), `VARROVOX_ADDR` defaults to `:8080` so containers are reachable from the host. When running directly on a shared network, pass `VARROVOX_ADDR=127.0.0.1:8080` or configure auth below.
 
 > **Apple Silicon acceleration:** Installing `mlx` and `mlx-audio` into `.venv/` automatically enables Varrovox's fused Metal MLX Kokoro backend (~65× real time on Apple M4 Pro, ~2× faster than PyTorch MPS). Override any accelerator via `VARROVOX_DEVICE=mlx|cuda|xpu|mps|cpu`.
 
@@ -145,7 +144,7 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `VARROVOX_ADDR` | `:8080` | HTTP listen address |
-| `VARROVOX_DATA_DIR` | `./data` | Base directory for SQLite DB, `books/`, `lexicons/`, and `cache/` |
+| `VARROVOX_DATA_DIR` | `""` (`/data` in Docker) | When set, stores SQLite DB, `books/`, `lexicons/`, and `cache/` together under one directory (otherwise repo root + `./data/varrovox.db`) |
 | `VARROVOX_LIBRARY_EBOOK_DIRS` | `""` | External read-only ebook library roots (Plex/Calibre) |
 | `VARROVOX_LIBRARY_AUDIOBOOK_DIRS` | `""` | External audiobook library roots (Plex/Audiobookshelf) |
 | `VARROVOX_LIBRARY_DIRS` | `""` | Mixed external ebook + audiobook library roots |

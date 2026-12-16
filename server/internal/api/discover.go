@@ -133,14 +133,20 @@ func (s *Server) handleDiscoverCover(w http.ResponseWriter, r *http.Request) {
 		n, _ := f.Read(head[:])
 		_ = f.Close()
 		if n > 0 {
-			if sniffed := http.DetectContentType(head[:n]); strings.HasPrefix(sniffed, "image/") {
+			if sniffed := http.DetectContentType(head[:n]); isAllowedCoverMIME(sniffed) {
 				ct = sniffed
+			} else {
+				http.NotFound(w, r)
+				return
 			}
 		}
 	}
-	if ct != "" {
-		w.Header().Set("Content-Type", ct)
+	if !isAllowedCoverMIME(ct) {
+		http.NotFound(w, r)
+		return
 	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Cache-Control", "private, max-age=604800")
 	http.ServeFile(w, r, imgPath)
 }

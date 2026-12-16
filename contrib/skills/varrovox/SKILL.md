@@ -114,7 +114,7 @@ vv books prepare <slug> --wait
 
 # 2. Run or inspect pronunciation scan (limit arrays to keep context small)
 vv audio scan <slug> --run --wait
-vv audio scan <slug> --section unknowns --limit 40
+vv audio scan <slug> --section unknown --limit 40
 
 # 3. Run Auto-Prep and review proposals
 vv audio prep <slug> --wait

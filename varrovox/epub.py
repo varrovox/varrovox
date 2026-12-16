@@ -6,6 +6,7 @@ before them for the prep pass to keep or cut.
 """
 from __future__ import annotations
 
+import io
 import math
 import os
 import posixpath
@@ -40,12 +41,46 @@ from .segment import BlockResult, segment_xhtml
 from .text import ensure_stop
 from .xmlutil import (
     EPUB_NSMAP as NS,
+    MAX_ZIP_ENTRY_BYTES,
+    MAX_ZIP_TOTAL_BYTES,
     TocNode,
     localname,
     parse_epub_toc_tree,
     read_epub_package,
+    safe_zip_read,
     strip_html_text,
 )
+
+_SAFE_COVER_FORMAT_EXT = {
+    "JPEG": ".jpg",
+    "PNG": ".png",
+    "WEBP": ".webp",
+    "GIF": ".gif",
+}
+MAX_COVER_BYTES = 32 * 1024 * 1024
+
+
+def _validate_raster_cover(raw: bytes) -> str | None:
+    """Validate untrusted EPUB cover bytes with Pillow and return a safe raster extension."""
+    if not raw or len(raw) > MAX_COVER_BYTES:
+        return None
+    try:
+        from PIL import Image
+
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = 40_000_000
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                fmt = (img.format or "").upper()
+                ext = _SAFE_COVER_FORMAT_EXT.get(fmt)
+                if not ext:
+                    return None
+                img.verify()
+                return ext
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
+    except Exception:
+        return None
 SKIP_TOC = re.compile(
     r"^\s*(cover|title\s*page|copyright|(table\s+of\s+)?contents|also\s+by|index|colophon|"
     r"about\s+the\s+publisher|newsletter|(?:the\s+)?(?:full\s+)?project\s+gutenberg\b.*\blicense)\b",
@@ -114,6 +149,7 @@ class Epub:
     def __init__(self, path: Path):
         self.path = path
         self.zip = zipfile.ZipFile(path)
+        self._zip_budget = [MAX_ZIP_TOTAL_BYTES]
         try:
             (
                 self.opf_path,
@@ -123,10 +159,13 @@ class Epub:
                 self.manifest,
                 self.spine_ids,
                 self.spine,
-            ) = read_epub_package(self.zip)
+            ) = read_epub_package(self.zip, budget=self._zip_budget)
         except BaseException:
             self.zip.close()
             raise
+
+    def read_entry(self, name: str, *, max_bytes: int = MAX_ZIP_ENTRY_BYTES) -> bytes:
+        return safe_zip_read(self.zip, name, max_bytes=max_bytes, budget=self._zip_budget)
 
     def close(self):
         self.zip.close()
@@ -204,7 +243,7 @@ class Epub:
 
     def toc_tree(self) -> list[TocNode]:
         """Hierarchical TOC tree preserving `#fragment` targets for both EPUB3 nav and NCX."""
-        return parse_epub_toc_tree(self.zip, self.manifest)
+        return parse_epub_toc_tree(self.zip, self.manifest, budget=self._zip_budget)
 
     def cover(self) -> tuple[bytes, str] | None:
         cover_id = None
@@ -220,8 +259,17 @@ class Epub:
         ]
         if not candidates:
             return None
-        best = max(candidates, key=lambda v: self.zip.getinfo(v["href"]).file_size)
-        return self.zip.read(best["href"]), posixpath.splitext(best["href"])[1]
+        # Validate decoded raster bytes and derive extension from the detected format,
+        # never trusting untrusted OPF media-type or href extensions (e.g. .js/.svg/.html).
+        for cand in sorted(candidates, key=lambda v: self.zip.getinfo(v["href"]).file_size, reverse=True):
+            try:
+                raw = self.read_entry(cand["href"], max_bytes=MAX_COVER_BYTES)
+            except (KeyError, ValueError):
+                continue
+            safe_ext = _validate_raster_cover(raw)
+            if safe_ext:
+                return raw, safe_ext
+        return None
 
 
 def format_heading_piece(text: str, is_first: bool = False) -> str:
@@ -681,7 +729,7 @@ def _extract_open(
     spine_meta: list[dict] = []
 
     for idx, (item_id, href) in enumerate(zip(epub.spine_ids, epub.spine)):
-        raw = epub.zip.read(href)
+        raw = epub.read_entry(href)
         tagged_bytes, blocks = segment_xhtml(raw, idx, href)
         out_xhtml = xhtml_dir / href
         out_xhtml.parent.mkdir(parents=True, exist_ok=True)

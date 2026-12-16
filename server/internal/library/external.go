@@ -133,6 +133,9 @@ func (s *Service) ResolveCoverPath(slug, coverPath string) (string, error) {
 		if err := fsutil.ValidateSlug(name); err != nil {
 			return "", err
 		}
+		if !fsutil.IsCoverExt(name) {
+			return "", os.ErrNotExist
+		}
 		cacheDir := s.CacheDir
 		if cacheDir == "" && s.BooksDir != "" {
 			cacheDir = filepath.Join(filepath.Dir(s.BooksDir), "cache")
@@ -149,6 +152,9 @@ func (s *Service) ResolveCoverPath(slug, coverPath string) (string, error) {
 			return "", os.ErrNotExist
 		}
 		return full, nil
+	}
+	if !fsutil.IsCoverExt(coverPath) {
+		return "", os.ErrNotExist
 	}
 	dir, err := s.BookDir(slug)
 	if err != nil {

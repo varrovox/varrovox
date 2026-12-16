@@ -138,7 +138,7 @@ func (s *Server) handleOPDSFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-	base := requestOrigin(r) + "/opds/" + token
+	base := s.requestOrigin(r) + "/opds/" + token
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	feed := opdsFeed{
@@ -184,7 +184,7 @@ func (s *Server) handleOPDSSeriesList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	base := requestOrigin(r) + "/opds/" + token
+	base := s.requestOrigin(r) + "/opds/" + token
 	now := time.Now().UTC().Format(time.RFC3339)
 	feed := opdsFeed{
 		XMLNS:   "http://purl.org/dc/terms/",
@@ -244,7 +244,7 @@ func (s *Server) handleOPDSSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entries := snap.seriesEntries[sr.ID]
-	base := requestOrigin(r) + "/opds/" + token
+	base := s.requestOrigin(r) + "/opds/" + token
 	now := time.Now().UTC().Format(time.RFC3339)
 	feed := opdsFeed{
 		XMLNS:   "http://purl.org/dc/terms/",
@@ -283,7 +283,7 @@ func (s *Server) handleOPDSAuthorsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	base := requestOrigin(r) + "/opds/" + token
+	base := s.requestOrigin(r) + "/opds/" + token
 	now := time.Now().UTC().Format(time.RFC3339)
 	feed := opdsFeed{
 		XMLNS:   "http://purl.org/dc/terms/",
@@ -343,7 +343,7 @@ func (s *Server) handleOPDSAuthorBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _, _, allBooks := snap.buildAuthorSummary(found)
-	base := requestOrigin(r) + "/opds/" + token
+	base := s.requestOrigin(r) + "/opds/" + token
 	now := time.Now().UTC().Format(time.RFC3339)
 	feed := opdsFeed{
 		XMLNS:   "http://purl.org/dc/terms/",
@@ -378,7 +378,7 @@ func (s *Server) handleOPDSCollectionsList(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	base := requestOrigin(r) + "/opds/" + token
+	base := s.requestOrigin(r) + "/opds/" + token
 	now := time.Now().UTC().Format(time.RFC3339)
 	feed := opdsFeed{
 		XMLNS:   "http://purl.org/dc/terms/",
@@ -445,7 +445,7 @@ func (s *Server) handleOPDSCollectionBooks(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
-	base := requestOrigin(r) + "/opds/" + token
+	base := s.requestOrigin(r) + "/opds/" + token
 	now := time.Now().UTC().Format(time.RFC3339)
 	feed := opdsFeed{
 		XMLNS:   "http://purl.org/dc/terms/",

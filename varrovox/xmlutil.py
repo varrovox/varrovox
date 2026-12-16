@@ -28,7 +28,42 @@ EPUB_NSMAP = {
 
 NAV_FILENAME = "varrovox-nav.xhtml"
 
+MAX_ZIP_ENTRY_BYTES = 64 * 1024 * 1024    # 64 MiB single EPUB member cap
+MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024   # 256 MiB cumulative uncompressed read cap
+
 _XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def safe_zip_read(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    budget: list[int] | None = None,
+) -> bytes:
+    """Read a ZIP member with per-entry and optional cumulative uncompressed byte limits."""
+    info = zf.getinfo(name)
+    if info.file_size > max_bytes:
+        raise ValueError(f"EPUB entry {name!r} exceeds size limit ({info.file_size} > {max_bytes} bytes)")
+    effective_cap = max_bytes
+    if budget is not None:
+        if budget[0] <= 0:
+            raise ValueError("EPUB uncompressed content exceeds total size limit")
+        effective_cap = min(effective_cap, budget[0])
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > effective_cap:
+                raise ValueError(f"EPUB entry {name!r} exceeds uncompressed size limit ({effective_cap} bytes)")
+            chunks.append(chunk)
+    if budget is not None:
+        budget[0] -= total
+    return b"".join(chunks)
 
 
 @dataclass
@@ -121,16 +156,26 @@ def parse_opf_manifest_and_spine(opf: etree._Element, base: str) -> tuple[dict[s
     return manifest, spine_ids, spine
 
 
-def read_epub_package(zf: zipfile.ZipFile) -> tuple[str, str, etree._Element, str, dict[str, dict], list[str], list[str]]:
+def read_epub_package(
+    zf: zipfile.ZipFile,
+    *,
+    budget: list[int] | None = None,
+) -> tuple[str, str, etree._Element, str, dict[str, dict], list[str], list[str]]:
     """Parse `META-INF/container.xml` and the OPF package using a hardened XML parser."""
     parser = safe_xml_parser()
-    container = etree.fromstring(zf.read("META-INF/container.xml"), parser=parser)
+    container = etree.fromstring(
+        safe_zip_read(zf, "META-INF/container.xml", max_bytes=1024 * 1024, budget=budget),
+        parser=parser,
+    )
     rootfile = container.find(".//c:rootfile", namespaces=EPUB_NSMAP)
     if rootfile is None or not rootfile.get("full-path"):
         raise ValueError("EPUB container.xml missing rootfile full-path")
     opf_path = rootfile.get("full-path")
     base = posixpath.dirname(opf_path)
-    opf = etree.fromstring(zf.read(opf_path), parser=parser)
+    opf = etree.fromstring(
+        safe_zip_read(zf, opf_path, max_bytes=16 * 1024 * 1024, budget=budget),
+        parser=parser,
+    )
     version = opf.get("version", "2.0")
     manifest, spine_ids, spine = parse_opf_manifest_and_spine(opf, base)
     return opf_path, base, opf, version, manifest, spine_ids, spine
@@ -178,12 +223,20 @@ def parse_ncx_points(points: list[etree._Element], base: str) -> list[TocNode]:
     return out
 
 
-def parse_epub_toc_tree(zf: zipfile.ZipFile, manifest: dict[str, dict]) -> list[TocNode]:
+def parse_epub_toc_tree(
+    zf: zipfile.ZipFile,
+    manifest: dict[str, dict],
+    *,
+    budget: list[int] | None = None,
+) -> list[TocNode]:
     """Parse hierarchical TOC tree (preserving `#fragment`) from EPUB3 nav or EPUB2 NCX."""
     names = set(zf.namelist())
     for item in manifest.values():
         if "nav" in item["props"].split() and item["href"] in names:
-            root = etree.fromstring(zf.read(item["href"]), parser=safe_xml_parser(recover=True))
+            root = etree.fromstring(
+                safe_zip_read(zf, item["href"], max_bytes=16 * 1024 * 1024, budget=budget),
+                parser=safe_xml_parser(recover=True),
+            )
             if root is None:
                 continue
             navs = [el for el in root.iter() if localname(el) == "nav"]
@@ -197,7 +250,10 @@ def parse_epub_toc_tree(zf: zipfile.ZipFile, manifest: dict[str, dict]) -> list[
                     return _parse_nav_ol_lxml(ol, posixpath.dirname(item["href"]))
     for item in manifest.values():
         if item["type"] == "application/x-dtbncx+xml" and item["href"] in names:
-            ncx = etree.fromstring(zf.read(item["href"]), parser=safe_xml_parser())
+            ncx = etree.fromstring(
+                safe_zip_read(zf, item["href"], max_bytes=16 * 1024 * 1024, budget=budget),
+                parser=safe_xml_parser(),
+            )
             nav_map = ncx.find("ncx:navMap", namespaces=EPUB_NSMAP)
             if nav_map is not None:
                 return parse_ncx_points(list(nav_map.findall("ncx:navPoint", namespaces=EPUB_NSMAP)), posixpath.dirname(item["href"]))

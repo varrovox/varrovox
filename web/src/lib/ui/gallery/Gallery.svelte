@@ -89,8 +89,8 @@
   let densityRadioValue = $state('compact');
   let groupSeriesChecked = $state(true);
   let savedOfflineOnly = $state(false);
-  let titleValue = $state('Putting Out of Your Mind');
-  let isbnValue = $state('978-0-7432');
+  let titleValue = $state('The Histories');
+  let isbnValue = $state('978-0-14-044908-2');
   let voiceValue = $state('bm_lewis');
   let speedValue = $state('1.0');
   let synopsisValue = $state('A quiet sample synopsis showing multiline textarea ergonomics.');
@@ -273,7 +273,7 @@
           <StackCover
             primarySrc={SAMPLE_COVER_DARK}
             secondarySrc={SAMPLE_COVER_LIGHT}
-            title="The Horus Heresy"
+            title="Classical Chronicles"
             kind="series"
             hoverZoom
           />
@@ -283,7 +283,7 @@
         <div class="cover-sample">
           <StackCover
             primarySrc={null}
-            title="Great Courses"
+            title="Public Lecture Series"
             kind="collection"
           />
           <span class="cover-caption">Collection · 3 books (fallback)</span>
@@ -468,7 +468,7 @@
   <Dialog
     bind:open={manageBookOpen}
     title="Manage book"
-    subtitle="Putting Out of Your Mind"
+    subtitle="The Histories"
     onclose={() => {
       manageBookCloseCount += 1;
       lastAction = `Closed Manage book dialog (${manageBookCloseCount})`;
@@ -534,7 +534,7 @@
       </ListRow>
     </div>
     <div class="dialog-group">
-      <h3 class="dialog-group-title">Library and server</h3>
+      <h3 class="dialog-group-title">Server and activity</h3>
       <ListRow title="Add book" meta="Upload EPUB or audiobook" onclick={() => (manageOpen = false)}>
         {#snippet leading()}<Icon name="plus" size="md" />{/snippet}
       </ListRow>

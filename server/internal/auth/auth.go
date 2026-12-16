@@ -184,7 +184,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (User, error) {
 		}
 		// The header is only as trustworthy as whoever set it: accept it solely from the
 		// reverse proxy, never from a client that can reach this port directly.
-		if !a.peerTrusted(r.RemoteAddr) {
+		if !a.PeerTrusted(r.RemoteAddr) {
 			return User{}, errors.New("proxy auth header not accepted from this client address (set VARROVOX_TRUSTED_PROXIES to your reverse proxy's IP/CIDR)")
 		}
 		email := strings.ToLower(strings.TrimSpace(r.Header.Get(hdr)))
@@ -221,7 +221,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (User, error) {
 	}
 }
 
-func (a *Authenticator) peerTrusted(remoteAddr string) bool {
+func (a *Authenticator) PeerTrusted(remoteAddr string) bool {
 	ap, err := netip.ParseAddrPort(remoteAddr)
 	if err != nil {
 		return false

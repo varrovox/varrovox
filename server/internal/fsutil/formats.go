@@ -54,6 +54,7 @@ var coverExts = map[string]bool{
 	".jpeg": true,
 	".png":  true,
 	".webp": true,
+	".gif":  true,
 }
 
 var SidecarCoverNames = []string{"cover.jpg", "cover.jpeg", "cover.png", "cover.webp"}

@@ -458,6 +458,68 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
         self.assertEqual(len(fail_payloads), 1)
         self.assertTrue(fail_payloads[0]["retryable"])
 
+    def test_safe_redirect_handler_blocks_cross_origin_and_downgrade(self):
+        import urllib.error
+        import urllib.request
+        from varrovox.agent import _SafeRedirectHandler
+
+        handler = _SafeRedirectHandler()
+        req = urllib.request.Request(
+            "https://server.example.com/worker/claim",
+            headers={"Authorization": "Bearer secret-worker-token"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.net/steal")
+        self.assertIn("cross-origin", str(ctx.exception.reason))
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx2:
+            handler.redirect_request(req, None, 302, "Found", {}, "http://server.example.com/worker/claim")
+        self.assertIn("cross-origin", str(ctx2.exception.reason))
+
+    def test_process_lease_rejects_escaping_script_path_in_book_toml(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            def add(name: str, data: bytes):
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+
+            add(
+                "book.toml",
+                b'title = "Escape"\nauthor = "Tester"\nvoice = "bm_lewis"\nlang = "b"\nspeed = 1.0\n'
+                b'lexicons = []\n\n[[chapters]]\ntitle = "Ch 1"\nfile = "../../etc/passwd"\n',
+            )
+            add("script/01-ch1.md", b"[p001-s0001] Hi.\n")
+        bundle = buf.getvalue()
+        fail_payloads: list[dict] = []
+
+        def fake_opener(req, _timeout):
+            path = req.full_url.removeprefix("http://homeserver:8080")
+            if path.endswith("/bundle"):
+                return _FakeHTTPResponse(200, bundle)
+            if path.endswith("/fail"):
+                fail_payloads.append(json.loads((req.data or b"{}").decode()))
+                return _FakeHTTPResponse(200, b'{"ok":true}')
+            raise AssertionError(f"unexpected {path}")
+
+        client = AgentClient("http://homeserver:8080", "tok", "mac", opener=fake_opener)
+        lease = {
+            "lease_id": "lease-esc",
+            "kind": "render",
+            "slug": "demo-book",
+            "chapter": 1,
+            "chapter_file": "../../etc/passwd",
+            "title": "Ch 1",
+            "stem": "passwd",
+            "lease_ttl_sec": 60,
+            "bundle_url": "/worker/leases/lease-esc/bundle",
+        }
+        ok = process_lease(client, _FakePool(), lease, use_caffeinate=False)
+        self.assertFalse(ok)
+        self.assertEqual(len(fail_payloads), 1)
+        self.assertFalse(fail_payloads[0]["retryable"])
+        self.assertIn("escapes bundle", fail_payloads[0]["error"])
+
 
 class TestHybridM4BPackaging(unittest.TestCase):
     def test_package_m4b_handles_mixed_remote_m4a_and_local_wav(self):

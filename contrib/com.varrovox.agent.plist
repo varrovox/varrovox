@@ -11,8 +11,8 @@
     2. Copy this plist to ~/Library/LaunchAgents/com.varrovox.agent.plist and replace:
          - /Users/YOUR_USER/projects/varrovox   (path to your varrovox checkout)
          - /Users/YOUR_USER                     (your macOS home directory)
-         - http://HOMESERVER_LAN_OR_TAILSCALE_IP:8080
-         - Mac M4 Pro                           (display name in Varrovox UI)
+         - http://YOUR_SERVER_IP:8080           (your server LAN/Tailscale URL)
+         - my-mac / My Mac                      (stable worker ID and display name in Varrovox UI)
     3. Load the agent:
          launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.varrovox.agent.plist
     4. Check logs:
@@ -33,13 +33,13 @@
     <string>varrovox.cli</string>
     <string>agent</string>
     <string>--url</string>
-    <string>http://HOMESERVER_LAN_OR_TAILSCALE_IP:8080</string>
+    <string>http://YOUR_SERVER_IP:8080</string>
     <string>--token-file</string>
     <string>/Users/YOUR_USER/.config/varrovox/worker.token</string>
     <string>--worker-id</string>
-    <string>mac-m4-pro</string>
+    <string>my-mac</string>
     <string>--name</string>
-    <string>Mac M4 Pro</string>
+    <string>My Mac</string>
     <string>--ac-only</string>
     <string>--idle-timeout</string>
     <string>300</string>

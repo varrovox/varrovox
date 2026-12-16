@@ -67,14 +67,14 @@ books/<slug>/
 <!-- source: ch04.xhtml -->
 
 # [p004-s0001] Chapter Four.
-# [p004-s0002] Your Putting Signature.
+# [p004-s0002] The Harbor at Dawn.
 
-[p004-s0003] Regardless of the kind of grass, every green has a drainage area.
-[p004-s0004] When you [read](/ɹˈiːd/) a putt from the low side, you see more detail.
+[p004-s0003] Regardless of the tide, the northern pier stays sheltered from the wind.
+[p004-s0004] When you [read](/ɹˈiːd/) the harbor chart by lamplight, the shoals are easy to spot.
 
 ---
 
-> [p004-s0005] When you look at a book tilted toward you, you can see all the words.
+> [p004-s0005] Every passage begins with a clear map and a steady heading.
 ```
 
 - `parse_script()` returns paragraph-grouped blocks containing sentence items `(seg_id | None, text)`, preserving full backwards compatibility with untagged legacy scripts in `books/`.

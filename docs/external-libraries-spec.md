@@ -1,13 +1,13 @@
 # External Libraries, Zero-Copy Playback & Safe M4B Publishing Spec
 
-> **Status:** Design spec (ready for review)  
-> **Primary goal:** Let self-hosters drop **Varrovox** directly on top of existing Plex, Jellyfin, Audiobookshelf, or Calibre libraries (e.g. `/media/books` and `/media/audiobooks`) so their entire collection appears on Day 1 with **zero audio duplication**, **zero-copy streaming & forced alignment**, **automatic cross-library ebook↔audiobook matching**, and **safe, opt-in publishing of newly generated TTS/Full-Cast `.m4b` files** back into their audiobook library.
+> **Status:** Implemented  
+> **Primary goal:** Let self-hosters drop **Varrovox** directly on top of existing Plex, Jellyfin, Audiobookshelf, or Calibre libraries (e.g. `/media/books` and `/media/audiobooks`) so their entire collection appears on Day 1 with **zero audio duplication**, **zero-copy streaming & forced alignment**, **automatic cross-library ebook↔audiobook matching**, and **safe, opt-in publishing of newly generated TTS `.m4b` files** back into their audiobook library.
 
 ---
 
 ## 1. Design Principles & Non-Negotiables
 
-1. **Index fast in place, enrich on demand:** Scanning 800 EPUBs + 500+ audiobooks (400+ GB) must complete in seconds with zero file copying or upfront transcoding. Heavy operations (EPUB DOM segmentation, TTS rendering, forced alignment, incompatible-codec transcoding) happen **lazily** only for books the user opens or acts on.
+1. **Index fast in place, enrich on demand:** Scanning large libraries (hundreds of EPUBs and audiobooks) must complete in seconds with zero file copying or upfront transcoding. Heavy operations (EPUB DOM segmentation, TTS rendering, forced alignment, incompatible-codec transcoding) happen **lazily** only for books the user opens or acts on.
 2. **External files are sacred:** Varrovox **never** modifies, moves, renames, or deletes user-owned files in mounted library folders. Deleting/hiding an external book in Varrovox never touches disk. The *only* write ever permitted into a media folder is opt-in, atomic, non-clobbering `.m4b` publishing for Varrovox-generated audiobooks when the folder is explicitly mounted `:rw` and enabled as a publish target.
 3. **Zero-copy end-to-end:** Both unaligned external audiobooks and forced-aligned EPUB+audiobook pairs stream directly from their original source files via byte-range requests and time-offset clips—never duplicating hundreds of gigabytes of audio.
 4. **Coexist cleanly with Plex, Audiobookshelf & Calibre:**
@@ -213,7 +213,7 @@ Designed specifically around messy, real-world self-hosted media layouts (Calibr
 
 ### 5.2 EPUB Discovery & Calibre `metadata.opf` Enrichment
 - Every `.epub` file is one book unit (unless inside a `mixed` root folder alongside audio files, in which case both form one paired unit).
-- Pure-Go parser opens the `.epub` with `archive/zip`, parses `META-INF/container.xml` and the OPF XML (~1–3 ms/file; ~800 EPUBs in ~2 seconds, zero Python).
+- Pure-Go parser opens the `.epub` with `archive/zip`, parses `META-INF/container.xml` and the OPF XML (~1–3 ms/file, zero Python).
 - **Calibre sidecar boost:** If `metadata.opf` exists in the same directory as the `.epub` (and only one `.epub` is in that directory), parse it to enrich `title`, `author`, `series` (`calibre:series`), `series_index` (`calibre:series_index`), `year`, `description`, `isbn`, and `tags` (`dc:subject` mapped optionally).
 - **Cover caching:** Prefer adjacent `cover.jpg`/`cover.png` if present; otherwise extract the cover image entry from the EPUB zip, downscale to max `600px` wide JPEG, and store at `cache/covers/<fast_fingerprint>.jpg`.
 - **KOReader compatibility:** Compute `epub_partial_md5` (reads only ~12 KB of sparse chunks, <0.5 ms) during scan so KoSync matches immediately even before lazy extraction!
@@ -221,17 +221,17 @@ Designed specifically around messy, real-world self-hosted media layouts (Calibr
 ### 5.3 Audiobook Discovery Heuristics
 Audio extensions: `.m4b`, `.m4a`, `.mp3`, `.opus`, `.flac`, `.ogg`, `.oga`, `.wav`, `.aac`, `.wma`.
 
-1. **Multi-disc collapse:** If a directory has no direct audio files (or only non-audio files) and its subdirectories containing audio all match `^(?:cd|disc|disk|part|vol(?:ume)?)\s*\d+$` (case-insensitive, e.g., `How to Be a Pirate/CD1..CD3/`), collapse those subdirectories upward into **one audiobook unit** ordered naturally (`CD1` → `CD2` → `CD3`).
+1. **Multi-disc collapse:** If a directory has no direct audio files (or only non-audio files) and its subdirectories containing audio all match `^(?:cd|disc|disk|part|vol(?:ume)?)\s*\d+$` (case-insensitive, e.g., `My Audiobook/CD1..CD3/`), collapse those subdirectories upward into **one audiobook unit** ordered naturally (`CD1` → `CD2` → `CD3`).
 2. **Multi-format deduplication inside a book folder (Internet Archive / LibriVox rule):**
-   If a single book folder contains multiple audio formats (e.g. `ChildrensShortWorksVol002_librivox.m4b` + 10 `*.mp3` + 10 `*_64kb.mp3` + 10 `*.ogg`), select **one canonical format set** by preference order:
+   If a single book folder contains multiple audio formats (e.g. `ShortWorks_librivox.m4b` + 10 `*.mp3` + 10 `*_64kb.mp3` + 10 `*.ogg`), select **one canonical format set** by preference order:
    - `.m4b` > `.m4a` > `.flac` > `.opus` > `.mp3` > `.ogg`/`.oga` > `.aac` > `.wav` > `.wma`
    - Within `.mp3`, if both `<stem>.mp3` and `<stem>_64kb.mp3` (or `<stem>_vbr.mp3`) exist, drop the lower-bitrate duplicate siblings.
    - Exception: if `.m4b` files and `.mp3` files have *different* book titles (e.g. loose mixed folder at root), do not collapse unrelated books.
 3. **Multiple `.m4b` files in one directory (Series Folder vs. Multi-Part Book):**
    - Probe container tags on the `.m4b` files.
    - Group by normalized `(album, artist)` when `album` is non-empty:
-     - Distinct `album` values (e.g. `A to Z Mysteries/` with 22 distinct titles) → **22 separate books** (each with `source_path` pointing to its `.m4b` file).
-     - Identical `album` value (e.g. `story_mankind_0906/StoryOfMankindPart1..3.m4b` all tagged `album = "The Story of Mankind"`) → **1 multi-part book** (ordered by track/disc tag, then natural filename).
+     - Distinct `album` values (e.g. a flat series directory with N distinct titles) → **N separate books** (each with `source_path` pointing to its `.m4b` file).
+     - Identical `album` value (e.g. `StoryOfMankindPart1..3.m4b` all tagged `album = "The Story of Mankind"`) → **1 multi-part book** (ordered by track/disc tag, then natural filename).
    - Fallback when `album` is empty: group files sharing a common stem with `Part \d+` / `Disc \d+` / `CD\d+` suffixes; otherwise treat each `.m4b` as an individual book.
 4. **Provenance filter (loop prevention):**
    Before creating/updating an external audiobook, check every `.m4b`:
@@ -244,7 +244,7 @@ Audio extensions: `.m4b`, `.m4a`, `.mp3`, `.opus`, `.flac`, `.ogg`, `.oga`, `.wa
    - Flag `needs_transcode = 1` for `.wma` (and non-AAC/MP3/Opus/FLAC codecs).
 
 ### 5.4 Rename/Move Resilience & Slug Allocation
-- **Move detection:** Within each scan pass, if a previously indexed `book_source` disappears and a newly discovered source has the exact same `fast_fingerprint` (size + first 64 KB + last 64 KB, matching `watch.go:fastFingerprintFile`), update `source_path` in place—preserving `book_slug`, progress, highlights, bookmarks, and alignment.
+- **Move detection:** Within each scan pass, if a previously indexed `book_source` disappears and a newly discovered source has the exact same `fast_fingerprint` (size + first 64 KB + last 64 KB, matching `fsutil.FastFingerprintFile`), update `source_path` in place—preserving `book_slug`, progress, highlights, bookmarks, and alignment.
 - **Slug stability:** Compute `base = book_slug(title)`. If unused, take `base`. If already taken by a book with a *different* normalized author, disambiguate with `base + "-" + slugify(authorSurname)` (and `-2`, `-3`, ... if still needed).
 
 ---
@@ -338,42 +338,41 @@ Why this works for every case:
   - Multi-file `.mp3` folder → N entries in `tracks`, N entries in `chapters` (`track_start_ms: 0`, `track_end_ms: duration_ms`).
 - **Multi-track-spanning EPUB chapters:** When forced alignment discovers an EPUB chapter starts in `t002` and ends in `t003`, `clips` has 2 entries (`chapter_offset_ms: 0` on `t002`, `chapter_offset_ms: <len1>` on `t003`).
 - **Tiny shared frontend helper (`web/src/lib/audioClips.ts`):**
-  - `chapterTimeToClip(chapter, localMs) -> { trackFile, trackMs, clipEndMs }`
-  - `trackTimeToChapterMs(chapter, trackFile, trackMs) -> localMs`
-  - Both `AudioPlayer.svelte` and `EpubReader.svelte` keep the same `<audio>` element loaded when two consecutive chapters share the same `trackFile` (gapless chapter transitions with zero re-buffering!), and advance cleanly across clip boundaries when a chapter spans multiple tracks.
+  - `chapterMsToClipPos(chapter, localMs) -> { trackFile, trackMs, clipEndMs }`
+  - `trackPosToChapterMs(chapter, trackFile, trackMs) -> localMs`
+  - Both `PlayerScreen.svelte` and `EpubReader.svelte` keep the same `<audio>` element loaded when two consecutive chapters share the same `trackFile` (gapless chapter transitions with zero re-buffering!), and advance cleanly across clip boundaries when a chapter spans multiple tracks.
   - Preserves `SEEK_PREROLL_MS = 180` and `HIGHLIGHT_LEAD_MS = 60` (`AGENTS.md` invariant #3).
 
-### 7.2 Direct Streaming & Lazy Transcode Cache (`server/internal/api/api.go`)
+### 7.2 Direct Streaming & Lazy Transcode Cache (`server/internal/api/playback.go`)
 - `GET /api/books/{slug}/audio/{file}`:
-  1. Validate `file` (`library.ValidateSlug`).
+  1. Validate `file` (`fsutil.ValidateSlug`).
   2. If `books/<slug>/out/audio/{file}` exists → serve directly (existing behavior).
   3. Else look up `(slug, file)` in `book_audio_tracks`:
      - Resolve symlinks (`filepath.EvalSymlinks`) and verify the target path resides strictly inside an **enabled** `library_roots` directory (fail closed with `404` otherwise).
-     - If `track.needs_transcode == true` OR client requests `?compat=aac` (used by `AudioPlayer`/`EpubReader` on Safari for `.ogg`/`.wma`):
+     - If `track.needs_transcode == true` OR client requests `?compat=aac` (used by `PlayerScreen`/`EpubReader` on Safari for `.ogg`/`.wma`):
        - Single-flight transcode via `ffmpeg` (`-c:a aac -b:a 64k|96k -movflags +faststart`) into `cache/transcode/<fast_fingerprint>.m4a` (atomic temp + rename, background LRU trim to `VARROVOX_TRANSCODE_CACHE_MAX_GB`).
        - Serve cached `.m4a` via `http.ServeContent` (Range 206).
      - Otherwise stream the original external file directly via `http.ServeContent` (native Range 206, zero bytes copied).
 
 ### 7.3 Zero-Copy Forced Alignment (`varrovox/align.py`) & On-Demand Readaloud Export
-- Add `zero_copy: bool = True` option to `align_book()` / `pair_and_align()` (passed by Go when aligning external library tracks):
+- `zero_copy: bool = True` option on `align_book()` / `pair_and_align()` (passed by Go via `worker.py` when aligning external library tracks):
   - Runs the existing streaming Wav2Vec2 CTC pipeline (`iter_audio_16k_mono_window_batches`, ~20 MB RAM) directly against the external track paths.
   - Computes per-chapter `clips` from each chapter's `[win_start_ms, win_end_ms]` span over the global track timeline, **skipping `materialize_timeline_span_m4a` completely**.
   - Writes `alignment.json` v2 (`tracks` + per-chapter `clips` + sentence segments) into `books/<slug>/out/alignment.json`.
 - **Readaloud EPUB3 export (`varrovox/readaloud.py`):** When `alignment.json` has `version == 2` and `clips` (without pre-sliced `out/audio/*.m4a`), slice each chapter's clip span into a temporary `.m4a` via `materialize_timeline_span_m4a` while building the `.epub`, then delete temps immediately after closing the zip.
 
 ### 7.4 Lazy EPUB Extraction
-- Add one central resolver `library.Service.ResolveOriginalEPUB(slug) (string, error)`:
+- Central resolver `library.Service.ResolveOriginalEPUB(slug) (string, error)`:
   - Returns `books/<slug>/original.epub` if it exists.
   - Otherwise looks up `book_sources` (`media_kind = 'epub'`), checks `book.toml` `source_epub`, verifies symlink-resolved containment inside an enabled `library_roots` entry, and returns that path.
-- Update `EnsureSegmentedEPUB` (`segmented.go`), `xpointer.go`, `opds.go`, `kobo.go`, `api.go` (`serveOriginalEPUB`, `handleDownloadExport`), and `varrovox/book.py` to use this resolver.
-- Update `varrovox/epub.py` `extract(..., copy_epub: bool = True)`: when `copy_epub=False`, skip copying `original.epub` and write `source_epub = "<abs_path>"` in `book.toml`.
-- Add `POST /api/books/{slug}/prepare` (idempotent, high-priority): if `epub_extracted == 0`, enqueues a priority `extract` (`copy_epub: false`) and returns the job (or `200 { ready: true }` if already extracted).
-  - `EpubReader.svelte`, `PrepStudio.svelte`, `handleStartRender`, and `handleStartAlign` call/ensure preparation transparently (~1–2s wait the first time an external EPUB is opened; instant thereafter).
+- Used across `segmented.go`, `xpointer.go`, `opds.go`, `kobo.go`, `sync_api.go` (`serveOriginalEPUB`), `playback.go` (`handleDownloadExport`), and `varrovox/book.py`.
+- `varrovox/epub.py` `extract(..., copy_epub: bool = True)`: when `copy_epub=False`, skip copying `original.epub` and write `source_epub = "<abs_path>"` in `book.toml`.
+- `POST /api/books/{slug}/prepare` (idempotent, high-priority): if `epub_extracted == 0`, enqueues a priority `extract` (`copy_epub: false`) and returns the job (or `200 { ready: true }` if already extracted).
+  - `EpubReader.svelte`, `StudioScreen.svelte`, `handleStartRender`, and `handleStartAlign` call/ensure preparation transparently (~1–2s wait the first time an external EPUB is opened; instant thereafter).
   - OPDS and Kobo downloads work on Day 1 without requiring extraction at all.
 
 ### 7.5 Offline PWA Downloads (`web/src/lib/offline.svelte.ts`)
 - Deduplicate audio fetches by unique `track_file` from `alignment.tracks` (so a 20-chapter single `.m4b` downloads **once**, not 20 times).
-- Add an optional `GET /api/books/{slug}/audio/chapter/{idx}.m4a` lossless-slice endpoint for mobile offline downloads when a single source track exceeds 250 MB (e.g. a 45-hour 1.2 GB audiobook) so users can still download individual chapters offline within browser IndexedDB quotas.
 
 ---
 
@@ -390,17 +389,17 @@ Resolution order for M4B publish destination:
 ### 8.2 Provenance Metadata, Atomic Write & Non-Clobber Rules
 - `varrovox/package.py` stamps custom MP4 atoms via ffmpeg (`-movflags use_metadata_tags`):
   - `varrovox_slug=<slug>`
-  - `varrovox_source=<tts|qwen3_cast|aligned>`
+  - `varrovox_source=<tts|aligned>`
   - `varrovox_version=1`
 - Target path: `<PublishDir>/<Author>/<Title (Year)>/<Title>.m4b` (or `<Title>.m4b` when `year == 0`).
 - **Non-clobber check before writing:**
   - If target path does not exist → write to `<dir>/.varrovox-<rand>.tmp.m4b` and atomically `os.Rename` into place.
   - If target path exists AND (matches `published_exports.dest_path` for this `slug` OR ffprobe shows `varrovox_slug == slug`) → safe atomic replacement!
-  - If target path exists AND belongs to a non-Varrovox / human audiobook (or another slug) → never overwrite! Disambiguate cleanly to `<Title> (Varrovox - <VoiceName>).m4b` (or `<Title> (Varrovox Full Cast).m4b`).
+  - If target path exists AND belongs to a non-Varrovox / human audiobook (or another slug) → never overwrite! Disambiguate cleanly to `<Title> (Varrovox - <VoiceName>).m4b`.
 - **Zero double-copy:** When a publish target is active, write the `.m4b` directly to the publish target (skipping a second copy in `books/<slug>/out/m4b/`). Record `(slug, 'm4b', dest_path, fast_fingerprint, stale=0)` in `published_exports`. `GET /api/books/{slug}/exports/m4b` serves directly from `published_exports.dest_path` (verifying containment inside the publish root) or falls back to `books/<slug>/out/m4b/`.
 
 ### 8.3 When Publishing Triggers
-- **Full render completion:** When `VARROVOX_AUTO_PUBLISH_M4B=true` (or enabled in Admin Settings) and a render job completes **all enabled chapters** (`rendered == total`) on a TTS or Full-Cast book, automatically enqueue `package` (`m4b: true, readaloud: false, publish: true`). Partial/chapter-first renders never publish half-finished books to Plex/ABS.
+- **Full render completion:** When `VARROVOX_AUTO_PUBLISH_M4B=true` (or enabled in Admin Settings) and a render job completes **all enabled chapters** (`rendered == total`) on a TTS book, automatically enqueue `package` (`m4b: true, readaloud: false, publish: true`). Partial/chapter-first renders never publish half-finished books to Plex/ABS.
 - **Pronunciation hot-fixes:** When `POST /api/books/{slug}/hotfix` updates a chapter on an already-published book, set `published_exports.stale = 1` and start/reset a 2-minute debounce timer; once quiet (or on explicit "Republish M4B" click), atomically replace the published `.m4b` so Plex/ABS gets the fixed pronunciation without churning on rapid edits.
 
 ---
@@ -424,22 +423,21 @@ Admin-only unless noted:
 | `POST /api/books/{slug}/unlink` | Split a paired external book back into separate entries + record rejection |
 | `POST /api/books/{slug}/prepare` | Trigger/check lazy EPUB extraction for an external EPUB (authenticated user with book access) |
 | `POST /api/books/{slug}/hide` / `unhide` | Non-destructively hide/restore an external book |
-| `GET /api/books/{slug}/audio/chapter/{idx}.m4a` | Optional on-demand lossless chapter slice for offline mobile download of huge single-file audiobooks |
 
 ---
 
 ## 10. UI & Large-Library Scale (~1,000+ Books)
 
-1. **`Bookshelf.svelte` upgrades:**
-   - **Format/Status filter pills:** `All` · `Synced` · `Ready to Sync` (paired EPUB + unaligned audio) · `Ebooks` · `Audiobooks` · `AI-Generated`
-   - **Author / Series browsing:** Show series badge (`The Stormlight Archive #1`), sort/group by Series or Author, and click an author/series pill to filter.
+1. **`ShelfScreen.svelte` upgrades:**
+   - **Format/Status filters:** `All` · `Synced` · `Ready to Sync` (paired EPUB + unaligned audio) · `Ebooks` · `Audiobooks` · `AI-Generated`
+   - **Author / Series browsing:** Show series metadata, sort/group by Series or Author, and filter across tabs.
    - **Fast rendering for 1,000+ books:** Client-side windowed pagination (render initial 60 cards + IntersectionObserver "load more") + `loading="lazy"` on cached cover thumbnails so initial paint stays instant on mobile.
-2. **`BookDetail.svelte` upgrades:**
-   - Show source provenance badge (e.g. `External EPUB`, `External Audiobook`, `Synced (Zero-Copy)`, `Published to Plex/ABS M4B`, `Stale M4B — Republish`).
-   - Show pending **Suggested Match** card with 1-click **Link & Sync** / **Dismiss** and **Unlink** action in Settings.
+2. **`BookScreen.svelte` & `ManageBookScreen.svelte` upgrades:**
+   - Show source provenance (e.g. `External EPUB`, `External Audiobook`, `Synced`, `Published M4B`).
+   - Show pending **Suggested Match** row with 1-click **Link & Sync** / **Dismiss** and **Unlink** action.
    - Replace destructive "Delete Book" on external books with **Hide from Varrovox** and **Reset Varrovox Data** (explicitly stating source files on disk will not be touched).
-3. **`LibrariesDrawer.svelte` (Admin):**
-   - Manage mounted roots, see writable/offline badges, toggle **Auto-publish generated M4Bs** target, edit ignored folders, trigger **Rescan**, review **Suggested Matches**, and restore **Hidden Books**.
+3. **`LibrariesSheet.svelte` (Admin):**
+   - Manage mounted roots, see writable/offline status, toggle **Auto-publish generated M4Bs** target, edit ignored folders, trigger **Rescan**, review **Suggested Matches**, and restore **Hidden Books**.
 
 ---
 
@@ -449,25 +447,25 @@ Admin-only unless noted:
 - DB schema migrations (`library_roots`, `book_sources`, `book_audio_tracks`, `books` columns) + safe `SyncAll()` (don't prune external books).
 - Config env vars (`VARROVOX_LIBRARY_EBOOK_DIRS`, `VARROVOX_LIBRARY_AUDIOBOOK_DIRS`, `VARROVOX_LIBRARY_DIRS`, `VARROVOX_MEDIA_ROOT`, `VARROVOX_LIBRARY_SCAN_INTERVAL`).
 - `server/internal/scanner`: walker, `.varrovoxignore`, Calibre `metadata.opf` + EPUB OPF parser, audiobook heuristics (multi-disc collapse, multi-format dedup, multi-`.m4b` album grouping, spectrogram cover filter, move detection, root-offline guard), cached cover thumbnails.
-- `ResolveOriginalEPUB` across `segmented.go`, `xpointer.go`, `opds.go`, `kobo.go`, `api.go`, `book.py`; `--no-copy-epub` in `epub.py`; `POST /api/books/{slug}/prepare` lazy extraction.
-- `alignment.json` v2 generation for unaligned external books, symlink-checked direct streaming in `handleServeAudio` + single-flight LRU `.wma`/compat transcode cache, and `audioClips.ts` clip-offset playback in `AudioPlayer.svelte`.
+- `ResolveOriginalEPUB` across `segmented.go`, `xpointer.go`, `opds.go`, `kobo.go`, `sync_api.go`, `book.py`; `copy_epub=False` in `epub.py`; `POST /api/books/{slug}/prepare` lazy extraction.
+- `alignment.json` v2 generation for unaligned external books, symlink-checked direct streaming in `handleServeAudio` + single-flight LRU `.wma`/compat transcode cache, and `audioClips.ts` clip-offset playback in `PlayerScreen.svelte`.
 
 ### Phase B — Cross-Library Auto-Matching & Zero-Copy Forced Alignment
 - `server/internal/scanner/matcher.go`: ISBN + normalized `(author, title)` scoring, box-set/abridged guardrails, auto-merge + `match_suggestions` queue, manual Link/Unlink API + UI.
-- `--zero-copy` mode in `varrovox/align.py` writing `alignment.json` v2 `tracks` + `clips` with zero audio slicing; clip-offset playback in `EpubReader.svelte`; deduplicated track downloads in `offline.svelte.ts`; on-demand clip slicing in `varrovox/readaloud.py`.
+- `zero_copy=True` mode in `varrovox/align.py` writing `alignment.json` v2 `tracks` + `clips` with zero audio slicing; clip-offset playback in `EpubReader.svelte`; deduplicated track downloads in `offline.svelte.ts`; on-demand clip slicing in `varrovox/readaloud.py`.
 
 ### Phase C — Safe M4B Auto-Publishing & Large-Library Admin UX
 - Provenance tags (`varrovox_slug`, `varrovox_source`) in `varrovox/package.py`, `published_exports` table, non-clobber atomic writer, zero double-copy publishing, scanner provenance loop filter, full-render auto-publish + hot-fix debounced republish.
-- `LibrariesDrawer.svelte` (root CRUD, folder browser, scan progress via SSE, exclusions, match queue, hidden books).
-- `Bookshelf.svelte` scale polish (status/format filter pills, Series/Author filtering, windowed grid rendering).
+- `LibrariesSheet.svelte` (root CRUD, folder browser, scan progress via SSE, exclusions, match queue, hidden books).
+- `ShelfScreen.svelte` scale polish (status/format filters, Series/Author filtering, windowed grid rendering).
 
 ---
 
 ## 12. Verification Strategy
 
 - **Unit & Integration Tests (Go, sandbox-safe with `go test -race ./...`):**
-  - Scanner fixture suite mirroring real homeserver layouts: Calibre `Author/Title (id)/metadata.opf`, loose root EPUBs, multi-disc `CD1..CD3/`, LibriVox multi-format folder (`.m4b` + `.mp3` + `*_64kb.mp3` + `.ogg` + `*_spectrogram.png`), flat series folder (`22 distinct .m4b` vs `3-part .m4b`), comics/PDFs skipped, `.varrovoxignore`, folder rename/move fingerprint preservation, NAS root-offline no-prune guard.
-  - Matcher suite: exact ISBN, `1984 (377)` ↔ `1984 (Unabridged)`, `Mistborn: The Final Empire` ↔ `The Final Empire - Mistborn Book 1`, box-set non-merge, abridged suggestion-only, permanent unlink memory.
+  - Scanner fixture suite covering real-world library layouts: Calibre `Author/Title (id)/metadata.opf`, loose root EPUBs, multi-disc `CD1..CD3/`, LibriVox multi-format folder (`.m4b` + `.mp3` + `*_64kb.mp3` + `.ogg` + `*_spectrogram.png`), flat series folders vs multi-part `.m4b` folders, comics/PDFs skipped, `.varrovoxignore`, folder rename/move fingerprint preservation, NAS root-offline no-prune guard.
+  - Matcher suite: exact ISBN, edition/unabridged normalization, series-title variations, box-set non-merge, abridged suggestion-only, permanent unlink memory.
   - Security tests: symlink escape outside enabled root rejected (`404`), invalid `track_id` rejected, non-admin blocked from `/api/libraries*`, CSP header invariant preserved (`hardening_test.go`).
   - Publish loop & clobber tests: Varrovox-tagged `.m4b` ignored by scanner on rescan; existing non-Varrovox `.m4b` disambiguated instead of overwritten; hot-fix atomically replaces Varrovox-owned `.m4b`.
 - **Python Tests:**
@@ -475,7 +473,7 @@ Admin-only unless noted:
   - `align.py` zero-copy mode producing valid `alignment.json` v2 `tracks` + `clips` (including chapter spanning 2 tracks) without writing `out/audio/*.m4a`.
   - `readaloud.py` exporting valid SMIL EPUB3 from zero-copy `alignment.json` v2.
   - `package.py` embedding `varrovox_slug` / `varrovox_source` metadata atoms verifiable via `ffprobe`.
-- **Frontend Tests (`npm --prefix web run check` + Vitest):**
+- **Frontend Tests (`npm --prefix web run check` + `npm --prefix web test`):**
   - `audioClips.test.ts`: chapter↔track offset mapping across single-track chapters, multi-track-spanning chapters, and gapless boundary transitions.
   - `offlineDb` / `offline.svelte.ts`: deduplicating multi-chapter single-file `.m4b` downloads.
 - **Real-World Dogfood Verification:**

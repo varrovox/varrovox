@@ -6,13 +6,13 @@ lang = "b"
 
 [putting]
 ph = "pˈʌtɪŋ"
-example = "Good putting comes from the mind. After three-putting the 18th, he worked on his putting stroke."
+example = "Good putting requires a steady tempo; after three-putting the 18th, she practiced her putting stroke."
 note = "golf sense (putt-ing); misaki defaults to put-ting"
 
 # Golfers
 [Nicklaus]
 ph = "nˈɪkləs"
-example = "I played with Jack Nicklaus at the Canadian Open."
+example = "Jack Nicklaus won eighteen major championships."
 note = "NICK-lus, not NICK-louse"
 
 [Geiberger]
@@ -22,100 +22,100 @@ note = "GUY-ber-ger"
 
 [Azinger]
 ph = "ˈAzɪŋə"
-example = "Paul Azinger won the PGA Championship."
+example = "Paul Azinger won the 1993 PGA Championship."
 note = "AY-zinger"
 
 [McIlroy]
 ph = "mˈakɪlɹˌY"
-example = "Rory McIlroy found out how quickly it can change."
+example = "Rory McIlroy teeing off on Sunday afternoon."
 note = "MACK-il-roy"
 
 [Wie]
 ph = "wˈiː"
 case = true
-example = "Michelle Wie has worked on her putting."
+example = "Michelle Wie West won the U.S. Women's Open in 2014."
 note = "WEE"
 
 [Hoch]
 ph = "hˈQk"
 case = true
-example = "It happened to Scott Hoch in a playoff at the Masters."
+example = "Scott Hoch reached a sudden-death playoff at Augusta."
 note = "HOKE"
 
 [Hagen]
 ph = "hˈAɡən"
-example = "He played with greats like Walter Hagen."
+example = "Walter Hagen won eleven professional majors."
 note = "HAY-gen"
 
 [Lietzke]
 ph = "lˈɪtski"
-example = "Bruce Lietzke is the best I've seen with the long putter."
+example = "Bruce Lietzke won thirteen times on the PGA Tour."
 note = "LITS-key"
 
 [Inkster]
 ph = "ˈɪŋkstə"
-example = "A friend for years, Juli Inkster."
+example = "Juli Inkster captured seven LPGA major titles."
 note = "INK-ster (espeak stressed the second syllable)"
 
 [Finsterwald]
 ph = "fˈɪnstəwˌɔːld"
-example = "Dow Finsterwald and Gary Player."
+example = "Dow Finsterwald won the 1958 PGA Championship."
 
 [Mehlhorn]
 ph = "mˈɛlhɔːn"
-example = "Wild Bill Mehlhorn was a poor putter."
+example = "Bill Mehlhorn won twenty PGA Tour events in the 1920s."
 note = "MEL-horn"
 
 [Duval]
 ph = "duːvˈɑːl"
-example = "Foreword by David Duval."
+example = "David Duval won the Open Championship at Royal Lytham."
 note = "doo-VAHL"
 
 [Seve]
 ph = "sˈɛvi"
 case = true
-example = "Seve Ballesteros once explained it."
+example = "Seve Ballesteros was famous for his short game."
 note = "SEV-ee, not Seeve"
 
 [Ballesteros]
 ph = "bˌIəstˈɛːɹɒs"
-example = "Seve Ballesteros once explained it."
+example = "Seve Ballesteros won the Masters twice."
 note = "bye-uh-STAIR-oss"
 
 [Isao]
 ph = "iːsˈɑːQ"
-example = "Greats such as Isao Aoki and Bobby Locke."
+example = "Isao Aoki won the Hawaiian Open in 1983."
 
 [Aoki]
 ph = "ɑːˈQki"
-example = "Greats such as Isao Aoki and Bobby Locke."
+example = "Isao Aoki was inducted into the World Golf Hall of Fame."
 
 [Padraig]
 ph = "pˈɔːdɹɪɡ"
-example = "Padraig Harrington aims at a spot in front of the ball."
+example = "Padraig Harrington won back-to-back Open Championships."
 note = "PAW-drig"
 
 [Mattiace]
 ph = "mˌatiˈɑːʧi"
-example = "Steve Flesch and Len Mattiace."
+example = "Len Mattiace finished runner-up at the 2003 Masters."
 note = "mat-ee-AH-chee"
 
 [Kostis]
 ph = "kˈɒstɪs"
-example = "Peter Kostis and Hank Johnson."
+example = "Peter Kostis analyzed swings on television broadcasts."
 
 ["Love III"]
 say = "Love the Third"
 case = true
-example = "My friend Davis Love III is playing."
+example = "Davis Love III captained the Ryder Cup team."
 
 ["Clark II"]
 say = "Clark the Second"
 case = true
-example = "Michael Clark II and I started working together."
+example = "Michael Clark II played on the PGA Tour."
 
 # Places
 [Kiawah]
 ph = "kˈiːəwɑː"
-example = "The Ryder Cup at Kiawah Island."
+example = "The Ocean Course at Kiawah Island hosted the Ryder Cup."
 note = "KEE-a-wah"

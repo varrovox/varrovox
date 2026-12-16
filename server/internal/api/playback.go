@@ -66,7 +66,7 @@ func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Cache-Control", "private, no-cache")
 	}
-	http.ServeFile(w, r, coverFile)
+	serveSafeCoverFile(w, r, coverFile)
 }
 
 func (s *Server) handleSegmentedEPUB(w http.ResponseWriter, r *http.Request) {
