@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
@@ -856,5 +857,113 @@ func TestPreLaunchSecurityPass2(t *testing.T) {
 	_ = json.Unmarshal(annRec.Body.Bytes(), &savedAnn)
 	if len(savedAnn.QuoteText) > 4000 || len(savedAnn.Note) > 4000 {
 		t.Fatalf("expected annotation fields truncated to <=4000, got quote=%d note=%d", len(savedAnn.QuoteText), len(savedAnn.Note))
+	}
+}
+
+func TestLibraryRootRejectsSystemAndInternalDirs(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	cacheDir := filepath.Join(tmp, "cache")
+	lexDir := filepath.Join(tmp, "lexicons")
+	mediaDir := filepath.Join(tmp, "media")
+	for _, d := range []string{booksDir, cacheDir, lexDir, mediaDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	database, err := db.Open(filepath.Join(tmp, "varrovox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := config.Config{
+		BooksDir:    booksDir,
+		CacheDir:    cacheDir,
+		LexiconsDir: lexDir,
+		DBPath:      filepath.Join(tmp, "varrovox.db"),
+		AuthMode:    "none",
+	}
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, CacheDir: cacheDir, DB: database}
+	srv := api.New(cfg, database, lib, nil, nil, nil, nil, nil)
+	defer srv.Close()
+	h := srv.Handler()
+
+	for _, bad := range []string{"/", booksDir, cacheDir, lexDir, tmp} {
+		body, _ := json.Marshal(map[string]any{"name": "Bad", "path": bad, "kind": "ebooks", "scan_now": false})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/libraries", strings.NewReader(string(body))))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 rejecting library path %q, got %d %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	okBody, _ := json.Marshal(map[string]any{"name": "Sibling Media", "path": mediaDir, "kind": "ebooks", "scan_now": false})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/libraries", strings.NewReader(string(okBody))))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected sibling media dir %q allowed, got %d %s", mediaDir, rec.Code, rec.Body.String())
+	}
+}
+
+func TestAuthFailureRateLimiting(t *testing.T) {
+	tmp := t.TempDir()
+	database, err := db.Open(filepath.Join(tmp, "rl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(lexDir, 0o755)
+	broker := worker.NewRemoteBroker(booksDir, lexDir, time.Minute)
+	defer broker.Close()
+
+	cfg := config.Config{
+		BooksDir:    booksDir,
+		LexiconsDir: lexDir,
+		AuthMode:    "none",
+		WorkerToken: "correct-secret-token",
+	}
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
+	srv := api.New(cfg, database, lib, nil, broker, nil, nil, nil)
+	defer srv.Close()
+	h := srv.Handler()
+
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest("POST", "/worker/claim", strings.NewReader(`{}`))
+		req.RemoteAddr = "203.0.113.10:44444"
+		req.Header.Set("Authorization", "Bearer wrong-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+
+	// 31st attempt from the same IP is rate-limited (429) with Retry-After.
+	req := httptest.NewRequest("POST", "/worker/claim", strings.NewReader(`{}`))
+	req.RemoteAddr = "203.0.113.10:44445"
+	req.Header.Set("Authorization", "Bearer wrong-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 30 failed attempts, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 response")
+	}
+
+	// A different client IP is unaffected (and spoofing X-Forwarded-For from the blocked IP doesn't bypass).
+	spoofReq := httptest.NewRequest("POST", "/worker/claim", strings.NewReader(`{}`))
+	spoofReq.RemoteAddr = "203.0.113.10:44446"
+	spoofReq.Header.Set("X-Forwarded-For", "198.51.100.99")
+	spoofReq.Header.Set("Authorization", "Bearer wrong-token")
+	spoofRec := httptest.NewRecorder()
+	h.ServeHTTP(spoofRec, spoofReq)
+	if spoofRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected spoofed X-Forwarded-For from untrusted peer to stay 429, got %d", spoofRec.Code)
 	}
 }

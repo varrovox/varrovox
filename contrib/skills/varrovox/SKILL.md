@@ -157,6 +157,6 @@ vv jobs watch <job-id>
 For any server endpoint not yet wrapped by a subcommand, use `vv api` (always relative `/api/...` paths; auth & profile headers are handled automatically):
 
 ```bash
-vv api GET /api/metadata/stats
-vv api POST /api/books/<slug>/fetch-summary
+vv api GET /api/meta
+vv api GET /api/libraries/missing
 ```

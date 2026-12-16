@@ -290,6 +290,15 @@
     <span aria-hidden="true">·</span>
     <a
       class="qs-sheet-about-link"
+      href="https://github.com/varrovox/varrovox/blob/main/THIRD_PARTY_NOTICES.md"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      Notices
+    </a>
+    <span aria-hidden="true">·</span>
+    <a
+      class="qs-sheet-about-link"
       href="https://github.com/varrovox/varrovox"
       target="_blank"
       rel="noopener noreferrer"

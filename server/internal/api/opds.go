@@ -53,6 +53,9 @@ const (
 
 func (s *Server) authOPDS(w http.ResponseWriter, r *http.Request) (auth.User, string, bool) {
 	w.Header().Set("Cache-Control", "private, no-store")
+	if !s.checkAuthRateLimit(w, r) {
+		return auth.User{}, "", false
+	}
 	token := strings.TrimSpace(r.PathValue("token"))
 	if token == "" {
 		_, pass, ok := r.BasicAuth()
@@ -62,6 +65,7 @@ func (s *Server) authOPDS(w http.ResponseWriter, r *http.Request) (auth.User, st
 	}
 	u, ok := s.authBySyncToken(token)
 	if !ok {
+		s.recordAuthFailure(r)
 		w.Header().Set("WWW-Authenticate", `Basic realm="Varrovox OPDS"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return auth.User{}, "", false

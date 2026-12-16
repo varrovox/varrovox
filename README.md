@@ -39,9 +39,9 @@ docker compose up --build
 ```
 
 - **Default (`local-worker`):** All-in-one Go server + on-demand Python Kokoro/alignment worker (CPU). The Python worker spawns on demand, stays warm across Studio previews (~200 ms), and auto-exits after `VARROVOX_WORKER_IDLE` (default `5m`).
-- **Prebuilt GHCR images:** To pull published multi-arch images (`ghcr.io/varrovox/varrovox:latest`, `:lean`, or `:xpu`) instead of building locally, uncomment `image:` and comment out `build:` in [docker-compose.yml](docker-compose.yml), then run `docker compose up -d`.
-- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build varrovox-lean` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, and e-reader sync on already-prepared libraries—pass the `varrovox-lean` service name so Compose doesn't also launch `varrovox` on port 8080, and use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging, optionally paired with a remote `varrovox agent` for faster chapter rendering).
-- **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` (or pull `ghcr.io/varrovox/varrovox:xpu`) and pass both `/dev/dri:/dev/dri` and the host's `render`/`video` group IDs so the non-root container user can open `/dev/dri/renderD128` (e.g., `--device /dev/dri:/dev/dri --group-add $(stat -c '%g' /dev/dri/renderD128) --group-add $(stat -c '%g' /dev/dri/card0)` or `group_add:` in Compose; includes Small-BAR-safe Intel Level Zero driver pins).
+- **Prebuilt GHCR images:** Multi-arch (`linux/amd64`, `linux/arm64`) release images are published as `ghcr.io/varrovox/varrovox:latest` (all-in-one) and `ghcr.io/varrovox/varrovox:lean` (Go-only). To pull instead of building locally, uncomment `image:` and comment out `build:` on the service you want in [docker-compose.yml](docker-compose.yml), then run `docker compose up -d` (or `docker compose --profile lean up -d varrovox-lean` for `:lean`).
+- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build varrovox-lean` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, e-reader sync, or offloading chapter rendering to a remote `varrovox agent` via `VARROVOX_WORKER_TOKEN`—pass the `varrovox-lean` service name so Compose doesn't also launch `varrovox` on port 8080, and use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging).
+- **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` locally (`docker build --target local-worker-xpu -t varrovox:xpu .`; not published to GHCR because PyTorch XPU wheels bundle third-party Intel runtime libraries) and pass both `/dev/dri:/dev/dri` and the host's `render`/`video` group IDs so the non-root container user can open `/dev/dri/renderD128` (e.g., `--device /dev/dri:/dev/dri --group-add $(stat -c '%g' /dev/dri/renderD128) --group-add $(stat -c '%g' /dev/dri/card0)` or `group_add:` in Compose; includes Small-BAR-safe Intel Level Zero driver pins).
 - **NVIDIA CUDA / Apple Silicon:** The default Docker image is CPU-only; for CUDA or Apple Silicon MLX acceleration, run from source (`.venv`) or attach a remote `varrovox agent` running on the GPU/Mac host.
 
 To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio duplication, uncomment the external library volumes/vars in [docker-compose.yml](docker-compose.yml):
@@ -71,10 +71,12 @@ uv sync                          # install Python pipeline dependencies into .ve
 uv run python -m spacy download en_core_web_sm
 npm --prefix web ci              # install frontend dependencies
 make build                       # compiles web/ SPA (embedded into Go) -> bin/varrovox-server + bin/vv
-VARROVOX_ADDR=127.0.0.1:8080 ./bin/varrovox-server  # open http://localhost:8080
+./bin/varrovox-server            # binds 127.0.0.1:8080 by default -> open http://localhost:8080
 ```
 
-> **Network binding:** Without auth (`VARROVOX_AUTH_MODE=none`), `VARROVOX_ADDR` defaults to `:8080` so containers are reachable from the host. When running directly on a shared network, pass `VARROVOX_ADDR=127.0.0.1:8080` or configure auth below.
+> **Network binding:** `varrovox-server` defaults to `VARROVOX_ADDR=127.0.0.1:8080` on bare metal (Docker images set `VARROVOX_ADDR=:8080` while `docker-compose.yml` publishes `127.0.0.1:8080:8080`). To serve a trusted LAN directly, pass `VARROVOX_ADDR=:8080` or configure auth behind a reverse proxy / Cloudflare Tunnel below.
+
+> **Linux CPU / Intel Arc source builds:** On Linux `x86_64`, `uv sync` installs PyPI's CUDA-enabled PyTorch wheels (~3.5+ GB). For a smaller CPU-only or Intel Arc XPU `.venv`, install `torch` from `https://download.pytorch.org/whl/cpu` (or `/whl/xpu`) as shown in [Dockerfile](Dockerfile).
 
 > **Re-syncing Python dependencies:** `uv sync` removes unlisted packages (such as `en_core_web_sm` or `mlx`) by default; use `uv sync --inexact` after `git pull`, or re-run the spaCy download step.
 
@@ -86,8 +88,8 @@ VARROVOX_ADDR=127.0.0.1:8080 ./bin/varrovox-server  # open http://localhost:8080
 
 Run the always-on server on a low-power NAS or mini-PC and transparently offload Kokoro chapter rendering to a faster workstation or Mac laptop—with automatic fallback to the local worker whenever the remote machine sleeps or disconnects.
 
-1. Set a random secret `VARROVOX_WORKER_TOKEN` on the server (when unset, `/worker/*` stays disabled / `404`).
-2. Start the outbound pull-based agent on the faster machine:
+1. Set a random secret `VARROVOX_WORKER_TOKEN` on the server (when unset, `/worker/*` stays disabled / `404`). If the server runs under default [docker-compose.yml](docker-compose.yml) (which binds `127.0.0.1:8080`), expose port `8080` on your LAN/Tailscale IP or reverse-proxy `/worker/*` over HTTPS so the remote worker can reach it.
+2. On the faster machine, install **Python 3.12** (`uv`), **`ffmpeg`**, and **`espeak-ng`**, clone the repo, and set up `.venv` (`uv sync` + `uv run python -m spacy download en_core_web_sm`, plus `uv pip install mlx mlx-audio` on Apple Silicon). Then start the outbound pull-based agent:
 
 ```bash
 export VARROVOX_WORKER_TOKEN="<your-32-byte-token>"   # or pass --token-file ~/.config/varrovox/worker.token
@@ -103,10 +105,10 @@ uv run varrovox agent \
 
 ## `vv` Control CLI & Scoped API Tokens
 
-`vv` is a zero-Python Go CLI for inspecting and managing a running Varrovox server over HTTP+JSON (designed for operators, scripts, and LLM agents):
+`vv` is a zero-Python Go CLI for inspecting and managing a running Varrovox server over HTTP+JSON (designed for operators, scripts, and LLM agents). Download a prebuilt binary from [GitHub Releases](https://github.com/varrovox/varrovox/releases), use the bundled `/usr/local/bin/vv` inside Docker, or build from source:
 
 ```bash
-make install-cli                 # installs bin/vv to ~/.local/bin/vv (also bundled in Docker as /usr/local/bin/vv)
+make install-cli                 # installs bin/vv to ~/.local/bin/vv (ensure ~/.local/bin is on your PATH)
 ```
 
 Create a revocable `read` or `write` Personal API Token (`vv_...`) in the web UI (**Manage → API tokens**), then initialize a profile:
@@ -150,7 +152,7 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `VARROVOX_ADDR` | `:8080` | HTTP listen address |
+| `VARROVOX_ADDR` | `127.0.0.1:8080` (`:8080` in Docker) | HTTP listen address |
 | `VARROVOX_DATA_DIR` | `""` (`/data` in Docker) | When set, stores SQLite DB, `books/`, `lexicons/`, and `cache/` together under one directory (otherwise repo root + `./data/varrovox.db`) |
 | `VARROVOX_LIBRARY_EBOOK_DIRS` | `""` | External read-only ebook library roots (Plex/Calibre) |
 | `VARROVOX_LIBRARY_AUDIOBOOK_DIRS` | `""` | External audiobook library roots (Plex/Audiobookshelf) |

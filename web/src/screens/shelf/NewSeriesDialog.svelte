@@ -61,7 +61,7 @@
   <form class="org-form" bind:this={formEl} onsubmit={handleSubmit} novalidate>
     <Field
       label="Series name"
-      placeholder="e.g. The Horus Heresy"
+      placeholder="e.g. Sherlock Holmes"
       required
       autofocus
       bind:value={name}

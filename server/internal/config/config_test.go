@@ -126,3 +126,12 @@ func TestParseProxyPrefixUnmapsIPv4MappedIPv6(t *testing.T) {
 		t.Fatalf("expected unmapped IPv4 CIDR 172.18.0.0/16, got %s", cidr.String())
 	}
 }
+
+func TestDefaultAddrIsLoopback(t *testing.T) {
+	t.Setenv("VARROVOX_ADDR", "")
+	t.Setenv("E2A_ADDR", "")
+	cfg := Load()
+	if cfg.Addr != "127.0.0.1:8080" {
+		t.Fatalf("default Addr = %q, want 127.0.0.1:8080", cfg.Addr)
+	}
+}

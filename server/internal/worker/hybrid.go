@@ -43,6 +43,17 @@ func (h *HybridWorker) SetParallelLocalAssist(enabled bool) {
 	h.ParallelLocalAssist = enabled
 }
 
+// LocalAvailable reports whether the wrapped local worker can execute on this host.
+func (h *HybridWorker) LocalAvailable() bool {
+	if h == nil || h.ConversionWorker == nil {
+		return false
+	}
+	if chk, ok := h.ConversionWorker.(interface{ LocalAvailable() bool }); ok {
+		return chk.LocalAvailable()
+	}
+	return true
+}
+
 func (h *HybridWorker) chapterScriptSizes(slug string, chapters []int) map[int]int64 {
 	sizes := make(map[int]int64, len(chapters))
 	const defaultSize int64 = 1024
@@ -137,7 +148,8 @@ func (h *HybridWorker) RenderChaptersParallel(
 		remoteSlots = len(chapters)
 	}
 	sizes := h.chapterScriptSizes(slug, chapters)
-	localAssist := h.ConversionWorker != nil && h.ParallelLocalAssist
+	localAvail := h.LocalAvailable()
+	localAssist := localAvail && h.ParallelLocalAssist
 
 	jobCtx, cancelJob := context.WithCancel(ctx)
 	defer cancelJob()
@@ -216,7 +228,7 @@ func (h *HybridWorker) RenderChaptersParallel(
 					mu.Unlock()
 					return
 				}
-				if IsRetryableRemoteError(err) {
+				if IsRetryableRemoteError(err) && localAvail {
 					log.Printf("[remote-worker] falling back to local worker for %s chapter %d: %v", slug, chIdx, err)
 					queue = append([]int{chIdx}, queue...)
 					remoteActive--
@@ -236,7 +248,7 @@ func (h *HybridWorker) RenderChaptersParallel(
 		}()
 	}
 
-	if h.ConversionWorker != nil {
+	if localAvail {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -326,7 +338,7 @@ func (h *HybridWorker) Render(ctx context.Context, slug string, only []int, onPr
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !IsRetryableRemoteError(err) {
+		if !IsRetryableRemoteError(err) || !h.LocalAvailable() {
 			return nil, err
 		}
 		log.Printf("[remote-worker] falling back to local worker for %s chapter %d: %v", slug, only[0], err)

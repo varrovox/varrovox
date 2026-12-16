@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .align import pair_and_align
 from .audiobook import import_audio
-from .book import BOOKS, Book
+from .book import BOOKS, Book, validate_slug
 from .convert import needs_conversion
 from .ctc import DEFAULT_CTC_MODEL
 from .device import format_exception
@@ -105,7 +105,8 @@ def _handle(req: dict, pool: ModelPool, send_progress, *, books_dir: Path | None
             emit=send_progress,
         )
 
-    book = Book.load(req["book"], books_dir=books_dir)
+    slug = validate_slug(str(req.get("book") or ""))
+    book = Book.load(slug, books_dir=books_dir)
     m = book.meta
 
     if cmd == "scan":

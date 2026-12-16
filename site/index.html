@@ -558,8 +558,9 @@ docker compose up --build
 
           <div class="code-panel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent" hidden>
             <p class="code-note">
-              Set <code>VARROVOX_WORKER_TOKEN</code> on your always-on server, then run the agent on a faster Mac or GPU
-              machine to pull rendering jobs when awake (<code>--ac-only</code> pauses on battery).
+              Set <code>VARROVOX_WORKER_TOKEN</code> on your always-on server (and expose port 8080 on your LAN/Tailscale
+              IP or HTTPS reverse proxy), then run the agent on a Mac or GPU machine with Python 3.12 (<code>uv</code>),
+              <code>ffmpeg</code>, and <code>espeak-ng</code> installed (<code>--ac-only</code> pauses on battery).
             </p>
             <div class="code-shell">
               <div class="code-bar">
@@ -581,8 +582,9 @@ uv run varrovox agent \
 
           <div class="code-panel" id="panel-cli" role="tabpanel" aria-labelledby="tab-cli" hidden>
             <p class="code-note">
-              Create a revocable <code>read</code> or <code>write</code> API token in
-              <strong>Manage &rarr; API tokens</strong>, then manage your library from your terminal, scripts, or coding
+              Download <code>vv</code> from <a href="https://github.com/varrovox/varrovox/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>
+              (or run <code>make install-cli</code> from a source checkout), create a revocable <code>read</code> or <code>write</code> API token in
+              <strong>Manage &rarr; API tokens</strong>, and manage your library from your terminal, scripts, or coding
               agents.
             </p>
             <div class="code-shell">
@@ -596,8 +598,7 @@ uv run varrovox agent \
                   <span>Copy</span>
                 </button>
               </div>
-              <pre class="code-pre"><code id="code-cli">make install-cli
-vv config init --profile home --url https://books.example.com --token-stdin
+              <pre class="code-pre"><code id="code-cli">vv config init --profile home --url https://books.example.com --token-stdin
 vv books list --needs-audio --fields slug,title,author
 vv audio prep some-book --wait
 vv audio render some-book --only 1 --priority --wait</code></pre>
@@ -641,7 +642,7 @@ vv audio render some-book --only 1 --priority --wait</code></pre>
             </svg>
             <span>Varrovox</span>
           </span>
-          <p class="footer-note">GNU AGPL-3.0 &middot; Personal and household self-hosting &middot; DRM-free files only</p>
+          <p class="footer-note">Copyright &copy; 2026 Varrovox contributors &middot; GNU AGPL-3.0 &middot; DRM-free files only</p>
         </div>
 
         <nav class="footer-links" aria-label="Footer">
@@ -650,6 +651,7 @@ vv audio render some-book --only 1 --priority --wait</code></pre>
           <a href="https://github.com/varrovox/varrovox/blob/main/DESIGN.md" target="_blank" rel="noopener noreferrer">Design system</a>
           <a href="https://github.com/varrovox/varrovox/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
           <a href="https://github.com/varrovox/varrovox/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
+          <a href="https://github.com/varrovox/varrovox/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">Notices</a>
         </nav>
       </div>
     </footer>

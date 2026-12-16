@@ -128,7 +128,7 @@
     <div data-invalid={authorInvalid ? 'true' : undefined}>
       <Field
         label="Author"
-        placeholder="e.g. Will Wight"
+        placeholder="e.g. Jane Austen"
         required
         autofocus
         readonly={submitting}

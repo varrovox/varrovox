@@ -157,6 +157,10 @@ func TestProviderPrecedenceAndLocalWorkerPrep(t *testing.T) {
 	if got := (&Service{}).Provider(); got != "" {
 		t.Fatalf("expected disabled when no worker and no API key, got %q", got)
 	}
+	missingPy := worker.NewHybridWorker(worker.NewLocalWorker("nonexistent-varrovox-python-bin", "", "", "", "", 0), nil)
+	if got := (&Service{Worker: missingPy}).Provider(); got != "" {
+		t.Fatalf("expected HybridWorker wrapping unavailable LocalWorker to disable local prep, got %q", got)
+	}
 	if got := (&Service{LLM: LLMConfig{Provider: "off", APIKey: "sk-x"}, Worker: w}).Provider(); got != "" {
 		t.Fatalf("expected off to disable prep, got %q", got)
 	}

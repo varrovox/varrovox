@@ -23,10 +23,14 @@ import (
 // Also supports header-based auth (x-auth-key = sync_token or md5(sync_token)) on /kosync/...
 func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, bool) {
 	w.Header().Set("Cache-Control", "private, no-store")
+	if !s.checkAuthRateLimit(w, r) {
+		return auth.User{}, false
+	}
 	if tok := strings.TrimSpace(r.PathValue("token")); tok != "" {
 		if u, ok := s.authBySyncToken(tok); ok {
 			return u, true
 		}
+		s.recordAuthFailure(r)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
 		return auth.User{}, false
 	}
@@ -35,6 +39,7 @@ func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, 
 	// KOReader sends x-auth-key = md5(password); accept either raw sync_token or md5(sync_token).
 	authKey := strings.TrimSpace(r.Header.Get("x-auth-key"))
 	if authKey == "" {
+		s.recordAuthFailure(r)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
 		return auth.User{}, false
 	}
@@ -54,6 +59,7 @@ func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, 
 			}
 		}
 	}
+	s.recordAuthFailure(r)
 	writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
 	return auth.User{}, false
 }

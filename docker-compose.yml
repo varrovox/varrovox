@@ -52,6 +52,10 @@ services:
       # Or use a host bind mount instead (ensure ownership matches the container user, e.g. `chown -R 1000:1000 data`,
       # or set `user: "${UID:-1000}:${GID:-1000}"` above):
       # - ./data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
 
   # Ultra-lean Go-only profile (~25-40 MB RAM; includes ffmpeg/ffprobe for external
@@ -75,6 +79,10 @@ services:
       # VARROVOX_WORKER_TOKEN: ""
     volumes:
       - varrovox_data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
 
 volumes:

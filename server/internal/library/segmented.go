@@ -143,13 +143,21 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 	}
 
 	const (
+		maxSegmentedEntries          = 10_000    // matches Python MAX_ZIP_ENTRIES
 		maxSegmentedEntryBytes int64 = 64 << 20  // 64 MiB single EPUB member cap
 		maxSegmentedTotalBytes int64 = 512 << 20 // 512 MiB cumulative archive cap
 	)
+	if len(srcZip.File) > maxSegmentedEntries {
+		return "", fmt.Errorf("epub exceeds maximum entry count (%d > %d)", len(srcZip.File), maxSegmentedEntries)
+	}
 	var totalWritten int64
 
 	for _, f := range srcZip.File {
 		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") {
+			continue
+		}
+		normName := path.Clean(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/"))
+		if normName == "." || normName == ".." || strings.HasPrefix(normName, "../") {
 			continue
 		}
 		hdr := &zip.FileHeader{
@@ -163,7 +171,11 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if replPath, ok := replacements[f.Name]; ok {
+		replPath, ok := replacements[f.Name]
+		if !ok {
+			replPath, ok = replacements[normName]
+		}
+		if ok {
 			raw, err := os.ReadFile(replPath)
 			if err != nil {
 				return "", err

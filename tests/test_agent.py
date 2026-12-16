@@ -624,6 +624,19 @@ class TestHybridM4BPackaging(unittest.TestCase):
         with self.assertRaises(BundleSecurityError):
             client.claim("worker", ["render"], wait_sec=1)
 
+    def test_loopback_host_and_cli_token_warning(self):
+        self.assertTrue(agent_mod._is_loopback_host("localhost"))
+        self.assertTrue(agent_mod._is_loopback_host("127.0.0.1"))
+        self.assertTrue(agent_mod._is_loopback_host("::1"))
+        self.assertFalse(agent_mod._is_loopback_host("books.example.com"))
+        self.assertFalse(agent_mod._is_loopback_host("192.168.1.50"))
+
+        buf = io.StringIO()
+        with mock.patch("sys.stderr", buf):
+            tok = agent_mod.resolve_agent_token("secret-cli-tok", None)
+        self.assertEqual(tok, "secret-cli-tok")
+        self.assertIn("--token-file", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

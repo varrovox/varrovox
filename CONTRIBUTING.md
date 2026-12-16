@@ -18,7 +18,7 @@ make build
 Run the Go API and Vite dev server side-by-side during frontend development:
 
 ```bash
-make dev-server   # terminal 1 (binds :8080 with VARROVOX_DEV_ORIGIN=http://localhost:5173)
+make dev-server   # terminal 1 (binds 127.0.0.1:8080 with VARROVOX_DEV_ORIGIN=http://localhost:5173)
 make dev-web      # terminal 2 (http://localhost:5173)
 ```
 

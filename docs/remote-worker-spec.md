@@ -53,7 +53,7 @@ Existing codebase seams that make this clean and small:
 
 ### Network Deployment Choices (No Code Change Between Them)
 1. **LAN / Tailscale direct (recommended when the worker is on LAN or Tailscale):** Point `varrovox agent` directly at `http://<server-lan-or-tailscale-ip>:8080` (requires publishing or proxying port 8080 on the LAN/Tailscale interface, keeping `/worker/*` off the public internet).
-2. **Via `https://books.example.com` (works anywhere):** Add `/worker/*` to a Cloudflare Access bypass policy (or pair with a Cloudflare Service Token), relying on a 32+ byte random `VARROVOX_WORKER_TOKEN` stored in your server `.env` (`chmod 600`).
+2. **Via `https://books.example.com` (works anywhere):** Add `/worker/*` to a Cloudflare Access bypass policy, relying on a 32+ byte random `VARROVOX_WORKER_TOKEN` stored in your server `.env` (`chmod 600`).
 
 ---
 

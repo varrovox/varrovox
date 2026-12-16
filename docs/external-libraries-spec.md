@@ -84,7 +84,7 @@ Example Docker Compose drop-in (`docker-compose.yml`):
 volumes:
   - /path/to/books:/media/books:ro
   - /path/to/audiobooks:/media/audiobooks:rw   # or :ro if using a separate export folder
-  - varrovox_data:/data                        # or ./data:/data (run `mkdir -p data` first on Linux)
+  - varrovox_data:/data                        # or ./data:/data (on Linux: `mkdir -p data && chown -R 1000:1000 data`, or set `user:` in Compose)
 environment:
   VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
   VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"

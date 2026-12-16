@@ -89,7 +89,7 @@
     <Field
       label="Series"
       list={listId}
-      placeholder="e.g. Cradle"
+      placeholder="e.g. Sherlock Holmes"
       required
       autofocus
       readonly={submitting}

@@ -66,7 +66,7 @@ func TestSearchMetadataAndAudnexusEnrichment(t *testing.T) {
 					"copyright": 2006,
 					"isbn": "9781782514602",
 					"image": "https://m.media-amazon.com/images/I/ExampleCover01.jpg",
-					"summary": "<p>It is the 31st millennium.</p><p>Warmaster Horus rises.</p>",
+					"summary": "<p>Chapter one opens at dawn.</p><p>The expedition departs for Marathon.</p>",
 					"seriesPrimary": {"name": "The Horus Heresy", "position": "1"}
 				}`), nil
 			case strings.Contains(r.URL.Host, "itunes.apple.com"):
@@ -113,7 +113,7 @@ func TestSearchMetadataAndAudnexusEnrichment(t *testing.T) {
 	if enriched.Year != 2006 || enriched.ISBN != "9781782514602" {
 		t.Fatalf("expected copyright 2006 and ISBN from Audnexus, got year=%d isbn=%q", enriched.Year, enriched.ISBN)
 	}
-	if strings.Contains(enriched.Description, "<p>") || !strings.Contains(enriched.Description, "Warmaster Horus rises.") {
+	if strings.Contains(enriched.Description, "<p>") || !strings.Contains(enriched.Description, "The expedition departs for Marathon.") {
 		t.Fatalf("expected clean stripped summary, got %q", enriched.Description)
 	}
 }

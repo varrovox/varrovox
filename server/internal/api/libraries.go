@@ -24,6 +24,46 @@ func isValidLibraryKind(kind string) bool {
 	return kind == "ebooks" || kind == "audiobooks" || kind == "mixed"
 }
 
+func resolveCleanDir(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if res, err := filepath.EvalSymlinks(p); err == nil {
+		return res
+	}
+	return filepath.Clean(p)
+}
+
+func (s *Server) validateLibraryRootTarget(cleanPath string) error {
+	if cleanPath == filepath.Dir(cleanPath) {
+		return fmt.Errorf("filesystem root %s cannot be registered as a library root", cleanPath)
+	}
+	for _, internal := range []struct {
+		label string
+		dir   string
+	}{
+		{"books directory", s.Cfg.BooksDir},
+		{"cache directory", s.Cfg.CacheDir},
+		{"lexicons directory", s.Cfg.LexiconsDir},
+	} {
+		resolved := resolveCleanDir(internal.dir)
+		if resolved != "" && fsutil.PathsOverlap(resolved, cleanPath) {
+			return fmt.Errorf("library path %s overlaps Varrovox %s (%s)", cleanPath, internal.label, resolved)
+		}
+	}
+	if s.Cfg.DBPath != "" {
+		dbDir := resolveCleanDir(filepath.Dir(s.Cfg.DBPath))
+		if dbDir != "" && fsutil.PathAtOrInsideDir(cleanPath, dbDir) {
+			return fmt.Errorf("library path %s contains Varrovox database directory (%s)", cleanPath, dbDir)
+		}
+	}
+	return nil
+}
+
 func (s *Server) isConfinedToMediaRoot(targetPath string) (string, error) {
 	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
@@ -136,6 +176,10 @@ func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	cleanPath, err := s.isConfinedToMediaRoot(req.Path)
 	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.validateLibraryRootTarget(cleanPath); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}

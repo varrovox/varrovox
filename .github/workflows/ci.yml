@@ -60,8 +60,8 @@ jobs:
         run: |
           uv venv .venv --python 3.12
           TORCH_VER=$(uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header | sed -n 's/^torch==\([^ ;]*\).*/\1/p' | head -n 1)
-          uv pip install --python .venv/bin/python --no-deps --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VER}" \
-            || uv pip install --python .venv/bin/python --no-deps --index-url https://download.pytorch.org/whl/cpu torch
+          test -n "${TORCH_VER}"
+          uv pip install --python .venv/bin/python --no-deps --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VER}"
           uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header \
             | grep -vE '^(torch|triton|nvidia-|cuda-)' > /tmp/ci-requirements.txt
           uv pip install --python .venv/bin/python --no-deps -r /tmp/ci-requirements.txt

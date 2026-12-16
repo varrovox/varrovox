@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import gzip
 import io
+import ipaddress
 import json
 import os
 import posixpath
@@ -379,6 +380,18 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _SAFE_URL_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    h = hostname.strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
 
 
 def _is_within_dir(root: Path, target: Path) -> bool:
@@ -851,6 +864,12 @@ def run_agent(
 
     pool = ModelPool(device=device)
     client = AgentClient(url, token, wid)
+    parsed_url = urllib.parse.urlparse(client.base_url)
+    if parsed_url.scheme == "http" and not _is_loopback_host(parsed_url.hostname):
+        _log(
+            "WARNING: sending bearer token over plaintext http:// to a non-loopback host; "
+            "prefer https:// or an encrypted LAN/Tailscale tunnel"
+        )
     stop_event = threading.Event()
 
     def _on_signal(signum, _frame):
@@ -931,6 +950,10 @@ def run_agent(
 
 def resolve_agent_token(cli_token: str | None, token_file: str | None) -> str:
     if cli_token:
+        _log(
+            "WARNING: passing --token on the command line exposes the secret in process "
+            "listings and shell history; prefer --token-file or VARROVOX_WORKER_TOKEN"
+        )
         return cli_token.strip()
     if token_file:
         return Path(token_file).expanduser().read_text(encoding="utf-8").strip()

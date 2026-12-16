@@ -120,7 +120,7 @@
       {:else}
         <h2 class="empty-title">No collections yet</h2>
         <p class="empty-copy">
-          Group books and entire series into universes (like Warhammer 40,000), catalogs, or personal reading lists.
+          Group books and entire series into universes, catalogs, or personal reading lists (like Classical History or Summer Reads).
         </p>
         {#if canCreate}
           <Button variant="primary" icon="plus" onclick={() => (newCollectionOpen = true)}>

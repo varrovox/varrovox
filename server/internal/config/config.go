@@ -81,7 +81,7 @@ func Load() Config {
 		}
 	}
 	cfg := Config{
-		Addr:               envOr("ADDR", ":8080"),
+		Addr:               envOr("ADDR", "127.0.0.1:8080"),
 		RootDir:            root,
 		BooksDir:           envOr("BOOKS_DIR", defaultBooksDir),
 		LexiconsDir:        envOr("LEXICONS_DIR", defaultLexiconsDir),

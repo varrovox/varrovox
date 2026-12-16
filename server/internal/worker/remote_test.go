@@ -859,3 +859,82 @@ func TestHybridWorkerRenderChaptersParallelAndFallback(t *testing.T) {
 	}
 }
 
+type unavailableLocalWorker struct {
+	stubLocalWorker
+}
+
+func (u *unavailableLocalWorker) LocalAvailable() bool { return false }
+
+func TestHybridWorkerSkipsLocalAssistWhenLocalPythonUnavailable(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	_ = os.MkdirAll(lexDir, 0o755)
+	bookDir := filepath.Join(booksDir, "lean-book")
+	_ = os.MkdirAll(filepath.Join(bookDir, "script"), 0o755)
+	_ = os.MkdirAll(filepath.Join(bookDir, "out", "audio"), 0o755)
+
+	var tomlBuf strings.Builder
+	tomlBuf.WriteString("title = \"Lean Book\"\nauthor = \"A\"\nvoice = \"bm_lewis\"\nlang = \"b\"\nspeed = 1.0\n")
+	chapters := make([]int, 0, 5)
+	for i := 1; i <= 5; i++ {
+		fname := fmt.Sprintf("%02d-ch.md", i)
+		fmt.Fprintf(&tomlBuf, "[[chapters]]\ntitle = \"Chapter %d\"\nfile = %q\n", i, fname)
+		_ = os.WriteFile(filepath.Join(bookDir, "script", fname), []byte(strings.Repeat("[p001-s0001] Hello world.\n", 20)), 0o644)
+		chapters = append(chapters, i)
+	}
+	_ = os.WriteFile(filepath.Join(bookDir, "book.toml"), []byte(tomlBuf.String()), 0o644)
+
+	broker := NewRemoteBroker(booksDir, lexDir, 2*time.Second)
+	defer broker.Close()
+	local := &unavailableLocalWorker{
+		stubLocalWorker: stubLocalWorker{renderErr: errors.New("python3: executable file not found in $PATH")},
+	}
+	hw := NewHybridWorker(local, broker)
+	if hw.LocalAvailable() {
+		t.Fatal("expected HybridWorker.LocalAvailable() == false when wrapped local worker is unavailable")
+	}
+
+	remoteCtx, cancelRemote := context.WithCancel(context.Background())
+	remoteDone := make(chan struct{})
+	go func() {
+		defer close(remoteDone)
+		for {
+			lease, err := broker.Claim(remoteCtx, ClaimRequest{
+				WorkerID:     "remote-only",
+				Name:         "Remote GPU",
+				Capabilities: []string{"render"},
+				WaitSec:      5,
+			})
+			if err != nil {
+				return
+			}
+			if lease == nil {
+				continue
+			}
+			tmpM4A := filepath.Join(bookDir, "out", "audio", fmt.Sprintf(".tmp-%d.m4a", lease.Chapter))
+			_ = os.WriteFile(tmpM4A, []byte("M4A"), 0o644)
+			_ = broker.CommitResult(lease.LeaseID, "remote-only", tmpM4A, ChapterUploadMeta{DurationMS: 1000})
+		}
+	}()
+	waitForWaiterCount(t, broker, 1)
+
+	preempted, _, err := hw.RenderChaptersParallel(context.Background(), "lean-book", chapters, nil, nil)
+	cancelRemote()
+	<-remoteDone
+
+	if err != nil {
+		t.Fatalf("expected all chapters to render via remote worker without local assist error, got: %v", err)
+	}
+	if preempted {
+		t.Fatal("expected preempted=false")
+	}
+	local.mu.Lock()
+	calls := local.renderCalls
+	local.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 local render calls when LocalAvailable()==false, got %d", calls)
+	}
+}
+
+

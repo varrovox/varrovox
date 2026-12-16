@@ -20,14 +20,19 @@ func (s *Server) requireWorkerAuth(w http.ResponseWriter, r *http.Request) bool 
 		http.NotFound(w, r)
 		return false
 	}
+	if !s.checkAuthRateLimit(w, r) {
+		return false
+	}
 	authz := r.Header.Get("Authorization")
 	const prefix = "Bearer "
 	if !strings.HasPrefix(authz, prefix) {
+		s.recordAuthFailure(r)
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("missing bearer token"))
 		return false
 	}
 	got := authz[len(prefix):]
 	if subtle.ConstantTimeCompare([]byte(got), []byte(s.Cfg.WorkerToken)) != 1 {
+		s.recordAuthFailure(r)
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("invalid bearer token"))
 		return false
 	}

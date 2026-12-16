@@ -84,7 +84,7 @@
   <form class="org-form" bind:this={formEl} onsubmit={handleSubmit} novalidate>
     <Field
       label="Collection name"
-      placeholder="e.g. Warhammer 40,000, Summer Reads"
+      placeholder="e.g. Classical History, Summer Reads"
       required
       autofocus
       bind:value={name}

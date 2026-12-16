@@ -3,6 +3,13 @@
 <!--
   Varrovox macOS LaunchAgent template (LAN / Tailscale direct).
 
+  Prerequisites on your Mac:
+    - Install ffmpeg, espeak-ng, and uv (e.g. `brew install ffmpeg espeak-ng uv`)
+    - Clone varrovox and prepare .venv:
+        uv sync
+        uv run python -m spacy download en_core_web_sm
+        uv pip install mlx mlx-audio   # optional, enables ~65x RT Metal MLX Kokoro on Apple Silicon
+
   Setup on your Mac:
     1. Store your shared VARROVOX_WORKER_TOKEN in a chmod-600 file:
          mkdir -p ~/.config/varrovox

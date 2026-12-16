@@ -64,6 +64,7 @@ type Server struct {
 	bgCtx             context.Context
 	bgCancel          context.CancelFunc
 	bgWg              sync.WaitGroup
+	authLimiter       *authFailureLimiter
 }
 
 var (
@@ -135,6 +136,7 @@ func New(cfg config.Config, database *db.DB, lib *library.Service, w worker.Conv
 		inflightGutenberg: map[int]bool{},
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
+		authLimiter:       newAuthFailureLimiter(),
 	}
 	if jm != nil {
 		jm.MetadataEnricher = func(ctx context.Context, params map[string]any, updateProgress func(int, string)) (any, error) {
@@ -234,8 +236,15 @@ func (s *Server) Handler() http.Handler {
 		// Static SPA assets (/, manifest, icons, JS/CSS) stay accessible so iOS PWA icon/manifest
 		// fetches (which omit cookies) always succeed while Cloudflare Access gates the domain.
 		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" {
+			hasBearer := strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+			if hasBearer && !s.checkAuthRateLimit(w, r) {
+				return
+			}
 			user, err := s.Auth.Authenticate(r)
 			if err != nil {
+				if hasBearer {
+					s.recordAuthFailure(r)
+				}
 				writeErr(w, http.StatusUnauthorized, err)
 				return
 			}

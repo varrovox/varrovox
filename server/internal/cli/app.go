@@ -167,6 +167,7 @@ Commands:
   requests      List, create, update, and delete household book requests
   users         Manage household users and shelf visibility
   api           Make an authenticated raw HTTP request to any server endpoint
+  version       Print vv version and exit
 
 Global flags (accepted anywhere before '--'):
   --profile <name>           Config profile to use (env: VARROVOX_PROFILE)
@@ -179,6 +180,7 @@ Global flags (accepted anywhere before '--'):
   --fields <a,b,c>           Project top-level JSON fields on output objects/arrays
   --dry-run                  Preview mutations without modifying the server
   -q, --quiet                Suppress progress logs on stderr
+  -V, --version              Print vv version and exit
   -h, --help                 Show help for a command
 
 Run 'vv <command> --help' for subcommand details.

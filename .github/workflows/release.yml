@@ -47,8 +47,13 @@ jobs:
               -C "${stage}" varrovox-server vv lexicons LICENSE THIRD_PARTY_NOTICES.md README.md
             rm -rf "${stage}"
           done
-          (cd server && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o "../release-dist/vv-${GITHUB_REF_NAME}-windows-amd64.exe" ./cmd/vv)
-          (cd release-dist && sha256sum *.tar.gz *.exe > SHA256SUMS.txt)
+          win_stage="release-dist/stage-windows-amd64"
+          mkdir -p "${win_stage}"
+          (cd server && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o "../${win_stage}/vv.exe" ./cmd/vv)
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md "${win_stage}/"
+          (cd "${win_stage}" && python3 -m zipfile -c "../vv-${GITHUB_REF_NAME}-windows-amd64.zip" vv.exe LICENSE THIRD_PARTY_NOTICES.md README.md)
+          rm -rf "${win_stage}"
+          (cd release-dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           generate_release_notes: true
@@ -81,14 +86,6 @@ jobs:
               type=semver,pattern={{version}}-lean
               type=semver,pattern={{major}}.{{minor}}-lean
               type=raw,value=lean,enable={{!is_prerelease}}
-          - name: local-worker-xpu
-            target: local-worker-xpu
-            platforms: linux/amd64
-            description: "Varrovox with Intel Arc XPU runtime (includes third-party Intel runtime wheels; see THIRD_PARTY_NOTICES.md)"
-            tags: |
-              type=semver,pattern={{version}}-xpu
-              type=semver,pattern={{major}}.{{minor}}-xpu
-              type=raw,value=xpu,enable={{!is_prerelease}}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -105,6 +102,8 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: ${{ matrix.tags }}
           labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://varrovox.com
             org.opencontainers.image.licenses=AGPL-3.0-only
             org.opencontainers.image.description=${{ matrix.description }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
