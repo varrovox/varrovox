@@ -156,13 +156,18 @@
   $effect(() => {
     void backTick;
     if (!open || !manageBackLayer) return;
-    return pushBackLayer(() => {
+    const release = pushBackLayer(() => {
       if (!canDismiss) {
         backTick++;
         return;
       }
       open = false;
     });
+    // Release after the current flush. When this dialog hands off to another one in the same
+    // flush (Manage → Activity), the successor pushes its layer first, so release leaves this
+    // entry orphaned for backStack to skip instead of queueing a history.back() that would
+    // pop the successor and close it the moment it opens.
+    return () => queueMicrotask(() => release());
   });
 
   $effect(() => {
