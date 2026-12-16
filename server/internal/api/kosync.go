@@ -123,8 +123,9 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 		pct = 1
 	}
 	chapterFile, posMS := db.PercentageToChapterPos(book, pct)
+	extProgress := textnorm.TruncateRunes(req.Progress, 4096)
 	sentenceID := ""
-	if xpChapter, xpSegID, xpPosMS, ok := s.Lib.KoSyncXPointerToProgress(book.Slug, req.Progress); ok {
+	if xpChapter, xpSegID, xpPosMS, ok := s.Lib.KoSyncXPointerToProgress(book.Slug, extProgress); ok {
 		if xpChapter != "" {
 			chapterFile = xpChapter
 			posMS = xpPosMS
@@ -135,7 +136,6 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 	if dev == "" {
 		dev = "KOReader"
 	}
-	extProgress := textnorm.TruncateRunes(req.Progress, 4096)
 	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	if req.Timestamp > 0 {
 		updatedAt = time.Unix(req.Timestamp, 0).UTC().Format(time.RFC3339Nano)

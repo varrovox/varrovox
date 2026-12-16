@@ -13,6 +13,7 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -177,7 +178,7 @@ func parseOPFBytes(opfBytes []byte, opfBase string) (*EPUBMeta, error) {
 				}
 			case "group-position":
 				if meta.SeriesIndex == 0 {
-					if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil && f > 0 {
+					if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f < 100000 {
 						meta.SeriesIndex = f
 					}
 				}
@@ -242,7 +243,7 @@ func parseOPFBytes(opfBytes []byte, opfBase string) (*EPUBMeta, error) {
 						}
 					case "calibre:series_index":
 						if contentAttr != "" {
-							if f, err := strconv.ParseFloat(contentAttr, 64); err == nil && f > 0 {
+							if f, err := strconv.ParseFloat(contentAttr, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f < 100000 {
 								meta.SeriesIndex = f
 							}
 						}

@@ -277,7 +277,7 @@
   {/if}
 
   <footer class="qs-sheet-about">
-    <span class="qs-sheet-about-copy">Varrovox · © 2026 Varrovox contributors · No warranty</span>
+    <span class="qs-sheet-about-copy">Varrovox · © 2026 Varrovox contributors · Free software under GNU AGPL-3.0 (no warranty)</span>
     <span class="qs-sheet-about-links">
       <a
         class="qs-sheet-about-link"

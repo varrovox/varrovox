@@ -463,6 +463,11 @@ class AgentClient:
                 body_text = exc.read(4096).decode("utf-8", errors="replace").strip()
             except Exception:
                 pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             raise AgentHTTPError(exc.code, body_text or str(exc.reason)) from exc
 
     def claim(self, name: str, capabilities: list[str], wait_sec: int = 25) -> dict | None:

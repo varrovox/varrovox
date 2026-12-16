@@ -988,31 +988,36 @@ class OfflineManager {
 
   async refreshOfflineChapter(slug: string, chapterIndex: number): Promise<boolean> {
     if (!this.supported || !this.savedBooks[slug]) return false;
+    const ownerUserId = this.currentUserId;
     try {
       const rec = await idbGetBook(slug);
-      if (!rec) return false;
+      if (!rec || this.currentUserId !== ownerUserId) return false;
       const [detail, alignment] = await Promise.all([api.getBook(slug), api.getAlignment(slug)]);
+      if (this.currentUserId !== ownerUserId) return false;
       const alignCh = alignment.chapters.find((c) => c.index === chapterIndex);
       if (!alignCh?.audio) return false;
       const fname = alignCh.audio.split('/').pop() || '';
       if (!fname) return false;
 
-      const res = await fetch(buildAudioStreamUrl(slug, fname, Date.now(), false), {
+      const uniqueAudio = collectUniqueAudioFiles(alignment);
+      const audioItem = uniqueAudio.find((it) => it.fname === fname);
+      const res = await fetch(buildAudioStreamUrl(slug, fname, Date.now(), audioItem?.compatAAC ?? false), {
         cache: 'no-store',
       });
-      if (!res.ok) return false;
+      if (!res.ok || this.currentUserId !== ownerUserId) return false;
 
       // Apply onto the row as stored now, not the copy read before the fetch above: the
       // reader may have saved progress or notes in the meantime.
       const entry = await this.storeAudioBlob(slug, fname, res);
+      if (this.currentUserId !== ownerUserId) return false;
       const saved = await idbUpdateBook(slug, (cur) => {
-        if (!cur) return null;
+        if (!cur || normalizeOfflineUserId(cur.user_id) !== ownerUserId) return null;
         const next: OfflineBookRecord = {
           ...cur,
           detail: { ...detail, progress: newerProgress(cur.detail.progress, detail.progress) },
           alignment,
           audio_files: { ...cur.audio_files, [fname]: entry },
-          expected_audio_count: collectUniqueAudioFiles(alignment).length,
+          expected_audio_count: uniqueAudio.length,
           rendered_chapters_at_save: detail.summary.rendered_chapters,
           total_duration_ms_at_save: detail.summary.total_duration_ms,
           voice_at_save: detail.summary.voice,
@@ -1029,7 +1034,7 @@ class OfflineManager {
         next.total_bytes = computeTotalBytes(next);
         return next;
       });
-      if (!saved) return false;
+      if (!saved || this.currentUserId !== ownerUserId) return false;
       this.updateSavedEntry(saved);
       await this.refreshStorageStats();
       return true;

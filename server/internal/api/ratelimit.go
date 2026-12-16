@@ -109,17 +109,19 @@ func pruneTimestamps(ts []time.Time, cutoff time.Time) []time.Time {
 func (s *Server) clientRateLimitKey(r *http.Request) string {
 	// Only inspect proxy-forwarded client IP headers when the direct TCP peer is trusted.
 	if s.Auth != nil && s.Auth.PeerTrusted(r.RemoteAddr) {
-		// Only trust CF-Connecting-IP when running behind Cloudflare Access; generic reverse proxies
-		// (nginx, Caddy, Traefik, Tailscale) forward client-supplied CF-Connecting-IP headers untouched.
+		// Only trust CF-Connecting-IP when running behind Cloudflare Access and a single header line is present;
+		// generic reverse proxies (nginx, Caddy, Traefik, Tailscale) forward client-supplied CF-Connecting-IP untouched.
 		if s.Auth.Mode == "cloudflare" {
-			if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
-				if addr, err := netip.ParseAddr(cfIP); err == nil {
-					return addr.Unmap().String()
+			if cfVals := r.Header.Values("CF-Connecting-IP"); len(cfVals) == 1 {
+				if cfIP := strings.TrimSpace(cfVals[0]); cfIP != "" {
+					if addr, err := netip.ParseAddr(cfIP); err == nil {
+						return addr.Unmap().String()
+					}
 				}
 			}
 		}
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			parts := strings.Split(xff, ",")
+		if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+			parts := strings.Split(strings.Join(xffVals, ","), ",")
 			for i := len(parts) - 1; i >= 0; i-- {
 				cand := strings.TrimSpace(parts[i])
 				addr, err := netip.ParseAddr(cand)

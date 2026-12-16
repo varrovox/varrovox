@@ -809,7 +809,97 @@ func (s *Server) filterVisibleSeriesIDs(user auth.User, ids []string) []string {
 	return out
 }
 
-const maxPrivateCollectionsPerUser = 200
+const (
+	maxPrivateCollectionsPerUser = 200
+	maxCollectionBodyBytes       = 256 << 10
+	maxCollectionRequestBooks    = 500
+	maxCollectionRequestSeries   = 100
+)
+
+func dedupStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func (s *Server) resolveCollectionBookSlugs(user auth.User, rawSlugs []string) []string {
+	deduped := dedupStrings(rawSlugs)
+	if len(deduped) == 0 {
+		return nil
+	}
+	if user.IsAdmin {
+		out := make([]string, 0, len(deduped))
+		for _, bs := range deduped {
+			if fsutil.ValidateSlug(bs) == nil {
+				out = append(out, bs)
+			}
+		}
+		return out
+	}
+	visible, err := s.visibleBooksForUser(user)
+	if err != nil || len(visible) == 0 {
+		return nil
+	}
+	visSet := make(map[string]struct{}, len(visible))
+	for _, b := range visible {
+		visSet[b.Slug] = struct{}{}
+	}
+	out := make([]string, 0, len(deduped))
+	for _, bs := range deduped {
+		if _, ok := visSet[bs]; ok {
+			out = append(out, bs)
+		}
+	}
+	return out
+}
+
+func (s *Server) resolveCollectionSeriesIDs(refs []string, allowID bool) []string {
+	deduped := dedupStrings(refs)
+	if len(deduped) == 0 {
+		return nil
+	}
+	allSeries, err := s.DB.ListSeries()
+	if err != nil || len(allSeries) == 0 {
+		return nil
+	}
+	bySlug := make(map[string]string, len(allSeries))
+	byID := make(map[string]string, len(allSeries))
+	for _, sr := range allSeries {
+		bySlug[sr.Slug] = sr.ID
+		byID[sr.ID] = sr.ID
+	}
+	seen := make(map[string]struct{}, len(deduped))
+	out := make([]string, 0, len(deduped))
+	for _, ref := range deduped {
+		id := bySlug[ref]
+		if id == "" && allowID {
+			id = byID[ref]
+		}
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
 
 func (s *Server) publishCollectionUpdated(ownerUserID string) {
 	if s.Hub == nil {
@@ -824,6 +914,7 @@ func (s *Server) publishCollectionUpdated(ownerUserID string) {
 
 func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, maxCollectionBodyBytes)
 	var req struct {
 		Name            string   `json:"name"`
 		Description     string   `json:"description"`
@@ -835,6 +926,14 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if len(req.BookSlugs) > maxCollectionRequestBooks {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("too many books in request (max %d)", maxCollectionRequestBooks))
+		return
+	}
+	if len(req.SeriesSlugs) > maxCollectionRequestSeries {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("too many series in request (max %d)", maxCollectionRequestSeries))
 		return
 	}
 	ownerID := user.ID
@@ -852,19 +951,8 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	var seriesIDs []string
-	for _, ss := range req.SeriesSlugs {
-		if sr, _ := s.DB.GetSeriesBySlug(ss); sr != nil {
-			seriesIDs = append(seriesIDs, sr.ID)
-		}
-	}
-	seriesIDs = s.filterVisibleSeriesIDs(user, seriesIDs)
-	validBooks := make([]string, 0, len(req.BookSlugs))
-	for _, bs := range req.BookSlugs {
-		if s.canAccessSlug(user, bs) {
-			validBooks = append(validBooks, bs)
-		}
-	}
+	seriesIDs := s.filterVisibleSeriesIDs(user, s.resolveCollectionSeriesIDs(req.SeriesSlugs, false))
+	validBooks := s.resolveCollectionBookSlugs(user, req.BookSlugs)
 	if len(validBooks) > 0 || len(seriesIDs) > 0 {
 		if err := s.DB.AddCollectionItems(col.ID, validBooks, seriesIDs); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
@@ -962,6 +1050,7 @@ func (s *Server) handleModifyCollectionItems(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusForbidden, fmt.Errorf("not permitted to modify this collection"))
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxCollectionBodyBytes)
 	var req struct {
 		Books       []string `json:"books"`
 		Series      []string `json:"series"`       // series slugs or IDs
@@ -971,40 +1060,29 @@ func (s *Server) handleModifyCollectionItems(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	resolveSeriesIDs := func(refs []string) []string {
-		var ids []string
-		for _, ref := range refs {
-			ref = strings.TrimSpace(ref)
-			if ref == "" {
-				continue
-			}
-			if sr, _ := s.DB.GetSeriesBySlug(ref); sr != nil {
-				ids = append(ids, sr.ID)
-			} else if sr, _ := s.DB.GetSeriesByID(ref); sr != nil {
-				ids = append(ids, sr.ID)
-			}
-		}
-		return ids
+	if len(req.Books) > maxCollectionRequestBooks || len(req.RemoveBooks) > maxCollectionRequestBooks {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("too many books in request (max %d)", maxCollectionRequestBooks))
+		return
+	}
+	if len(req.Series) > maxCollectionRequestSeries {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("too many series in request (max %d)", maxCollectionRequestSeries))
+		return
 	}
 
 	if r.Method == http.MethodDelete {
-		if err := s.DB.RemoveCollectionItems(cur.ID, req.Books, resolveSeriesIDs(req.Series)); err != nil {
+		if err := s.DB.RemoveCollectionItems(cur.ID, dedupStrings(req.Books), s.resolveCollectionSeriesIDs(req.Series, true)); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 	} else {
-		allowedBooks := make([]string, 0, len(req.Books))
-		for _, bs := range req.Books {
-			if s.canAccessSlug(user, bs) {
-				allowedBooks = append(allowedBooks, bs)
-			}
-		}
-		if err := s.DB.AddCollectionItems(cur.ID, allowedBooks, s.filterVisibleSeriesIDs(user, resolveSeriesIDs(req.Series))); err != nil {
+		allowedBooks := s.resolveCollectionBookSlugs(user, req.Books)
+		seriesIDs := s.filterVisibleSeriesIDs(user, s.resolveCollectionSeriesIDs(req.Series, true))
+		if err := s.DB.AddCollectionItems(cur.ID, allowedBooks, seriesIDs); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		if len(req.RemoveBooks) > 0 {
-			if err := s.DB.RemoveCollectionItems(cur.ID, req.RemoveBooks, nil); err != nil {
+		if removeBooks := dedupStrings(req.RemoveBooks); len(removeBooks) > 0 {
+			if err := s.DB.RemoveCollectionItems(cur.ID, removeBooks, nil); err != nil {
 				writeErr(w, http.StatusInternalServerError, err)
 				return
 			}

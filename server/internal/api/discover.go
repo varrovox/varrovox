@@ -340,7 +340,7 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		Title:       title,
 		Author:      author,
 		Year:        year,
-		ISBN:        req.ISBN,
+		ISBN:        textnorm.TruncateRunes(strings.TrimSpace(req.ISBN), 32),
 		OLWorkID:    textnorm.ParseOLWorkID(req.OLWorkID),
 		GutenbergID: gtID,
 		CoverURL:    coverURL,

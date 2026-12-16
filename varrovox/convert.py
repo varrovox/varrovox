@@ -55,6 +55,7 @@ from .xmlutil import (
     build_nav_xhtml,
     clean_title,
     clean_xml_text,
+    inside_container,
     localname,
     parse_epub_toc_tree,
     parse_opf_metadata_bytes,

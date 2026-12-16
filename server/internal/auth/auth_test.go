@@ -268,3 +268,26 @@ func TestCFJWTUnknownKidCooldownPreventsAmplification(t *testing.T) {
 		t.Fatalf("expected second JWKS fetch after 31s cooldown, got %d", got)
 	}
 }
+
+func TestProxyAuthRejectsDuplicateOrCommaJoinedIdentityHeaders(t *testing.T) {
+	a := NewAuthenticator(config.Config{
+		AuthMode:        "proxy",
+		ProxyUserHeader: "Remote-User",
+		AdminUsers:      []string{"admin@example.com"},
+	}, nil)
+
+	reqMulti := httptest.NewRequest("GET", "/api/books", nil)
+	reqMulti.RemoteAddr = "127.0.0.1:44444"
+	reqMulti.Header.Add("Remote-User", "admin@example.com")
+	reqMulti.Header.Add("Remote-User", "reader@example.com")
+	if _, err := a.Authenticate(reqMulti); err == nil {
+		t.Fatal("expected Authenticate to reject duplicate proxy identity headers")
+	}
+
+	reqComma := httptest.NewRequest("GET", "/api/books", nil)
+	reqComma.RemoteAddr = "127.0.0.1:44444"
+	reqComma.Header.Set("Remote-User", "admin@example.com, reader@example.com")
+	if _, err := a.Authenticate(reqComma); err == nil {
+		t.Fatal("expected Authenticate to reject comma-joined proxy identity header")
+	}
+}

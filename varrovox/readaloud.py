@@ -433,7 +433,7 @@ def _upgrade_opf_for_overlays(
     updated_xhtmls: dict[str, bytes],
     svg_hrefs: set[str],
     smil_meta_by_spine_id: dict[str, tuple[str, str, int]],
-) -> tuple[bytes, str | None, bytes | None, set[str]]:
+) -> tuple[bytes, str | None, bytes | None, set[str], dict[str, str]]:
     """Upgrade `content.opf` to EPUB 3.0 with Media Overlay manifest entries and duration metadata."""
     opf_root = etree.fromstring(
         safe_zip_read(src_zip, opf_path, max_bytes=16 * 1024 * 1024),
@@ -580,7 +580,7 @@ def _write_readaloud_archive(
     if nav_zip_path:
         skip_from_orig.add(nav_zip_path)
 
-    from .segment import sanitize_svg
+    from .segment import sanitize_css_bytes, sanitize_svg
     from .xmlutil import MAX_ZIP_ENTRIES, inside_container
 
     skip_from_orig = {posixpath.normpath(p) for p in skip_from_orig}
@@ -626,6 +626,8 @@ def _write_readaloud_archive(
                     except (ValueError, etree.LxmlError):
                         # Fail closed: never copy raw unsanitized HTML/XHTML bytes into exported EPUB3.
                         continue
+                elif lower_name.endswith(".css") or mtype == "text/css":
+                    data = sanitize_css_bytes(data)
                 comp = zipfile.ZIP_STORED if info.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
                 dst_zip.writestr(norm, data, compress_type=comp)
 

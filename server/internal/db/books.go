@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"math"
 	"sort"
 	"strings"
 
@@ -34,6 +35,12 @@ func scanBookRow(sc rowScanner, extraDest ...any) (BookRow, error) {
 	dest = append(dest, extraDest...)
 	if err := sc.Scan(dest...); err != nil {
 		return BookRow{}, err
+	}
+	if math.IsNaN(b.SeriesIndex) || math.IsInf(b.SeriesIndex, 0) || b.SeriesIndex < 0 {
+		b.SeriesIndex = 0
+	}
+	if math.IsNaN(b.Speed) || math.IsInf(b.Speed, 0) || b.Speed < 0 {
+		b.Speed = 0
 	}
 	if b.AudioSource == "" {
 		b.AudioSource = "tts"
@@ -142,6 +149,12 @@ func (d *DB) DeleteBookData(slug string) error {
 }
 
 func (d *DB) UpsertBook(b BookRow) error {
+	if math.IsNaN(b.SeriesIndex) || math.IsInf(b.SeriesIndex, 0) || b.SeriesIndex < 0 {
+		b.SeriesIndex = 0
+	}
+	if math.IsNaN(b.Speed) || math.IsInf(b.Speed, 0) || b.Speed < 0 {
+		b.Speed = 0
+	}
 	if b.UpdatedAt == "" {
 		b.UpdatedAt = nowUTC()
 	}

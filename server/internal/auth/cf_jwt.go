@@ -55,46 +55,51 @@ func NewCFJWTVerifier(teamDomain, aud string, client *http.Client) *CFJWTVerifie
 }
 
 func (v *CFJWTVerifier) Verify(token string) (string, error) {
+	ident, _, err := v.VerifyWithExpiry(token)
+	return ident, err
+}
+
+func (v *CFJWTVerifier) VerifyWithExpiry(token string) (string, int64, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return "", errors.New("malformed JWT")
+		return "", 0, errors.New("malformed JWT")
 	}
 
 	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", fmt.Errorf("decode JWT header: %w", err)
+		return "", 0, fmt.Errorf("decode JWT header: %w", err)
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-		return "", fmt.Errorf("parse JWT header: %w", err)
+		return "", 0, fmt.Errorf("parse JWT header: %w", err)
 	}
 	if hdr.Alg != "RS256" {
-		return "", fmt.Errorf("unsupported JWT alg %q", hdr.Alg)
+		return "", 0, fmt.Errorf("unsupported JWT alg %q", hdr.Alg)
 	}
 	if hdr.Kid == "" {
-		return "", errors.New("missing JWT kid")
+		return "", 0, errors.New("missing JWT kid")
 	}
 
 	pub, err := v.getKey(hdr.Kid)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return "", fmt.Errorf("decode JWT signature: %w", err)
+		return "", 0, fmt.Errorf("decode JWT signature: %w", err)
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigBytes); err != nil {
-		return "", errors.New("JWT signature verification failed")
+		return "", 0, errors.New("JWT signature verification failed")
 	}
 
 	payBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", fmt.Errorf("decode JWT payload: %w", err)
+		return "", 0, fmt.Errorf("decode JWT payload: %w", err)
 	}
 	var claims struct {
 		Aud        any    `json:"aud"`
@@ -106,28 +111,28 @@ func (v *CFJWTVerifier) Verify(token string) (string, error) {
 		CommonName string `json:"common_name"`
 	}
 	if err := json.Unmarshal(payBytes, &claims); err != nil {
-		return "", fmt.Errorf("parse JWT claims: %w", err)
+		return "", 0, fmt.Errorf("parse JWT claims: %w", err)
 	}
 
 	now := v.Now().Unix()
 	const skew = 30
 	if claims.Exp <= 0 || now > claims.Exp+skew {
-		return "", errors.New("JWT expired")
+		return "", 0, errors.New("JWT expired")
 	}
 	if claims.Nbf > 0 && now+skew < claims.Nbf {
-		return "", errors.New("JWT not yet valid")
+		return "", 0, errors.New("JWT not yet valid")
 	}
 	if v.TeamDomain != "" {
 		wantIss := "https://" + v.TeamDomain
 		if strings.TrimSuffix(claims.Iss, "/") != wantIss {
-			return "", fmt.Errorf("unexpected JWT issuer %q", claims.Iss)
+			return "", 0, fmt.Errorf("unexpected JWT issuer %q", claims.Iss)
 		}
 	}
 	if v.Audience != "" && !matchesAudience(claims.Aud, v.Audience) {
-		return "", errors.New("JWT audience mismatch")
+		return "", 0, errors.New("JWT audience mismatch")
 	}
 	if strings.TrimSpace(claims.CommonName) != "" {
-		return "", errors.New("Cloudflare service token requires an API bearer token")
+		return "", 0, errors.New("Cloudflare service token requires an API bearer token")
 	}
 
 	ident := strings.ToLower(strings.TrimSpace(claims.Email))
@@ -135,9 +140,9 @@ func (v *CFJWTVerifier) Verify(token string) (string, error) {
 		ident = strings.ToLower(strings.TrimSpace(claims.Sub))
 	}
 	if ident == "" {
-		return "", errors.New("JWT missing email and sub")
+		return "", 0, errors.New("JWT missing email and sub")
 	}
-	return ident, nil
+	return ident, claims.Exp, nil
 }
 
 func matchesAudience(raw any, want string) bool {

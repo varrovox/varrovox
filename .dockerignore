@@ -1,8 +1,8 @@
 # Git, secrets & local agent/editor files
 .git
 .gitignore
-.env
-.env.*
+**/.env
+**/.env.*
 **/*.token
 release-dist
 modal

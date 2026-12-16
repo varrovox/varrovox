@@ -73,6 +73,8 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	missingBooksCount := 0
 	if !user.IsAdmin {
 		workerStatus.Remote = nil
+		workerStatus.PID = 0
+		workerStatus.IdleSec = 0
 	} else {
 		if roots, err := s.DB.ListLibraryRoots(); err == nil {
 			externalLibCount = len(roots)

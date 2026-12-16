@@ -32,7 +32,7 @@ function varrovoxServiceWorkerManifest(): Plugin {
           const full = path.join(dir, entry.name);
           if (entry.isDirectory()) {
             walk(full, rel);
-          } else if (entry.isFile() && rel !== 'sw.js' && !rel.startsWith('.')) {
+          } else if (entry.isFile() && rel !== 'sw.js' && rel !== 'index.html' && !rel.startsWith('.')) {
             const posixRel = rel.split(path.sep).join('/');
             if (SKIP_PRECACHE_PREFIXES.some((p) => posixRel.startsWith(p))) continue;
             urls.push('/' + posixRel);
@@ -45,10 +45,8 @@ function varrovoxServiceWorkerManifest(): Plugin {
       const hash = createHash('sha256');
       for (const u of urls) {
         hash.update(u);
-        if (u !== '/') {
-          const fpath = path.join(outDir, u.slice(1));
-          if (fs.existsSync(fpath)) hash.update(fs.readFileSync(fpath));
-        }
+        const fpath = path.join(outDir, u === '/' ? 'index.html' : u.slice(1));
+        if (fs.existsSync(fpath)) hash.update(fs.readFileSync(fpath));
       }
       const version = hash.digest('hex').slice(0, 12);
 
@@ -92,6 +90,10 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
+        target: process.env.VARROVOX_DEV_API ?? 'http://127.0.0.1:8080',
+        changeOrigin: true,
+      },
+      '/legal': {
         target: process.env.VARROVOX_DEV_API ?? 'http://127.0.0.1:8080',
         changeOrigin: true,
       },

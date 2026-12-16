@@ -603,6 +603,47 @@ A calm room restores attention better than any crowd.
             # Passes when limits exceed actual uncompressed size.
             _check_zip_uncompressed_limit(zp, max_bytes=4096, max_entry_bytes=4096)
 
+    def test_repair_epub_toc_synthesizes_nav_and_drops_traversal_entries(self):
+        import zipfile
+        from varrovox.convert import _repair_epub_toc_if_needed
+
+        with tempfile.TemporaryDirectory() as td:
+            ep_path = Path(td) / "no-toc.epub"
+            with zipfile.ZipFile(ep_path, "w") as z:
+                z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr(
+                    "META-INF/container.xml",
+                    """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""",
+                )
+                z.writestr(
+                    "OEBPS/content.opf",
+                    """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>No TOC Book</dc:title></metadata>
+  <manifest>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>""",
+                )
+                z.writestr("OEBPS/ch1.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter One</h1><p>First.</p></body></html>')
+                z.writestr("OEBPS/ch2.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter Two</h1><p>Second.</p></body></html>')
+                z.writestr("../../escape.txt", "bad")
+
+            repaired = _repair_epub_toc_if_needed(ep_path, "No TOC Book")
+            self.assertTrue(repaired)
+            with zipfile.ZipFile(ep_path, "r") as z:
+                names = z.namelist()
+                self.assertNotIn("../../escape.txt", names)
+                self.assertIn("OEBPS/varrovox-nav.xhtml", names)
+            with Epub(ep_path) as ep:
+                toc = ep.toc_tree()
+                self.assertEqual([n.title for n in toc], ["Chapter One", "Chapter Two"])
+
 
 if __name__ == "__main__":
     unittest.main()

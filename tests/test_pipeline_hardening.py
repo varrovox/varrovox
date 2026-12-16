@@ -913,6 +913,7 @@ class TestPreLaunchSecurityPass5(unittest.TestCase):
     <item id="/abs/path" href="ch2.xhtml" media-type="application/xhtml+xml"/>
     <item id="eviljs" href="evil.js" media-type="application/javascript"/>
     <item id="evilsvgz" href="pic.svgz" media-type="image/svg+xml"/>
+    <item id="theme" href="theme.css" media-type="text/css"/>
   </manifest>
   <spine>
     <itemref idref="../../../escape"/>
@@ -929,6 +930,13 @@ class TestPreLaunchSecurityPass5(unittest.TestCase):
                 z.writestr("OEBPS/ch2.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Two</h1><p>Second sentence here.</p></body></html>')
                 z.writestr("OEBPS/evil.js", b"alert('xss');")
                 z.writestr("OEBPS/pic.svgz", b"\x1f\x8b\x08\x00fake")
+                z.writestr(
+                    "OEBPS/theme.css",
+                    b'@\\69 mport "https://evil.test/a.css";\n'
+                    b'body { background: u\\72 l("h\\74 tps://evil.test/b.png"); color: #222; }\n'
+                    b'div { background-image: image-set("https://evil.test/c.png" 1x); }\n'
+                    b'p { background: url("images/local.png"); }\n',
+                )
 
             bdir = epub_mod.extract(ep, slug="hostile-ids", force=True, books_dir=books)
             book = Book.load(bdir)
@@ -965,6 +973,11 @@ class TestPreLaunchSecurityPass5(unittest.TestCase):
                 self.assertNotIn("OEBPS/pic.svgz", names)
                 nav_text = zout.read("OEBPS/nav.xht").decode("utf-8")
                 self.assertNotIn("<script", nav_text.lower())
+                css_text = zout.read("OEBPS/theme.css").decode("utf-8")
+                self.assertNotIn("evil.test", css_text)
+                self.assertNotIn("@import", css_text.lower())
+                self.assertIn("color: #222", css_text)
+                self.assertIn('url("images/local.png")', css_text)
 
     def test_uri_pi_css_pause_zlib_and_worker_model_hardening(self):
         import zlib
@@ -985,11 +998,22 @@ class TestPreLaunchSecurityPass5(unittest.TestCase):
         self.assertNotIn("xml-stylesheet", clean_svg)
         self.assertNotIn("https://evil.test", clean_svg)
 
-        dirty_xhtml = b'<html xmlns="http://www.w3.org/1999/xhtml"><head><style>@import url("https://evil.test/a.css"); body { background: url(https://evil.test/b.png); font-family: serif; }</style></head><body><?pi evil?><p>Hello.</p></body></html>'
+        dirty_xhtml = (
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><head><style>'
+            b'/*ok*/<!-- split -->@import url("https://evil.test/a.css"); '
+            b'@\\69 mport "https://evil.test/a2.css"; '
+            b'body { background: url(https://evil.test/b.png); '
+            b'border-image: u\\72 l("h\\74 tps://evil.test/b2.png"); '
+            b'background-image: image-set("https://evil.test/c.png" 1x); '
+            b'list-style-image: url("images/bullet.png"); '
+            b'font-family: serif; }'
+            b'</style></head><body><?pi evil?><p>Hello.</p></body></html>'
+        )
         clean_xhtml = seg_mod.serialize_xhtml(seg_mod.parse_xhtml(dirty_xhtml)).decode("utf-8")
         self.assertNotIn("<?pi", clean_xhtml)
-        self.assertNotIn("@import", clean_xhtml)
-        self.assertNotIn("https://evil.test", clean_xhtml)
+        self.assertNotIn("@import", clean_xhtml.lower())
+        self.assertNotIn("evil.test", clean_xhtml)
+        self.assertIn('url("images/bullet.png")', clean_xhtml)
         self.assertIn("font-family: serif", clean_xhtml)
 
         # Book.pause() and tts.silence() clamp hostile/non-finite values safely.

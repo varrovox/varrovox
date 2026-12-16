@@ -268,6 +268,36 @@ func (s *Server) releaseSSESlot(userID string) {
 	}
 }
 
+func (s *Server) revalidateSSEUser(user auth.User) (auth.User, bool) {
+	if user.ExpiresAt > 0 {
+		now := time.Now().Unix()
+		if s.Auth != nil && s.Auth.CFVerifier != nil && s.Auth.CFVerifier.Now != nil {
+			now = s.Auth.CFVerifier.Now().Unix()
+		}
+		if now > user.ExpiresAt+30 {
+			return user, false
+		}
+	}
+	if s.DB != nil && user.TokenID != "" {
+		active, err := s.DB.IsAPITokenActive(user.TokenID)
+		if err != nil || !active {
+			return user, false
+		}
+	}
+	if s.DB != nil && s.Auth != nil && s.Auth.Mode != "" && s.Auth.Mode != "none" {
+		row, err := s.DB.GetUser(user.ID)
+		if err != nil || row == nil {
+			return user, false
+		}
+		refreshed := s.Auth.UserFromRow(row)
+		refreshed.TokenID = user.TokenID
+		refreshed.TokenScope = user.TokenScope
+		refreshed.ExpiresAt = user.ExpiresAt
+		return refreshed, true
+	}
+	return user, true
+}
+
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -301,10 +331,20 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ping.C:
+			var valid bool
+			user, valid = s.revalidateSSEUser(user)
+			if !valid {
+				return
+			}
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case ev, ok := <-ch:
 			if !ok {
+				return
+			}
+			var valid bool
+			user, valid = s.revalidateSSEUser(user)
+			if !valid {
 				return
 			}
 			if !s.canUserSeeEvent(user, ev) {

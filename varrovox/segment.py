@@ -118,34 +118,105 @@ def _empty_xhtml_root() -> etree._Element:
     return safe_root
 
 
-_CSS_IMPORT_RE = re.compile(r"@import\b[^;]*(?:;|$)", re.I)
+_CSS_COMMENT_RE = re.compile(r"/\*[\s\S]*?(?:\*/|$)")
+_CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f]))")
+_CSS_IMPORT_RE = re.compile(r"@import\b(?:[^;\"']|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')*(?:;|$)", re.I)
 _CSS_EXTERNAL_URL_RE = re.compile(
-    r"url\(\s*(?:\"[^\"]*\"|'[^']*'|[^)]*)\s*\)",
+    r"\b(?:url|src)\(\s*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)",
     re.I,
 )
+_CSS_IMAGE_SET_START_RE = re.compile(r"(?<![a-zA-Z0-9_-])(?:-[a-z]+-)?image-set\(", re.I)
+_CSS_QUOTED_STR_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
+
+
+def _unescape_css(text: str, *, preserve_quotes: bool) -> str:
+    def _sub(m: re.Match) -> str:
+        hex_part = m.group(1)
+        if hex_part is not None:
+            cp = int(hex_part, 16)
+            ch = "\ufffd" if (cp == 0 or cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF) else chr(cp)
+        else:
+            ch = m.group(2)
+        if preserve_quotes and ch in ('"', "'", "\\"):
+            return m.group(0)
+        return ch
+
+    return _CSS_ESCAPE_RE.sub(_sub, text)
+
+
+def _is_safe_css_uri(raw_inner: str) -> bool:
+    inner = raw_inner.strip()
+    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+        inner = inner[1:-1]
+    inner = _unescape_css(inner, preserve_quotes=False).strip()
+    compact = re.sub(r"[\x00-\x20]+", "", inner).lower()
+    if not compact:
+        return True
+    if compact.startswith(("/", "\\")):
+        return False
+    if compact.startswith("data:"):
+        return bool(re.match(r"^data:image/(?:png|jpe?g|gif|webp);base64,", compact))
+    first_sep = min((i for i in (compact.find("/"), compact.find("?"), compact.find("#")) if i >= 0), default=len(compact))
+    return ":" not in compact[:first_sep]
+
+
+def _sanitize_css_image_sets(css: str) -> str:
+    parts: list[str] = []
+    pos = 0
+    n = len(css)
+    while pos < n:
+        m = _CSS_IMAGE_SET_START_RE.search(css, pos)
+        if not m:
+            parts.append(css[pos:])
+            break
+        parts.append(css[pos : m.start()])
+        i = m.end()
+        depth = 1
+        quote = ""
+        while i < n and depth > 0:
+            ch = css[i]
+            if quote:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+            else:
+                if ch in ("'", '"'):
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+        inner = css[m.end() : i - 1 if depth == 0 else i]
+        unsafe = any(not _is_safe_css_uri(qm.group(0)) for qm in _CSS_QUOTED_STR_RE.finditer(inner))
+        parts.append("none" if unsafe else css[m.start() : i])
+        pos = i
+    return "".join(parts)
 
 
 def _sanitize_css_text(css: str) -> str:
-    """Strip CSS `@import` directives and external/protocol-relative/root-relative `url(...)` references."""
+    """Strip CSS `@import` directives and external/protocol-relative/root-relative `url(...)` / `image-set(...)` references."""
     if not css:
         return css
-    out = _CSS_IMPORT_RE.sub("", css)
+    out = _CSS_COMMENT_RE.sub("", css)
+    out = _unescape_css(out, preserve_quotes=True)
+    out = _CSS_IMPORT_RE.sub("", out)
 
     def _clean_url(m: re.Match) -> str:
         raw = m.group(0)
-        inner = raw[4:-1].strip()
-        if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
-            inner = inner[1:-1].strip()
-        compact = re.sub(r"[\x00-\x20]+", "", inner).lower()
-        if not compact:
-            return raw
-        if compact.startswith(("/", "\\", "http:", "https:", "javascript:", "vbscript:", "file:", "ftp:")):
-            return "none"
-        if compact.startswith("data:") and not re.match(r"^data:image/(?:png|jpe?g|gif|webp);base64,", compact):
-            return "none"
-        return raw
+        lp = raw.find("(")
+        inner = raw[lp + 1 : -1]
+        return raw if _is_safe_css_uri(inner) else "none"
 
-    return _CSS_EXTERNAL_URL_RE.sub(_clean_url, out)
+    out = _CSS_EXTERNAL_URL_RE.sub(_clean_url, out)
+    return _sanitize_css_image_sets(out)
+
+
+def sanitize_css_bytes(raw: bytes) -> bytes:
+    """Decode and sanitize an external CSS stylesheet for safe Readaloud export."""
+    return _sanitize_css_text(_decode_bytes(raw)).encode("utf-8")
 
 
 def _sanitize_relative_only_uri(raw_val: str) -> str:
@@ -195,8 +266,11 @@ def _sanitize_xml_tree(root: etree._Element, *, allow_external_links: bool) -> e
         if not isinstance(el.tag, str):
             continue
         el_tag = localname(el)
-        if el_tag == "style" and el.text:
-            el.text = _sanitize_css_text(el.text)
+        if el_tag == "style":
+            full_css = "".join(el.itertext())
+            for child in list(el):
+                el.remove(child)
+            el.text = _sanitize_css_text(full_css) if full_css else None
         for attr_name in list(el.attrib):
             attr_local = attr_name.rsplit("}", 1)[-1].lower()
             if attr_local.startswith("on") or attr_local in _STRIP_ATTRS:

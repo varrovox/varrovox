@@ -1082,3 +1082,38 @@ func TestProbeAudioFileRejectsDisguisedHLSPlaylist(t *testing.T) {
 		t.Fatal("expected ProbeAudioFile to reject disguised HLS playlist")
 	}
 }
+
+func TestParseEPUBRejectsNonFiniteSeriesIndex(t *testing.T) {
+	tmp := t.TempDir()
+	epPath := filepath.Join(tmp, "inf-series.epub")
+	f, err := os.Create(epPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, _ := zw.Create("META-INF/container.xml")
+	_, _ = w.Write([]byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`))
+	w, _ = zw.Create("content.opf")
+	_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Infinity Book</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    <meta name="calibre:series" content="Inf Series"/>
+    <meta name="calibre:series_index" content="Inf"/>
+    <meta property="group-position">Infinity</meta>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>`))
+	_ = zw.Close()
+	_ = f.Close()
+
+	meta, err := scanner.ParseEPUBMetadata(epPath)
+	if err != nil {
+		t.Fatalf("ParseEPUB: %v", err)
+	}
+	if meta.SeriesIndex != 0 {
+		t.Fatalf("expected non-finite SeriesIndex to be ignored (0), got %v", meta.SeriesIndex)
+	}
+}

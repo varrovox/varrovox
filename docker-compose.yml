@@ -8,10 +8,13 @@ services:
     build:
       context: .
       target: local-worker
-    # Optional: override UID/GID or add media group IDs on NAS/Linux hosts whose files aren't owned by 1000:1000
-    # (use explicit numeric IDs or set PUID/PGID in a .env file; bash/zsh $UID is not exported by default):
-    # user: "${PUID:-1000}:${PGID:-1000}"
+    # Optional: NAS / Linux host media permissions:
+    # - For media group access while keeping the default `varrovox_data:/data` named volume (UID 1000),
+    #   set `group_add:` alone (e.g. your host `media`/`users` GID).
+    # - If you override `user:` to a non-1000 UID (via explicit IDs or PUID/PGID in `.env`), also switch
+    #   `/data` below to a host bind mount chowned to `${PUID}:${PGID}` (`varrovox_data` initializes as 1000:1000).
     # group_add: ["100"]
+    # user: "${PUID:-1000}:${PGID:-1000}"
     ports:
       # Loopback-only by default while VARROVOX_AUTH_MODE=none; use "${VARROVOX_PORT:-8080}:8080" on a trusted LAN
       # or expose behind a reverse proxy / Cloudflare Tunnel with auth configured below.
@@ -52,8 +55,9 @@ services:
     volumes:
       # Bundled shared lexicons are seeded automatically into /data/lexicons on first boot.
       - varrovox_data:/data
-      # Or use a host bind mount instead (create & chown BEFORE first start so Docker doesn't create it as root,
-      # e.g. `mkdir -p data && chown -R 1000:1000 data`, or set `user: "${PUID:-1000}:${PGID:-1000}"` above):
+      # Or use a host bind mount instead (required if overriding `user:` to a non-1000 UID; create & chown
+      # BEFORE first start so Docker doesn't create it as root, e.g. `mkdir -p data && chown -R 1000:1000 data`
+      # or `chown -R "${PUID}:${PGID}" data` to match `user:` above):
       # - ./data:/data
     security_opt:
       - no-new-privileges:true

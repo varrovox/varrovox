@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/fsutil"
@@ -101,8 +103,15 @@ type ffprobeOutput struct {
 	} `json:"chapters"`
 }
 
+const (
+	mediaProbeTimeout     = 30 * time.Second
+	maxFFProbeOutputBytes = 16 << 20
+)
+
 func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) {
-	cmd := exec.CommandContext(ctx,
+	probeCtx, cancel := context.WithTimeout(ctx, mediaProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx,
 		"ffprobe", "-v", "quiet",
 		"-protocol_whitelist", "file",
 		"-format_whitelist", fsutil.AllowedAudioDemuxers,
@@ -110,9 +119,26 @@ func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) 
 		"-show_format", "-show_streams", "-show_chapters",
 		"-i", filePath,
 	)
-	out, err := cmd.Output()
+	cmd.WaitDelay = 5 * time.Second
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		return nil, fmt.Errorf("ffprobe %s pipe: %w", filepath.Base(filePath), err)
+	}
+	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("ffprobe %s: %w", filepath.Base(filePath), err)
+	}
+	out, readErr := io.ReadAll(io.LimitReader(stdout, maxFFProbeOutputBytes+1))
+	if len(out) > maxFFProbeOutputBytes {
+		cancel()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("ffprobe %s output exceeded %d bytes", filepath.Base(filePath), maxFFProbeOutputBytes)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, fmt.Errorf("ffprobe %s read: %w", filepath.Base(filePath), readErr)
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("ffprobe %s: %w", filepath.Base(filePath), waitErr)
 	}
 	var parsed ffprobeOutput
 	if err := json.Unmarshal(out, &parsed); err != nil {
@@ -157,7 +183,7 @@ func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) 
 		durRaw = as.Duration
 	}
 	var durationMS int64
-	if f, err := strconv.ParseFloat(durRaw, 64); err == nil && f > 0 {
+	if f, err := strconv.ParseFloat(durRaw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f < 1e9 {
 		durationMS = int64(math.Round(f * 1000))
 	}
 
@@ -175,7 +201,7 @@ func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) 
 	for i, rawCh := range parsed.Chapters {
 		sf, err1 := strconv.ParseFloat(rawCh.StartTime, 64)
 		ef, err2 := strconv.ParseFloat(rawCh.EndTime, 64)
-		if err1 != nil || err2 != nil {
+		if err1 != nil || err2 != nil || math.IsNaN(sf) || math.IsInf(sf, 0) || math.IsNaN(ef) || math.IsInf(ef, 0) || sf < 0 || ef < 0 || sf >= 1e9 || ef >= 1e9 {
 			continue
 		}
 		sMS := max(int64(0), int64(math.Round(sf*1000)))
@@ -669,18 +695,22 @@ func FindAudiobookSidecarCover(rootPath, bookDir string) string {
 }
 
 func ExtractEmbeddedCover(ctx context.Context, trackPath, outPath, picCodec string) error {
+	extractCtx, cancel := context.WithTimeout(ctx, mediaProbeTimeout)
+	defer cancel()
 	vcodec := "mjpeg"
 	if picCodec == "mjpeg" || picCodec == "png" {
 		vcodec = "copy"
 	}
-	cmd := exec.CommandContext(ctx,
+	cmd := exec.CommandContext(extractCtx,
 		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
 		"-protocol_whitelist", "file",
 		"-format_whitelist", fsutil.AllowedAudioDemuxers,
 		"-i", trackPath,
 		"-an", "-map", "0:v:0", "-frames:v", "1", "-c:v", vcodec,
+		"-fs", "16M",
 		outPath,
 	)
+	cmd.WaitDelay = 5 * time.Second
 	return cmd.Run()
 }
 

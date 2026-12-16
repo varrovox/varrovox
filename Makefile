@@ -16,7 +16,9 @@ help:
 	@echo "  make build-site    Assemble varrovox.com Cloudflare Workers bundle from cloudflare.config.ts"
 	@echo "  make clean         Remove compiled binaries and built web assets"
 
-build: build-web build-server build-cli
+build:
+	$(MAKE) build-web
+	$(MAKE) build-server build-cli
 
 build-web:
 	cd web && npm run build
@@ -34,8 +36,8 @@ build-cli:
 	cd server && go build -ldflags="$(GO_LDFLAGS)" -o ../bin/vv ./cmd/vv
 
 install-cli: build-cli
-	mkdir -p $(HOME)/.local/bin
-	cp bin/vv $(HOME)/.local/bin/vv
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 0755 bin/vv "$(HOME)/.local/bin/vv"
 
 run: build
 	./bin/varrovox-server

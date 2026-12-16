@@ -52,7 +52,10 @@ func ReadBookToml(path string) (BookConfig, error) {
 	cfg.RawAudioSource = strings.TrimSpace(cfg.AudioSource)
 	cfg.AudioSource = normalizeAudioSource(cfg.AudioSource)
 	cfg.Narrator = strings.TrimSpace(cfg.Narrator)
-	if cfg.Speed <= 0 {
+	if math.IsNaN(cfg.SeriesIndex) || math.IsInf(cfg.SeriesIndex, 0) || cfg.SeriesIndex < 0 {
+		cfg.SeriesIndex = 0
+	}
+	if math.IsNaN(cfg.Speed) || math.IsInf(cfg.Speed, 0) || cfg.Speed <= 0 {
 		cfg.Speed = model.DefaultSpeed
 	}
 	if cfg.Voice == "" && cfg.AudioSource != "imported" {

@@ -16,7 +16,8 @@ import (
 
 type User struct {
 	model.CurrentUserInfo
-	Authenticated bool `json:"-"`
+	Authenticated bool  `json:"-"`
+	ExpiresAt     int64 `json:"-"` // optional JWT exp (Unix seconds) for long-lived stream revalidation
 }
 
 func (u User) CanAccessTags(bookTags []string) bool {
@@ -187,7 +188,15 @@ func (a *Authenticator) Authenticate(r *http.Request) (User, error) {
 		if !a.PeerTrusted(r.RemoteAddr) {
 			return User{}, errors.New("proxy auth header not accepted from this client address (set VARROVOX_TRUSTED_PROXIES to your reverse proxy's IP/CIDR)")
 		}
-		email := strings.ToLower(strings.TrimSpace(r.Header.Get(hdr)))
+		vals := r.Header.Values(hdr)
+		if len(vals) == 0 {
+			return User{}, fmt.Errorf("missing authentication header %s", hdr)
+		}
+		// Fail closed if multiple identity headers or comma-joined values were forwarded.
+		if len(vals) > 1 || strings.Contains(vals[0], ",") {
+			return User{}, fmt.Errorf("ambiguous authentication header %s", hdr)
+		}
+		email := strings.ToLower(strings.TrimSpace(vals[0]))
 		if email == "" {
 			return User{}, fmt.Errorf("missing authentication header %s", hdr)
 		}
@@ -208,14 +217,19 @@ func (a *Authenticator) Authenticate(r *http.Request) (User, error) {
 		if token == "" {
 			return User{}, errors.New("missing Cloudflare Access JWT")
 		}
-		email, err := a.CFVerifier.Verify(token)
+		email, exp, err := a.CFVerifier.VerifyWithExpiry(token)
 		if err != nil {
 			return User{}, fmt.Errorf("invalid Cloudflare Access token: %w", err)
 		}
 		if strings.ToLower(strings.TrimSpace(email)) == model.DefaultUserID {
 			return User{}, fmt.Errorf("reserved user id %q", model.DefaultUserID)
 		}
-		return a.resolveDBUser(email, defaultDisplayName(email), a.IsEnvAdmin(email))
+		u, err := a.resolveDBUser(email, defaultDisplayName(email), a.IsEnvAdmin(email))
+		if err != nil {
+			return User{}, err
+		}
+		u.ExpiresAt = exp
+		return u, nil
 	default:
 		return User{}, fmt.Errorf("unsupported auth mode %q", a.Mode)
 	}

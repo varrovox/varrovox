@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1166,5 +1167,125 @@ func TestNonAdminRenderRejectsUnextractedBookAndProgressValidation(t *testing.T)
 	saved, _ := database.GetProgress("reader@example.com", "unextracted-book")
 	if saved == nil || len(saved.ChapterFile) > 512 || len(saved.SentenceID) > 512 {
 		t.Fatalf("expected progress fields truncated to <= 512 runes, got ch=%d seg=%d", len(saved.ChapterFile), len(saved.SentenceID))
+	}
+}
+
+func TestMultiLineForwardedHeadersCollectionCapsAndSSERevalidation(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(lexDir, 0o755)
+	database, err := db.Open(filepath.Join(tmp, "pass6.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	hub := events.NewHub()
+	defer hub.Close()
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
+	cfg := config.Config{
+		BooksDir:        booksDir,
+		LexiconsDir:     lexDir,
+		AuthMode:        "proxy",
+		ProxyUserHeader: "Remote-User",
+		AdminUsers:      []string{"admin@example.com"},
+		TrustedProxies:  []string{"10.0.0.1/32"},
+	}
+	srv := api.New(cfg, database, lib, nil, nil, nil, nil, hub)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. Separate X-Forwarded-Proto / X-Forwarded-Host header lines (RFC 9110 §5.3): right-most line must win.
+	reqOrigin := httptest.NewRequest("GET", "/api/me/sync", nil)
+	reqOrigin.RemoteAddr = "10.0.0.1:44444"
+	reqOrigin.Header.Set("Remote-User", "admin@example.com")
+	reqOrigin.Header.Add("X-Forwarded-Proto", "http")
+	reqOrigin.Header.Add("X-Forwarded-Proto", "https")
+	reqOrigin.Header.Add("X-Forwarded-Host", "evil.example.com")
+	reqOrigin.Header.Add("X-Forwarded-Host", "books.example.com")
+	recOrigin := httptest.NewRecorder()
+	h.ServeHTTP(recOrigin, reqOrigin)
+	if recOrigin.Code != http.StatusOK {
+		t.Fatalf("/api/me/sync: expected 200, got %d %s", recOrigin.Code, recOrigin.Body.String())
+	}
+	if !strings.Contains(recOrigin.Body.String(), "https://books.example.com/opds/") || strings.Contains(recOrigin.Body.String(), "evil.example.com") {
+		t.Fatalf("expected right-most multi-line X-Forwarded-Host to win, got %s", recOrigin.Body.String())
+	}
+
+	// 2. Separate X-Forwarded-For lines: rotating client-injected first line cannot bypass rate limit.
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest("GET", "/api/books", nil)
+		req.RemoteAddr = "10.0.0.1:50000"
+		req.Header.Add("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1)) // client-injected first line
+		req.Header.Add("X-Forwarded-For", "198.51.100.88")                  // proxy-appended second line
+		req.Header.Set("Authorization", "Bearer vv_invalid_token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+	reqBlocked := httptest.NewRequest("GET", "/api/books", nil)
+	reqBlocked.RemoteAddr = "10.0.0.1:50001"
+	reqBlocked.Header.Add("X-Forwarded-For", "203.0.113.250")
+	reqBlocked.Header.Add("X-Forwarded-For", "198.51.100.88")
+	reqBlocked.Header.Set("Authorization", "Bearer vv_invalid_token")
+	recBlocked := httptest.NewRecorder()
+	h.ServeHTTP(recBlocked, reqBlocked)
+	if recBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on multi-line XFF rate limit, got %d", recBlocked.Code)
+	}
+
+	// 3. Collection creation rejects oversized book_slugs arrays cleanly (400).
+	many := make([]string, 501)
+	for i := range many {
+		many[i] = fmt.Sprintf("book-%d", i)
+	}
+	colBody, _ := json.Marshal(map[string]any{"name": "Huge", "book_slugs": many})
+	reqCol := httptest.NewRequest("POST", "/api/collections", bytes.NewReader(colBody))
+	reqCol.RemoteAddr = "127.0.0.1:12345"
+	reqCol.Header.Set("Remote-User", "reader@example.com")
+	reqCol.Header.Set("Content-Type", "application/json")
+	recCol := httptest.NewRecorder()
+	h.ServeHTTP(recCol, reqCol)
+	if recCol.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >500 collection books, got %d %s", recCol.Code, recCol.Body.String())
+	}
+
+	// 4. Long-lived SSE stream terminates immediately when its API token is revoked.
+	if _, err := database.EnsureUser("sse-user@example.com", "SSE User", "admin", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	tokRow, rawTok, err := database.CreateAPIToken("sse-user@example.com", "sse-test", "read", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sseReq := httptest.NewRequest("GET", "/api/events", nil).WithContext(ctx)
+	sseReq.RemoteAddr = "127.0.0.1:12345"
+	sseReq.Header.Set("Authorization", "Bearer "+rawTok)
+	sseRec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(sseRec, sseReq)
+	}()
+	// Wait briefly for subscription, then revoke token and publish an admin event.
+	time.Sleep(50 * time.Millisecond)
+	if ok, err := database.RevokeAPIToken("sse-user@example.com", tokRow.ID); err != nil || !ok {
+		t.Fatalf("revoke token: ok=%v err=%v", ok, err)
+	}
+	hub.Publish("workers_updated", map[string]any{"workers": []string{"secret-worker"}})
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("expected SSE stream to terminate after API token revocation")
+	}
+	if strings.Contains(sseRec.Body.String(), "secret-worker") {
+		t.Fatalf("revoked SSE stream leaked post-revocation event: %s", sseRec.Body.String())
 	}
 }

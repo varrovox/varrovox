@@ -18,7 +18,7 @@ Varrovox builds on, embeds, and optionally downloads the following open-source p
 - **`golang.org/x/sys`** — BSD-3-Clause — Copyright 2009 The Go Authors.
 
 ### Compiled Indirect Modules & Transpiled C Components
-- **`modernc.org/libc`** — BSD-3-Clause — Copyright (c) 2017 The Libc Authors. Includes code from **Go** (BSD-3-Clause, Copyright (c) 2009 The Go Authors), **musl libc** (MIT, Copyright © 2005–2020 Rich Felker et al.), **go-netdb** (MIT), and **NixOS/nixpkgs** (MIT).
+- **`modernc.org/libc`** — BSD-3-Clause — Copyright (c) 2017 The Libc Authors. Includes code from **Go** (BSD-3-Clause, Copyright (c) 2009 The Go Authors), **musl libc** (MIT, Copyright © 2005–2020 Rich Felker et al.), **go-netdb** (MIT, Copyright (c) 2012 Dominik Honnef), and **NixOS/nixpkgs** (MIT, Copyright (c) 2003–2025 Eelco Dolstra and the Nixpkgs/NixOS contributors).
 - **`modernc.org/mathutil`** — BSD-3-Clause — Copyright (c) 2014 The mathutil Authors.
 - **`modernc.org/memory`** — BSD-3-Clause — Copyright (c) 2017 The Memory Authors. Includes **Go** (BSD-3-Clause, Copyright (c) 2009 The Go Authors) and **mmap-go** (BSD-3-Clause, Copyright (c) 2011 Evan Shaw).
 - **`github.com/dustin/go-humanize`** — MIT — Copyright (c) 2005–2008 Dustin Sallings.
@@ -32,6 +32,7 @@ Varrovox builds on, embeds, and optionally downloads the following open-source p
 The compiled Svelte SPA embedded in `varrovox-server` bundles the following libraries (whose inline license comments are stripped during minification):
 
 - **`svelte`** — MIT — Copyright (c) 2016–2026 Svelte Contributors.
+- **`clsx`** *(bundled via `svelte` runtime)* — MIT — Copyright (c) Luke Edwards.
 - **`foliate-js`** — MIT — Copyright (c) 2022 John Factotum.
 - **`@zip.js/zip.js`** *(vendored via `foliate-js`)* — BSD-3-Clause — Copyright (c) 2023 Gildas Lormeau.
 - **`fflate`** *(vendored via `foliate-js`)* — MIT — Copyright (c) 2023 Arjun Barrett.
@@ -65,14 +66,14 @@ The compiled Svelte SPA embedded in `varrovox-server` bundles the following libr
 - **`espeak-ng`** (system package in `local-worker` container) — GPL-3.0-or-later (`https://github.com/espeak-ng/espeak-ng`)
 - **`num2words`** — LGPL-2.1-or-later (`https://github.com/savoirfairelinux/num2words`)
 - **`FFmpeg`** (external CLI binary in container images) — GPL-3.0-or-later (Debian `local-worker` build) / GPL-2.0-or-later & LGPL-2.1-or-later (Alpine `server-only` build) (`https://ffmpeg.org`)
-- **Container base OS packages (`alpine:3.21` / `python:3.12-slim` Debian):** Standard unmodified base OS packages (including `busybox` GPL-2.0-only in Alpine and GNU/Debian runtime packages).
+- **Container base OS packages (`alpine:3.24` / `python:3.12-slim` Debian):** Standard unmodified base OS packages (including `busybox` GPL-2.0-only in Alpine and GNU/Debian runtime packages).
 - **Optional Apple Silicon local backend (not bundled in containers):** `mlx` (MIT) and `mlx-audio` (MIT; optional dependencies include `pyarrow` Apache-2.0 and `praat-parselmouth` GPL-3.0-or-later).
 
 ### Corresponding Source Availability & Written Offer (Published Container Images)
 
-Published GHCR container images (`ghcr.io/varrovox/varrovox:latest` and `:lean`) distribute unmodified upstream Debian, Alpine, and PyPI binaries covered by GPL, LGPL, or MPL licenses (including `ffmpeg`, `busybox`, `espeak-ng`, `espeakng-loader`/`libespeak-ng`, `phonemizer-fork`, `mobi`, `num2words`, `soundfile`/`libsndfile`/`libmp3lame`/`libmpg123`, `setuptools`/`validate-pyproject`, `certifi`, and `tqdm`). Complete source code for Varrovox is available at `https://github.com/varrovox/varrovox`. Upstream source packages for exact pinned Python versions in `uv.lock` and OS packages in `Dockerfile` are available from PyPI (`https://pypi.org`), Debian Snapshot (`https://snapshot.debian.org`), Alpine Linux (`https://git.alpinelinux.org/aports`), and the upstream repositories listed above.
+Published GHCR container images (`ghcr.io/varrovox/varrovox:latest` and `:lean`) distribute unmodified upstream Debian, Alpine, and PyPI binaries covered by GPL, LGPL, or MPL licenses (including `ffmpeg`, `busybox`, `espeak-ng`, `espeakng-loader`/`libespeak-ng`, `phonemizer-fork`, `mobi`, `num2words`, `soundfile`/`libsndfile`/`libmp3lame`/`libmpg123`, `setuptools`/`validate-pyproject`, `certifi`, and `tqdm`). Complete Corresponding Source for Varrovox (`GPLv3 §6(d) / AGPLv3 §6(d)`) is available at `https://github.com/varrovox/varrovox`. Upstream source packages for exact pinned Python versions in `uv.lock` and OS packages in `Dockerfile` are available from PyPI (`https://pypi.org`), Debian Snapshot (`https://snapshot.debian.org`), Alpine Linux (`https://git.alpinelinux.org/aports`), and the upstream repositories listed above.
 
-**Written offer (GPLv2 §3(b) / LGPLv2.1 §6(b) / GPLv3 §6(b)):** For at least three (3) years from the date you receive any published Varrovox release container image, Varrovox will provide a complete machine-readable copy of the corresponding source code for any GPL/LGPL/MPL binary shipped in that image, for no more than the cost of physically performing source distribution (or at no charge via digital transfer), upon request via an issue at `https://github.com/varrovox/varrovox/issues`.
+**Written offer (`GPLv2 §3(b) / LGPLv2.1 §6(b)`):** For at least three (3) years from the date you receive any published Varrovox release container image, Varrovox will provide a complete machine-readable copy of the corresponding source code for any GPL/LGPL/MPL binary shipped in that image, for no more than the cost of physically performing source distribution (or at no charge via digital transfer), upon request via an issue at `https://github.com/varrovox/varrovox/issues`.
 
 ---
 

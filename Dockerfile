@@ -23,7 +23,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
         -ldflags="-s -w -X github.com/varrovox/varrovox/server/internal/version.Version=${VARROVOX_VERSION}" \
         -o /out/vv ./cmd/vv
 
-FROM alpine:3.21 AS server-only
+FROM alpine:3.24 AS server-only
 LABEL org.opencontainers.image.source="https://github.com/varrovox/varrovox" \
       org.opencontainers.image.url="https://varrovox.com" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
@@ -56,7 +56,7 @@ LABEL org.opencontainers.image.source="https://github.com/varrovox/varrovox" \
       org.opencontainers.image.url="https://varrovox.com"
 ENV DEBIAN_FRONTEND=noninteractive UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl gpg ffmpeg espeak-ng \
+      ca-certificates curl gpg tzdata ffmpeg espeak-ng \
       python3 python3-venv python3-pip \
     && curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key -o /tmp/intel-graphics.key \
     && echo "2a75e2fc92645f63d39190100969e3b6fe2417b8c9ff0f0bc91951e6d8198888  /tmp/intel-graphics.key" | sha256sum -c - \
@@ -74,7 +74,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          useradd -m -u 1000 -U varrovox; \
        fi
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md LICENSE THIRD_PARTY_NOTICES.md ./
+COPY pyproject.toml uv.lock ./
 RUN python3 -m venv /app/.venv \
     && python3 -m venv /tmp/uv-tools \
     && /tmp/uv-tools/bin/pip install --no-cache-dir "uv>=0.6,<1" \
@@ -90,6 +90,7 @@ RUN python3 -m venv /app/.venv \
     && echo "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85  /tmp/en_core_web_sm-3.8.0-py3-none-any.whl" | sha256sum -c - \
     && /app/.venv/bin/pip install --no-cache-dir --no-deps /tmp/en_core_web_sm-3.8.0-py3-none-any.whl \
     && rm -f /tmp/en_core_web_sm-3.8.0-py3-none-any.whl
+COPY README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN /app/.venv/bin/pip install --no-cache-dir --no-deps . \
@@ -118,11 +119,11 @@ FROM python:3.12-slim AS local-worker
 LABEL org.opencontainers.image.source="https://github.com/varrovox/varrovox" \
       org.opencontainers.image.url="https://varrovox.com" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
-ENV UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng ca-certificates && rm -rf /var/lib/apt/lists/* \
+ENV DEBIAN_FRONTEND=noninteractive UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng ca-certificates tzdata && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 -U varrovox
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md LICENSE THIRD_PARTY_NOTICES.md ./
+COPY pyproject.toml uv.lock ./
 RUN pip install --no-cache-dir "uv>=0.6,<1" \
     && uv venv /app/.venv \
     && TORCH_VER=$(uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header | sed -n 's/^torch==\([^ ;]*\).*/\1/p' | head -n 1) \
@@ -136,6 +137,7 @@ RUN pip install --no-cache-dir "uv>=0.6,<1" \
     && echo "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85  /tmp/en_core_web_sm-3.8.0-py3-none-any.whl" | sha256sum -c - \
     && uv pip install --python /app/.venv/bin/python --no-deps /tmp/en_core_web_sm-3.8.0-py3-none-any.whl \
     && rm -f /tmp/en_core_web_sm-3.8.0-py3-none-any.whl
+COPY README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN uv pip install --python /app/.venv/bin/python --no-deps . \

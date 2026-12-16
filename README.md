@@ -49,10 +49,12 @@ To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio dup
 ```yaml
 services:
   varrovox:
-    # On NAS/Linux hosts whose media or bind mounts aren't owned by UID/GID 1000
-    # (pass explicit numeric IDs or set PUID/PGID in .env — shell $UID isn't exported by default):
-    # user: "${PUID:-1000}:${PGID:-1000}"
+    # On NAS/Linux hosts whose media isn't owned by UID/GID 1000:
+    # - To keep the default `varrovox_data:/data` volume (UID 1000), use `group_add:` alone for your media group GID.
+    # - If you override `user:` to a non-1000 UID (pass explicit IDs or set PUID/PGID in `.env`), also switch `/data`
+    #   below to a bind mount chowned to `${PUID}:${PGID}` (named volumes initialize as 1000:1000).
     # group_add: ["100"]
+    # user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
       VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"
@@ -60,7 +62,7 @@ services:
     volumes:
       - /path/to/books:/media/books:ro
       - /path/to/audiobooks:/media/audiobooks:ro # or :rw if opting into M4B publishing
-      - varrovox_data:/data # or ./data:/data (run `mkdir -p data && chown -R 1000:1000 data` before first start; bundled lexicons seed on boot)
+      - varrovox_data:/data # or ./data:/data (run `mkdir -p data && chown -R 1000:1000 data` — or match `${PUID}:${PGID}` — before first start; bundled lexicons seed on boot)
 ```
 
 ### Build from Source

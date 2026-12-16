@@ -164,6 +164,29 @@ func (d *DB) LookupActiveAPIToken(raw string) (*APITokenRow, error) {
 	return &r, nil
 }
 
+func (d *DB) IsAPITokenActive(tokenID string) (bool, error) {
+	tokenID = strings.TrimSpace(tokenID)
+	if tokenID == "" {
+		return false, nil
+	}
+	var expiresAt, revokedAt string
+	err := d.sql.QueryRow(`
+		SELECT expires_at, revoked_at
+		FROM api_tokens
+		WHERE id = ?
+	`, tokenID).Scan(&expiresAt, &revokedAt)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if revokedAt != "" || isAPITokenExpired(expiresAt, time.Now().UTC()) {
+		return false, nil
+	}
+	return true, nil
+}
+
 // TouchAPITokenUsed synchronously updates last_used_at at most once per minute per token ID.
 func (d *DB) TouchAPITokenUsed(id string) {
 	if id == "" {

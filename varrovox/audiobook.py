@@ -522,10 +522,12 @@ def extract_cover(probe: AudiobookProbe, book_dir: Path) -> str:
             "-protocol_whitelist", "file",
             "-i", str(probe.embedded_cover_track.resolve()),
             "-an", "-map", "0:v:0", "-frames:v", "1", "-c:v", codec,
+            "-fs", str(MAX_COVER_BYTES),
             str(tmp),
         ]
+        moved = False
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             if r.returncode == 0 and tmp.exists():
                 sz = tmp.stat().st_size
                 if 0 < sz <= MAX_COVER_BYTES:
@@ -535,10 +537,13 @@ def extract_cover(probe: AudiobookProbe, book_dir: Path) -> str:
                         dst = book_dir / f"cover{valid_ext}"
                         os.chmod(tmp, 0o644)
                         os.replace(tmp, dst)
+                        moved = True
                         return dst.name
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
-        tmp.unlink(missing_ok=True)
+        finally:
+            if not moved:
+                tmp.unlink(missing_ok=True)
     return ""
 
 

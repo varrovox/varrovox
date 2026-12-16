@@ -88,8 +88,9 @@ func (s *Server) requestOrigin(r *http.Request) string {
 	}
 	host := strings.TrimSpace(r.Host)
 	if s.trustForwardedHeaders(r.RemoteAddr) {
-		if xfProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfProto != "" {
-			// Take the right-most value appended by the nearest trusted reverse proxy.
+		if protoVals := r.Header.Values("X-Forwarded-Proto"); len(protoVals) > 0 {
+			// Join all header lines (RFC 9110 §5.3) and take the right-most value appended by the nearest trusted proxy.
+			xfProto := strings.TrimSpace(strings.Join(protoVals, ","))
 			if i := strings.LastIndexByte(xfProto, ','); i >= 0 {
 				xfProto = strings.TrimSpace(xfProto[i+1:])
 			}
@@ -97,7 +98,8 @@ func (s *Server) requestOrigin(r *http.Request) string {
 				scheme = xfProto
 			}
 		}
-		if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
+		if hostVals := r.Header.Values("X-Forwarded-Host"); len(hostVals) > 0 {
+			xfHost := strings.TrimSpace(strings.Join(hostVals, ","))
 			if i := strings.LastIndexByte(xfHost, ','); i >= 0 {
 				xfHost = strings.TrimSpace(xfHost[i+1:])
 			}
