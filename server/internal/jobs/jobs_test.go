@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 
 type fakeWorker struct {
 	mu       sync.Mutex
+	onScan   func(ctx context.Context, slug string) (map[string]any, error)
 	onRender func(ctx context.Context, slug string, only []int, onProgress worker.ProgressFunc) (map[string]any, error)
 	calls    [][]int
 }
@@ -34,6 +36,12 @@ func (f *fakeWorker) ExtractWithOpts(ctx context.Context, opts worker.ExtractOpt
 	return f.Extract(ctx, opts.EPUB, opts.Slug, opts.Force)
 }
 func (f *fakeWorker) Scan(ctx context.Context, slug string) (map[string]any, error) {
+	f.mu.Lock()
+	fn := f.onScan
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, slug)
+	}
 	return map[string]any{}, nil
 }
 func (f *fakeWorker) Prep(ctx context.Context, slug string, onProgress worker.ProgressFunc) (json.RawMessage, error) {
@@ -691,4 +699,49 @@ func TestListJobsPreservesAllActiveAndCancelQueued(t *testing.T) {
 
 	close(release)
 	waitForJobStatus(t, database, runningJob.ID, "done")
+}
+
+func TestImmediateRetryAndRemoveAfterTerminalState(t *testing.T) {
+	database, lib, slug := setupTestEnv(t)
+	var failScan atomic.Bool
+	fw := &fakeWorker{
+		onScan: func(ctx context.Context, s string) (map[string]any, error) {
+			if failScan.Load() {
+				return nil, fmt.Errorf("transient scan error")
+			}
+			return map[string]any{"ok": true}, nil
+		},
+	}
+	hub := events.NewHub()
+	defer hub.Close()
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
+	defer jm.Close()
+
+	// Repeatedly trigger immediate Retry/Remove right on terminal DB visibility to catch
+	// any window where m.cancels still marks a finished job as running.
+	for i := 0; i < 10; i++ {
+		failScan.Store(true)
+		j, err := jm.Enqueue(slug, "scan", map[string]any{})
+		if err != nil {
+			t.Fatalf("enqueue failed scan %d: %v", i, err)
+		}
+		waitForJobStatus(t, database, j.ID, "failed")
+
+		failScan.Store(false)
+		retried, err := jm.Retry(j.ID)
+		if err != nil {
+			t.Fatalf("retry failed job %d: %v", i, err)
+		}
+		if retried.Status != "queued" && retried.Status != "running" && retried.Status != "done" {
+			t.Fatalf("expected retried job %d to re-enter active/done flow, got %q", i, retried.Status)
+		}
+		waitForJobStatus(t, database, j.ID, "done")
+
+		if _, err := jm.Retry(j.ID); err == nil {
+			t.Fatalf("iteration %d: expected Retry on done job to fail", i)
+		}
+		if err := jm.Remove(j.ID); err != nil {
+			t.Fatalf("iteration %d: expected immediate Remove on done job to succeed, got %v", i, err)
+		}
+	}
 }

@@ -73,7 +73,7 @@ type Manager struct {
 	ProbeM4BSlug          func(ctx context.Context, path string) (string, error)
 	HotfixPublishDebounce time.Duration
 
-	queueOpMu        sync.Mutex // serializes queue DB/memory transitions (Enqueue, Retry, CancelQueued); always acquired before mu
+	queueOpMu        sync.Mutex // serializes queue DB/memory transitions (Enqueue, Retry, Remove, CancelQueued, terminal completion); always acquired before mu
 	mu               sync.Mutex
 	highQ            []string
 	lowQ             []string
@@ -202,8 +202,9 @@ func (m *Manager) Retry(jobID string) (*db.JobRow, error) {
 	alreadyQueued := m.queued[jobID]
 	m.mu.Unlock()
 	if alreadyQueued || running {
+		j, err := m.DB.GetJob(jobID)
 		m.queueOpMu.Unlock()
-		return m.DB.GetJob(jobID)
+		return j, err
 	}
 
 	j, transitioned, err := m.DB.TransitionJobForRetry(jobID)
@@ -335,25 +336,31 @@ func (m *Manager) Remove(jobID string) error {
 	if id == "" {
 		return fmt.Errorf("%w", ErrJobNotFound)
 	}
+	m.queueOpMu.Lock()
 	m.mu.Lock()
 	isQueued := m.queued[id]
 	_, isRunning := m.cancels[id]
 	m.mu.Unlock()
 	if isQueued || isRunning {
+		m.queueOpMu.Unlock()
 		return ErrJobActive
 	}
 
 	j, err := m.DB.GetJob(id)
 	if err != nil {
+		m.queueOpMu.Unlock()
 		return err
 	}
 	if j == nil {
+		m.queueOpMu.Unlock()
 		return fmt.Errorf("%w: %q", ErrJobNotFound, id)
 	}
 	if j.Status == model.JobStatusQueued || j.Status == model.JobStatusRunning {
+		m.queueOpMu.Unlock()
 		return ErrJobActive
 	}
 	deleted, err := m.DB.DeleteFinishedJob(id)
+	m.queueOpMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -365,6 +372,22 @@ func (m *Manager) Remove(jobID string) error {
 		"removed": int64(1),
 	})
 	return nil
+}
+
+// finishJobTerminal atomically persists a job's terminal state and clears its active
+// running entry under queueOpMu so concurrent Retry/Remove callers never observe a
+// finished SQLite row while m.cancels still treats the job as running.
+func (m *Manager) finishJobTerminal(j *db.JobRow) {
+	m.queueOpMu.Lock()
+	if err := m.DB.UpdateJob(*j); err != nil {
+		log.Printf("[jobs] failed to persist final state (%s) for job %s: %v", j.Status, shortID(j.ID), err)
+	}
+	m.mu.Lock()
+	delete(m.cancels, j.ID)
+	delete(m.userCancelled, j.ID)
+	m.mu.Unlock()
+	m.queueOpMu.Unlock()
+	m.Hub.Publish("job_updated", *j)
 }
 
 func (m *Manager) Clear(statuses []string) (int64, error) {

@@ -38,10 +38,7 @@ func (m *Manager) runOne(id string, ctx context.Context, cancel context.CancelFu
 		j.Status = model.JobStatusCancelled
 		j.ProgressMsg = "Cancelled"
 		j.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-		if err := m.DB.UpdateJob(*j); err != nil {
-			log.Printf("[jobs] failed to persist pre-start cancel for job %s: %v", shortID(j.ID), err)
-		}
-		m.Hub.Publish("job_updated", *j)
+		m.finishJobTerminal(j)
 		return
 	}
 
@@ -61,10 +58,7 @@ func (m *Manager) runOne(id string, ctx context.Context, cancel context.CancelFu
 			j.Error = fmt.Sprintf("internal error: %v", rec)
 			j.ProgressMsg = "Failed"
 			j.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-			if err := m.DB.UpdateJob(*j); err != nil {
-				log.Printf("[jobs] failed to persist panic failure for job %s: %v", shortID(j.ID), err)
-			}
-			m.Hub.Publish("job_updated", *j)
+			m.finishJobTerminal(j)
 		}
 	}()
 
@@ -167,10 +161,7 @@ func (m *Manager) runOne(id string, ctx context.Context, cancel context.CancelFu
 			j.ResultJSON = string(rb)
 		}
 	}
-	if err := m.DB.UpdateJob(*j); err != nil {
-		log.Printf("[jobs] failed to persist final state (%s) for job %s: %v", j.Status, shortID(j.ID), err)
-	}
-	m.Hub.Publish("job_updated", *j)
+	m.finishJobTerminal(j)
 	if j.BookSlug != "" {
 		m.Hub.Publish("library_updated", map[string]string{"slug": j.BookSlug})
 		if j.Kind == model.JobKindRender || j.Kind == model.JobKindPackage {
@@ -372,10 +363,21 @@ func (m *Manager) yieldJobToPriority(j *db.JobRow, completedCount, totalCh int) 
 	j.StartedAt = ""
 	j.FinishedAt = ""
 	j.ProgressMsg = fmt.Sprintf("Yielded to priority job (%d/%d chapters done)", completedCount, max(totalCh, 1))
+	m.queueOpMu.Lock()
 	if err := m.DB.UpdateJob(*j); err != nil {
 		log.Printf("[jobs] failed to persist priority yield for job %s: %v", shortID(j.ID), err)
 	}
-	m.pushQueue(j.ID, false)
+	m.mu.Lock()
+	delete(m.cancels, j.ID)
+	delete(m.userCancelled, j.ID)
+	m.queued[j.ID] = true
+	m.lowQ = append(m.lowQ, j.ID)
+	m.mu.Unlock()
+	m.queueOpMu.Unlock()
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
 	m.Hub.Publish("job_updated", *j)
 }
 
