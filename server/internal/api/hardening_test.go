@@ -23,6 +23,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/prep"
+	"github.com/varrovox/varrovox/server/internal/worker"
 )
 
 func TestSecurityHeadersBodyCapAndImportSlug(t *testing.T) {
@@ -499,7 +500,23 @@ func TestReaderPriorityRenderDeduplicationAndCap(t *testing.T) {
 	booksDir := filepath.Join(tmp, "books")
 	lexDir := filepath.Join(tmp, "lexicons")
 	_ = os.MkdirAll(lexDir, 0o755)
-	createTestBook(t, booksDir, "demo-book", "Demo Book", `tags = ["family"]`)
+	createTestBook(t, booksDir, "demo-book", "Demo Book", `tags = ["family"]
+[[chapters]]
+file = "02-ch2.md"
+title = "Ch 2"
+enabled = true
+[[chapters]]
+file = "03-ch3.md"
+title = "Ch 3"
+enabled = true
+[[chapters]]
+file = "04-ch4.md"
+title = "Ch 4"
+enabled = true
+[[chapters]]
+file = "05-ch5.md"
+title = "Ch 5"
+enabled = true`)
 
 	database, err := db.Open(filepath.Join(tmp, "test.db"))
 	if err != nil {
@@ -567,6 +584,10 @@ func TestReaderPriorityRenderDeduplicationAndCap(t *testing.T) {
 	r5 := postRender(5)
 	if r5.Code != http.StatusTooManyRequests {
 		t.Fatalf("ch 5: expected 429 Too Many Requests, got %d: %s", r5.Code, r5.Body.String())
+	}
+	// Out-of-bounds chapter index must be rejected with 400.
+	if rBad := postRender(9); rBad.Code != http.StatusBadRequest {
+		t.Fatalf("ch 9: expected 400 Bad Request, got %d: %s", rBad.Code, rBad.Body.String())
 	}
 }
 
@@ -640,5 +661,144 @@ func TestDevOriginVaryAndBrowseNoProbeAndUploadPruning(t *testing.T) {
 	}
 	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
 		t.Fatalf("expected stale upload session %s to be pruned, stat err=%v", staleDir, err)
+	}
+}
+
+func TestPreLaunchSecurityPass2(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	_ = os.MkdirAll(lexDir, 0o755)
+	createTestBook(t, booksDir, "family-book", "Family Book", `tags = ["family"]`)
+
+	database, err := db.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, CacheDir: filepath.Join(tmp, "cache"), DB: database}
+	if err := lib.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	hub := events.NewHub()
+	defer hub.Close()
+	fw := &fakeWorker{}
+	prepSvc := &prep.Service{Lib: lib, DB: database, Worker: fw}
+	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
+	jm.BeginShutdown()
+	defer jm.Close()
+
+	cfg := config.Config{
+		BooksDir:          booksDir,
+		LexiconsDir:       lexDir,
+		CacheDir:          filepath.Join(tmp, "cache"),
+		AuthMode:          "proxy",
+		ProxyUserHeader:   "Remote-User",
+		AdminUsers:        []string{"admin@example.com"},
+		DefaultReaderTags: []string{"family"},
+	}
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
+	defer srv.Close()
+	h := srv.Handler()
+
+	doAs := func(user, method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Remote-User", user)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Missing static assets under /assets/* must return 404 (never 200 index.html).
+	rec := doAs("admin@example.com", "GET", "/assets/nonexistent-hash.js", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing /assets/*.js expected 404, got %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	// 2. Non-admin /api/meta masks llm_provider while admin sees it.
+	adminMeta := doAs("admin@example.com", "GET", "/api/meta", "")
+	if !strings.Contains(adminMeta.Body.String(), `"llm_provider":"local"`) {
+		t.Fatalf("expected admin meta to include llm_provider=local, got %s", adminMeta.Body.String())
+	}
+	readerMeta := doAs("reader@example.com", "GET", "/api/meta", "")
+	if !strings.Contains(readerMeta.Body.String(), `"llm_provider":""`) {
+		t.Fatalf("expected reader meta to mask llm_provider, got %s", readerMeta.Body.String())
+	}
+
+	// 3. Lean-mode LocalWorker with nonexistent Python binary disables local Auto-Prep.
+	missingPyWorker := worker.NewLocalWorker("/nonexistent/varrovox-python-missing", tmp, booksDir, lexDir, filepath.Join(tmp, "cache"), 0)
+	defer missingPyWorker.Close()
+	leanPrep := &prep.Service{Lib: lib, DB: database, Worker: missingPyWorker}
+	if leanPrep.Enabled() || leanPrep.Provider() != "" {
+		t.Fatalf("expected lean prep disabled when python binary is missing, got provider=%q", leanPrep.Provider())
+	}
+
+	// 4. Non-admin jobs endpoint hides admin-only job kinds and sanitizes error text.
+	_ = database.CreateJob(db.JobRow{
+		ID: "job-admin-scan", BookSlug: "family-book", Kind: model.JobKindScan,
+		Status: model.JobStatusFailed, Error: "/secret/host/path traceback",
+	})
+	_ = database.CreateJob(db.JobRow{
+		ID: "job-reader-render", BookSlug: "family-book", Kind: model.JobKindRender,
+		Status: model.JobStatusFailed, Error: "/secret/host/path traceback",
+	})
+	recJobs := doAs("reader@example.com", "GET", "/api/jobs", "")
+	if recJobs.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs: %d", recJobs.Code)
+	}
+	if strings.Contains(recJobs.Body.String(), "job-admin-scan") {
+		t.Fatalf("non-admin must not see scan job: %s", recJobs.Body.String())
+	}
+	if strings.Contains(recJobs.Body.String(), "/secret/host/path") {
+		t.Fatalf("non-admin must not see raw job error: %s", recJobs.Body.String())
+	}
+	if recAdminJob := doAs("reader@example.com", "GET", "/api/jobs/job-admin-scan", ""); recAdminJob.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for non-admin GET on scan job, got %d", recAdminJob.Code)
+	}
+
+	// 5. Private collections owned by another user return 404 (not 403) on PATCH/DELETE/items.
+	cRec := doAs("reader@example.com", "POST", "/api/collections", `{"name":"Reader Private"}`)
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create collection: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var createdCol db.CollectionRow
+	_ = json.Unmarshal(cRec.Body.Bytes(), &createdCol)
+	if pRec := doAs("other@example.com", "PATCH", "/api/collections/"+createdCol.Slug, `{"name":"Stolen"}`); pRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for other user PATCHing private collection, got %d", pRec.Code)
+	}
+	if dRec := doAs("other@example.com", "DELETE", "/api/collections/"+createdCol.Slug, ""); dRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for other user DELETEing private collection, got %d", dRec.Code)
+	}
+
+	// 6. OPDS, Kobo, and KoSync responses carry Cache-Control: private, no-store and ignore untrusted private-IP X-Forwarded-Host.
+	tok, err := database.EnsureUserSyncToken("reader@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		"/opds/" + tok,
+		"/kobo/" + tok + "/v1/initialization",
+		"/kosync/" + tok + "/users/auth",
+	} {
+		req := httptest.NewRequest("GET", target, nil)
+		req.Host = "books.internal:8080"
+		req.RemoteAddr = "192.168.1.99:55555" // private LAN IP NOT in VARROVOX_TRUSTED_PROXIES
+		req.Header.Set("X-Forwarded-Host", "evil.attacker.test")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d %s", target, rr.Code, rr.Body.String())
+		}
+		if cc := rr.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+			t.Fatalf("%s: expected Cache-Control no-store, got %q", target, cc)
+		}
+		if strings.Contains(rr.Body.String(), "evil.attacker.test") {
+			t.Fatalf("%s: untrusted private IP spoofed X-Forwarded-Host: %s", target, rr.Body.String())
+		}
 	}
 }

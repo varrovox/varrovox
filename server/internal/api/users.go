@@ -84,11 +84,15 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 			missingBooksCount = len(mb)
 		}
 	}
+	llmProvider := ""
+	if user.IsAdmin {
+		llmProvider = s.Prep.Provider()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"voices":                   kokoroVoices,
 		"shared_lexicons":          lexs,
 		"llm_enabled":              user.IsAdmin && s.Prep.Enabled(),
-		"llm_provider":             s.Prep.Provider(),
+		"llm_provider":             llmProvider,
 		"watch_dir_enabled":        user.IsAdmin && s.Cfg.WatchDir != "",
 		"export_m4b_enabled":       user.IsAdmin && s.Cfg.ExportM4BDir != "",
 		"export_readaloud_enabled": user.IsAdmin && s.Cfg.ExportReadaloudDir != "",

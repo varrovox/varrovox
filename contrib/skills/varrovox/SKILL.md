@@ -39,7 +39,7 @@ vv books list --unassigned --fields slug,title,author,audio_source,tags
 vv books list --needs-audio --fields slug,title,author,epub_extracted,chapter_count,rendered_chapters
 
 # Search by title/author/tag
-vv books list --query "horus" --limit 25 --fields slug,title,author,series,series_index
+vv books list --query "sherlock" --limit 25 --fields slug,title,author,series,series_index
 ```
 
 Fetch full details (`vv books get <slug>`) only for the specific books you are working on.
@@ -59,19 +59,19 @@ Fetch full details (`vv books get <slug>`) only for the specific books you are w
 
 ```bash
 # 1. Inspect candidate books
-vv books list --query "cradle" --fields slug,title,author,series,series_index
+vv books list --query "sherlock" --fields slug,title,author,series,series_index
 
 # 2. Create or reuse the series idempotently
-vv series ensure "Cradle"
+vv series ensure "Sherlock Holmes"
 
 # 3. Preview setting ordered books (slug:number pairs), then apply
-vv series set-books cradle unsouled:1 soulsmith:2 blackflame:3 --dry-run
-vv series set-books cradle unsouled:1 soulsmith:2 blackflame:3
+vv series set-books sherlock-holmes a-study-in-scarlet:1 the-sign-of-the-four:2 the-hound-of-the-baskervilles:3 --dry-run
+vv series set-books sherlock-holmes a-study-in-scarlet:1 the-sign-of-the-four:2 the-hound-of-the-baskervilles:3
 
 # Optional: preview online reading order & original publication years
-vv series sync-order cradle
+vv series sync-order sherlock-holmes
 # Apply matched numbers/years when preview looks right:
-vv series sync-order cradle --apply
+vv series sync-order sherlock-holmes --apply
 ```
 
 ### 2. Clean Up Authors, Narrator Mixups, and Collections
@@ -81,16 +81,16 @@ vv series sync-order cradle --apply
 vv libraries cleanup
 
 # Merge duplicate author spelling into the canonical entry
-vv authors merge "j-l-collins" --into "jl-collins" --dry-run
-vv authors merge "j-l-collins" --into "jl-collins"
+vv authors merge "a-conan-doyle" --into "arthur-conan-doyle" --dry-run
+vv authors merge "a-conan-doyle" --into "arthur-conan-doyle"
 
 # Fix a narrator accidentally credited as author
-vv authors swap-narrator "toby-longworth" --replacement-author "Ben Counter" --dry-run
-vv authors swap-narrator "toby-longworth" --replacement-author "Ben Counter"
+vv authors swap-narrator "librivox-reader" --replacement-author "Jane Austen" --dry-run
+vv authors swap-narrator "librivox-reader" --replacement-author "Jane Austen"
 
 # Curate a collection and tag a whole series for a family shelf
-vv collections create "Kids Fantasy" --kind manual --series cradle
-vv series tag cradle --add family --add kids
+vv collections create "Classic Mysteries" --kind manual --series sherlock-holmes
+vv series tag sherlock-holmes --add family --add kids
 ```
 
 ### 3. Triage External Libraries & Ebook/Audiobook Pairing

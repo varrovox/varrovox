@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
@@ -24,6 +25,20 @@ from .tts import (
     soft_limit,
     voice_for,
 )
+
+
+def _atomic_write_wav(dst: Path, audio: np.ndarray, sample_rate: int = SR) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.wav", dir=str(dst.parent))
+    os.close(fd)
+    tmp_wav = Path(tmp_name)
+    try:
+        sf.write(tmp_wav, audio, sample_rate, subtype="PCM_16", format="WAV")
+        os.chmod(tmp_wav, 0o644)
+        os.replace(tmp_wav, dst)
+    except BaseException:
+        tmp_wav.unlink(missing_ok=True)
+        raise
 
 
 def render_chapter(
@@ -186,13 +201,7 @@ def render(
             audio, segments = render_chapter(book, ch, tts, lex, seg_index=seg_index, on_chunk=on_chunk)
         finally:
             clear_device_cache()
-        tmp_wav = wav_path.with_suffix(".tmp.wav")
-        try:
-            sf.write(tmp_wav, audio, SR, subtype="PCM_16", format="WAV")
-            os.replace(tmp_wav, wav_path)
-        except BaseException:
-            tmp_wav.unlink(missing_ok=True)
-            raise
+        _atomic_write_wav(wav_path, audio, SR)
         wav_ms = round(len(audio) * 1000 / SR)
         m4a_ms = encode_chapter_m4a(wav_path, m4a_path)
         clamp_segments_to_duration(segments, m4a_ms)
@@ -290,8 +299,7 @@ def say(
     audio = soft_limit(np.concatenate(parts))
 
     dst = Path(out_path) if out_path else (book.out / "say.wav")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(dst, audio, SR, subtype="PCM_16")
+    _atomic_write_wav(dst, audio, SR)
     return {
         "phonemes": " ".join(ps for _, ps in chunks),
         "audio_path": str(dst),
@@ -339,8 +347,7 @@ def proof(
 
     audio = soft_limit(np.concatenate(parts))
     dst = Path(out_path) if out_path else (book.out / "proof.wav")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(dst, audio, SR, subtype="PCM_16")
+    _atomic_write_wav(dst, audio, SR)
     return {
         "audio_path": str(dst),
         "entries": entries,

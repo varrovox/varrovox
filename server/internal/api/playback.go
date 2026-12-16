@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"mime"
 	"net/http"
 	"os"
@@ -223,7 +224,13 @@ func (s *Server) handleServeAudio(w http.ResponseWriter, r *http.Request) {
 		if track.NeedsTranscode || wantCompat {
 			aacPath, trErr := s.Transcode.EnsureAAC(r.Context(), track.SourcePath, track.FastFingerprint, track.BitRate, track.Channels)
 			if trErr != nil {
-				writeErr(w, http.StatusInternalServerError, fmt.Errorf("audio transcode failed: %w", trErr))
+				if errors.Is(trErr, library.ErrTranscodeBusy) {
+					w.Header().Set("Retry-After", "5")
+					writeErr(w, http.StatusServiceUnavailable, trErr)
+					return
+				}
+				log.Printf("[api] audio transcode failed for %s/%s: %v", slug, file, trErr)
+				writeErr(w, http.StatusInternalServerError, fmt.Errorf("audio transcode failed"))
 				return
 			}
 			servePath = aacPath

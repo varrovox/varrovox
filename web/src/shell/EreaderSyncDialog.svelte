@@ -23,9 +23,13 @@
   let wasOpen = false;
   $effect(() => {
     if (open && !wasOpen) {
-      if (!cfg && !loading) {
+      if (!loading) {
         void load();
       }
+    } else if (!open && wasOpen) {
+      cfg = null;
+      errMsg = '';
+      confirmResetOpen = false;
     }
     wasOpen = open;
   });
@@ -47,6 +51,9 @@
     try {
       cfg = await api.rotateMySync();
       onNotify('E-reader links reset');
+    } catch (e: unknown) {
+      const msg = e instanceof Error && e.message ? e.message : 'Failed to reset e-reader links';
+      onNotify(msg, true);
     } finally {
       rotating = false;
     }

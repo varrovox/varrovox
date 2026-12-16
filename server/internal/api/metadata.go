@@ -319,9 +319,9 @@ func (s *Server) handleStartMetadataEnrich(w http.ResponseWriter, r *http.Reques
 
 	jobSlug := "library"
 	sourceTitle := "Library metadata"
-	if strings.TrimSpace(req.SeriesSlug) != "" {
-		jobSlug = strings.TrimSpace(req.SeriesSlug)
-		if sr, err := s.DB.GetSeriesBySlug(jobSlug); err == nil && sr != nil {
+	if seriesSlug := strings.TrimSpace(req.SeriesSlug); seriesSlug != "" {
+		jobSlug = "series:" + seriesSlug
+		if sr, err := s.DB.GetSeriesBySlug(seriesSlug); err == nil && sr != nil {
 			sourceTitle = sr.Name
 		}
 	} else if len(req.Slugs) == 1 {

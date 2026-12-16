@@ -43,6 +43,20 @@ func (s *Service) httpClient() *http.Client {
 	return &http.Client{Timeout: 120 * time.Second}
 }
 
+type localAvailabilityChecker interface {
+	LocalAvailable() bool
+}
+
+func (s *Service) localWorkerAvailable() bool {
+	if s.Worker == nil {
+		return false
+	}
+	if chk, ok := s.Worker.(localAvailabilityChecker); ok {
+		return chk.LocalAvailable()
+	}
+	return true
+}
+
 // Provider returns the active Auto-Prep backend ("local", "anthropic", "openai", or "" if disabled).
 func (s *Service) Provider() string {
 	p := strings.ToLower(strings.TrimSpace(s.LLM.Provider))
@@ -50,7 +64,7 @@ func (s *Service) Provider() string {
 	case "off", "none", "disabled":
 		return ""
 	case "local":
-		if s.Worker != nil {
+		if s.localWorkerAvailable() {
 			return "local"
 		}
 		return ""
@@ -64,7 +78,7 @@ func (s *Service) Provider() string {
 	if s.LLM.BaseURL != "" && p == "openai" {
 		return "openai"
 	}
-	if p == "" && s.Worker != nil {
+	if p == "" && s.localWorkerAvailable() {
 		return "local"
 	}
 	return ""

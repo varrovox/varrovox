@@ -38,15 +38,17 @@ ENV UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng ca-certificates && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 -U varrovox
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN pip install --no-cache-dir uv \
     && uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch \
-    && /app/.venv/bin/python -c "import torch; print('torch==' + torch.__version__)" > /tmp/torch-cpu-constraint.txt \
-    && /app/.venv/bin/python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
-    && uv pip install --python /app/.venv/bin/python --index-strategy unsafe-best-match -c /tmp/torch-cpu-constraint.txt --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/requirements.txt \
-    && rm -f /tmp/torch-cpu-constraint.txt /tmp/requirements.txt \
-    && VIRTUAL_ENV=/app/.venv /app/.venv/bin/python -m spacy download en_core_web_sm
+    && TORCH_VER=$(uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header | sed -n 's/^torch==\([^ ;]*\).*/\1/p' | head -n 1) \
+    && (uv pip install --python /app/.venv/bin/python --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VER}" \
+        || uv pip install --python /app/.venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch) \
+    && uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header \
+        | grep -vE '^(torch|triton|nvidia-|cuda-)' > /tmp/requirements.txt \
+    && uv pip install --python /app/.venv/bin/python --no-deps -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt \
+    && uv pip install --python /app/.venv/bin/python https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN uv pip install --python /app/.venv/bin/python --no-deps . \
@@ -86,15 +88,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          useradd -m -u 1000 -U varrovox; \
        fi
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN python3 -m venv /app/.venv \
-    && /app/.venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /app/.venv/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/xpu \
-    && /app/.venv/bin/python -c "import torch; print('torch==' + torch.__version__)" > /tmp/torch-xpu-constraint.txt \
-    && /app/.venv/bin/python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
-    && /app/.venv/bin/pip install --no-cache-dir -c /tmp/torch-xpu-constraint.txt --extra-index-url https://download.pytorch.org/whl/xpu -r /tmp/requirements.txt \
-    && rm -f /tmp/torch-xpu-constraint.txt /tmp/requirements.txt \
-    && /app/.venv/bin/python -m spacy download en_core_web_sm
+    && /app/.venv/bin/pip install --no-cache-dir --upgrade pip uv \
+    && TORCH_VER=$(/app/.venv/bin/uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header | sed -n 's/^torch==\([^ ;]*\).*/\1/p' | head -n 1) \
+    && (/app/.venv/bin/pip install --no-cache-dir "torch==${TORCH_VER}" --index-url https://download.pytorch.org/whl/xpu \
+        || /app/.venv/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/xpu) \
+    && /app/.venv/bin/uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header \
+        | grep -vE '^(torch|triton|nvidia-|cuda-)' > /tmp/requirements.txt \
+    && /app/.venv/bin/pip install --no-cache-dir --no-deps -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt \
+    && /app/.venv/bin/pip install --no-cache-dir https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN /app/.venv/bin/pip install --no-cache-dir --no-deps . \

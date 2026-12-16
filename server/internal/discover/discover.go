@@ -105,6 +105,19 @@ type coverFlight struct {
 	err  error
 }
 
+type summaryFlight struct {
+	done    chan struct{}
+	summary string
+	err     error
+}
+
+const (
+	maxSummaryConcurrency = 4
+	maxSummaryCacheFiles  = 2000
+	maxSummaryCacheBytes  = 32 << 20
+	pruneWriteThreshold   = 64
+)
+
 type Service struct {
 	Cfg               config.Config
 	DB                *db.DB
@@ -119,10 +132,17 @@ type Service struct {
 	workCache      ttlCache[string, olWorkDetail]
 	gtSummaryCache ttlCache[int, string]
 
-	coverMu       sync.Mutex
-	coverFlights  map[string]*coverFlight
-	coverSem      chan struct{}
-	lastPruneTime time.Time
+	coverMu               sync.Mutex
+	coverFlights          map[string]*coverFlight
+	coverSem              chan struct{}
+	lastPruneTime         time.Time
+	coverWritesSincePrune int
+
+	summaryMu               sync.Mutex
+	summaryFlights          map[int]*summaryFlight
+	summarySem              chan struct{}
+	lastSummaryPruneTime    time.Time
+	summaryWritesSincePrune int
 
 	lifeMu     sync.Mutex
 	lifeCtx    context.Context
@@ -154,6 +174,8 @@ func New(cfg config.Config, database *db.DB) *Service {
 		gtSummaryCache:    newTTLCache[int, string](maxWorkCacheSize, workCacheTTL),
 		coverFlights:      map[string]*coverFlight{},
 		coverSem:          make(chan struct{}, maxCoverConcurrency),
+		summaryFlights:    map[int]*summaryFlight{},
+		summarySem:        make(chan struct{}, maxSummaryConcurrency),
 		lifeCtx:           ctx,
 		lifeCancel:        cancel,
 	}
@@ -1598,10 +1620,12 @@ func (s *Service) FetchCover(ctx context.Context, source, id, size string) (stri
 
 func (s *Service) maybePruneCoverCache(dir string) {
 	s.coverMu.Lock()
-	if time.Since(s.lastPruneTime) < coverPruneInterval {
+	s.coverWritesSincePrune++
+	if s.coverWritesSincePrune < pruneWriteThreshold && time.Since(s.lastPruneTime) < coverPruneInterval {
 		s.coverMu.Unlock()
 		return
 	}
+	s.coverWritesSincePrune = 0
 	s.lastPruneTime = time.Now()
 	s.coverMu.Unlock()
 

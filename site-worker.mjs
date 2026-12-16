@@ -3,7 +3,7 @@
 // <audio> receive RFC 9110 206 Partial Content responses with Content-Range.
 
 export function parseByteRange(header, total) {
-  if (!header || !header.startsWith("bytes=")) return { kind: "none" };
+  if (!header || !/^bytes=/i.test(header)) return { kind: "none" };
   const spec = header.slice("bytes=".length).trim();
   // Multi-range requests fall back to full 200 OK.
   if (!spec || spec.includes(",")) return { kind: "none" };
@@ -46,6 +46,25 @@ function withAcceptRanges(res) {
   });
 }
 
+function matchesIfRange(ifRangeRaw, assetHeaders) {
+  const ifRange = ifRangeRaw.trim();
+  if (!ifRange) return false;
+  // Entity-tag form (RFC 9110 §13.1.5 requires strong comparison; weak ETags must never match).
+  if (ifRange.startsWith('"') || /^W\//i.test(ifRange)) {
+    if (/^W\//i.test(ifRange)) return false;
+    const etag = (assetHeaders.get("ETag") || "").trim();
+    if (!etag || /^W\//i.test(etag)) return false;
+    return ifRange === etag;
+  }
+  // HTTP-date form: compare exact Last-Modified timestamp.
+  const lastMod = (assetHeaders.get("Last-Modified") || "").trim();
+  if (!lastMod) return false;
+  if (ifRange === lastMod) return true;
+  const reqTime = Date.parse(ifRange);
+  const resTime = Date.parse(lastMod);
+  return Number.isFinite(reqTime) && Number.isFinite(resTime) && reqTime === resTime;
+}
+
 export default {
   async fetch(request, env) {
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -65,8 +84,7 @@ export default {
     }
 
     const ifRange = request.headers.get("If-Range");
-    const etag = assetRes.headers.get("ETag");
-    if (ifRange && etag && ifRange.trim() !== etag.trim()) {
+    if (ifRange && !matchesIfRange(ifRange, assetRes.headers)) {
       return withAcceptRanges(assetRes);
     }
 
@@ -78,6 +96,7 @@ export default {
       const headers = new Headers(assetRes.headers);
       headers.set("Accept-Ranges", "bytes");
       headers.set("Content-Length", String(total));
+      headers.delete("Content-Encoding");
       return new Response(buf, { status: 200, headers });
     }
 

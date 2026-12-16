@@ -308,6 +308,9 @@ class OfflineManager {
   private removing = new Set<string>();
   private initPromise: Promise<void> | null = null;
   private userExplicitlySet = false;
+  private userVerifiedOnline = false;
+  private userVerifyPromise: Promise<boolean> | null = null;
+  private userSwitchChain: Promise<void> = Promise.resolve();
   private flushPromise: Promise<{ syncedProgress: number; syncedAnnotations: number }> | null = null;
   private flushScopeSlug: string | undefined = undefined;
   private rerunFlushAll = false;
@@ -365,33 +368,71 @@ class OfflineManager {
     }
   }
 
+  async verifyCurrentUser(opts?: { force?: boolean }): Promise<boolean> {
+    if (!this.supported) return false;
+    if (!opts?.force && this.userVerifiedOnline) {
+      return true;
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return false;
+    }
+    if (this.userVerifyPromise) {
+      return this.userVerifyPromise;
+    }
+    this.userVerifyPromise = (async () => {
+      try {
+        const meta = await api.meta();
+        this.setServerReachable(true);
+        await this.setCurrentUser(meta.current_user?.id || 'default');
+        this.userVerifiedOnline = true;
+        return true;
+      } catch (e) {
+        if (isNetworkError(e)) {
+          this.setServerReachable(false);
+        }
+        return false;
+      } finally {
+        this.userVerifyPromise = null;
+      }
+    })();
+    return this.userVerifyPromise;
+  }
+
   async setCurrentUser(userId: string): Promise<void> {
     const norm = normalizeOfflineUserId(userId);
-    this.userExplicitlySet = true;
-    writeLastUserHint(norm);
-    if (this.currentUserId === norm && getOfflineDbUser() === norm) {
-      return;
-    }
-    // Cancel any in-flight downloads from the previous user and clear in-memory state
-    // before switching to the new user's isolated IndexedDB partition.
-    for (const slug of Array.from(this.controllers.keys())) {
-      this.cancelDownload(slug);
-    }
-    this.currentUserId = norm;
-    this.savedBooks = {};
-    this.activeDownloads = {};
-    this.pendingSyncCount = 0;
-    this.storageStats = { usedOfflineBytes: 0, bookCount: 0 };
-    await setOfflineDbUser(norm);
-    if (this.supported) {
-      try {
-        await this.reloadIndex();
-        await this.refreshPendingCount();
-        await this.refreshStorageStats();
-      } catch (e) {
-        logIdbError('setCurrentUser reload', e);
+    const run = this.userSwitchChain.then(async () => {
+      this.userExplicitlySet = true;
+      writeLastUserHint(norm);
+      if (this.currentUserId === norm && getOfflineDbUser() === norm) {
+        return;
       }
-    }
+      // Cancel all in-flight downloads from the previous user and wait for them to unwind
+      // BEFORE switching IndexedDB to the new user's isolated partition.
+      const pendingSettled = Array.from(this.downloadSettled.values());
+      for (const slug of Array.from(this.controllers.keys())) {
+        this.cancelDownload(slug);
+      }
+      if (pendingSettled.length > 0) {
+        await Promise.allSettled(pendingSettled);
+      }
+      this.currentUserId = norm;
+      this.savedBooks = {};
+      this.activeDownloads = {};
+      this.pendingSyncCount = 0;
+      this.storageStats = { usedOfflineBytes: 0, bookCount: 0 };
+      await setOfflineDbUser(norm);
+      if (this.supported) {
+        try {
+          await this.reloadIndex();
+          await this.refreshPendingCount();
+          await this.refreshStorageStats();
+        } catch (e) {
+          logIdbError('setCurrentUser reload', e);
+        }
+      }
+    });
+    this.userSwitchChain = run.catch(() => {});
+    return run;
   }
 
   private async reloadIndex(): Promise<void> {
@@ -463,6 +504,7 @@ class OfflineManager {
   async cacheServerMeta(meta: ServerMeta): Promise<void> {
     if (!this.supported) return;
     await this.setCurrentUser(meta.current_user?.id || 'default');
+    this.userVerifiedOnline = true;
     try {
       await idbPutMetaCache('server_meta', meta);
     } catch (e) {
@@ -659,6 +701,7 @@ class OfflineManager {
       navigator.storage?.persist?.().catch(() => {});
     } catch {}
 
+    const ownerUserId = this.currentUserId;
     const ctrl = new AbortController();
     this.controllers.set(slug, ctrl);
     const { signal } = ctrl;
@@ -672,9 +715,9 @@ class OfflineManager {
     let checkpointed = false;
     const checkpoint = async () => {
       const rec = record;
-      if (!rec) return;
+      if (!rec || this.currentUserId !== ownerUserId) return;
       await idbUpdateBook(slug, (cur) => {
-        if (cur && normalizeOfflineUserId(cur.user_id) === this.currentUserId) {
+        if (cur && normalizeOfflineUserId(cur.user_id) === ownerUserId) {
           if (checkpointed) {
             rec.annotations = cur.annotations;
           } else {
@@ -689,7 +732,9 @@ class OfflineManager {
         return rec;
       });
       checkpointed = true;
-      this.updateSavedEntry(rec);
+      if (this.currentUserId === ownerUserId) {
+        this.updateSavedEntry(rec);
+      }
     };
     try {
       this.setDownloadProgress(slug, {
@@ -901,9 +946,9 @@ class OfflineManager {
       await this.refreshStorageStats();
       return record;
     } catch (e: any) {
-      // When the book is being removed, removeBookOffline deletes everything once we
-      // settle; writing the record back here would resurrect it as "partial".
-      if (record && !this.removing.has(slug)) {
+      // When the book is being removed or the signed-in user switched mid-download, never write
+      // or delete inside the active IndexedDB partition.
+      if (record && !this.removing.has(slug) && this.currentUserId === ownerUserId) {
         const hasAny = record.has_epub || Object.keys(record.audio_files).length > 0;
         if (hasAny) {
           record.status = 'partial';
@@ -1363,11 +1408,15 @@ class OfflineManager {
     }
   }
 
-  async flushSyncQueue(opts?: { slug?: string }): Promise<{
+  async flushSyncQueue(opts?: { slug?: string; verifyUser?: boolean }): Promise<{
     syncedProgress: number;
     syncedAnnotations: number;
   }> {
     if (!this.supported || !navigator.onLine) {
+      return { syncedProgress: 0, syncedAnnotations: 0 };
+    }
+    const verified = await this.verifyCurrentUser({ force: opts?.verifyUser });
+    if (!verified) {
       return { syncedProgress: 0, syncedAnnotations: 0 };
     }
     if (this.flushPromise) {
@@ -1398,19 +1447,21 @@ class OfflineManager {
     syncedAnnotations: number;
   }> {
     this.syncing = true;
+    const ownerUserId = this.currentUserId;
     let syncedProgress = 0;
     let syncedAnnotations = 0;
     try {
       const allOps = await idbListSyncOps();
       const ops = allOps.filter((op) => {
         if (opts?.slug && op.slug !== opts.slug) return false;
-        return normalizeOfflineUserId(op.user_id) === this.currentUserId;
+        return normalizeOfflineUserId(op.user_id) === ownerUserId;
       });
       if (ops.length === 0) return { syncedProgress: 0, syncedAnnotations: 0 };
 
       const idMap = new Map<string, string>();
 
       for (const op of ops) {
+        if (this.currentUserId !== ownerUserId) break;
         try {
           if (op.kind === 'progress') {
             const res = await api.putProgress(op.slug, {

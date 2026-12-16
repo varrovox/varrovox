@@ -6,10 +6,12 @@ import (
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,15 +31,51 @@ type syncConfigResponse struct {
 }
 
 func (s *Server) trustForwardedHeaders(remoteAddr string) bool {
-	if s.Auth != nil && s.Auth.PeerTrusted(remoteAddr) {
-		return true
+	if s.Auth != nil {
+		return s.Auth.PeerTrusted(remoteAddr)
 	}
 	ap, err := netip.ParseAddrPort(remoteAddr)
 	if err != nil {
 		return false
 	}
-	addr := ap.Addr().Unmap()
-	return addr.IsLoopback() || addr.IsPrivate()
+	return ap.Addr().Unmap().IsLoopback()
+}
+
+func isValidOriginHost(host string) bool {
+	if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t\r\n/\\@?#") {
+		return false
+	}
+	h := host
+	if strings.Contains(host, ":") {
+		parsedHost, port, err := net.SplitHostPort(host)
+		if err != nil {
+			// Allow bracketed bare IPv6 without port only if valid IP literal.
+			if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+				_, ipErr := netip.ParseAddr(host[1 : len(host)-1])
+				return ipErr == nil
+			}
+			return false
+		}
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+		h = parsedHost
+	}
+	if h == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return true
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return !strings.HasPrefix(h, ".") && !strings.HasSuffix(h, ".") && !strings.Contains(h, "..")
 }
 
 func (s *Server) requestOrigin(r *http.Request) string {
@@ -45,7 +83,7 @@ func (s *Server) requestOrigin(r *http.Request) string {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	host := r.Host
+	host := strings.TrimSpace(r.Host)
 	if s.trustForwardedHeaders(r.RemoteAddr) {
 		if xfProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfProto != "" {
 			if i := strings.IndexByte(xfProto, ','); i >= 0 {
@@ -59,12 +97,12 @@ func (s *Server) requestOrigin(r *http.Request) string {
 			if i := strings.IndexByte(xfHost, ','); i >= 0 {
 				xfHost = strings.TrimSpace(xfHost[:i])
 			}
-			if xfHost != "" && !strings.ContainsAny(xfHost, " \t\r\n/\\@") {
+			if isValidOriginHost(xfHost) {
 				host = xfHost
 			}
 		}
 	}
-	if host == "" {
+	if !isValidOriginHost(host) {
 		host = "localhost:8080"
 	}
 	return scheme + "://" + host

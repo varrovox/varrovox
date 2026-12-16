@@ -10,18 +10,66 @@ const CACHE_NAME = `varrovox-shell-${CACHE_VERSION}`;
 const ASSETS_CACHE = 'varrovox-assets-v1';
 const PRECACHE_URLS = /*__VARROVOX_PRECACHE_URLS__*/ [];
 
-function isSafeSameOriginResponse(res, expectedContentType) {
+function expectedContentTypeForPath(pathname) {
+  const lower = (pathname || '').toLowerCase();
+  if (lower === '/' || lower === '/index.html') return 'text/html';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'javascript';
+  if (lower.endsWith('.css')) return 'text/css';
+  if (lower.endsWith('.svg')) return 'image/svg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.ico')) return 'icon';
+  if (lower.endsWith('.webmanifest')) return 'json';
+  return undefined;
+}
+
+function isSafeSameOriginResponse(res, expectedContentType, pathname) {
   if (!res || !res.ok || res.type !== 'basic') return false;
+  let resPath = pathname;
   try {
-    if (new URL(res.url).origin !== self.location.origin) return false;
+    const parsed = new URL(res.url);
+    if (parsed.origin !== self.location.origin) return false;
+    if (!resPath) resPath = parsed.pathname;
   } catch {
     return false;
   }
-  if (expectedContentType) {
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (!ct.includes(expectedContentType)) return false;
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const want = expectedContentType || expectedContentTypeForPath(resPath);
+  if (want) {
+    if (!ct.includes(want)) return false;
+  } else if (resPath && resPath.startsWith('/assets/') && ct.includes('text/html')) {
+    return false;
   }
   return true;
+}
+
+const MAX_EXTRA_ASSETS_CACHE = 24;
+
+async function pruneAssetsCache() {
+  const cache = await caches.open(ASSETS_CACHE);
+  const precacheSet = new Set(Array.isArray(PRECACHE_URLS) ? PRECACHE_URLS : []);
+  const requests = await cache.keys();
+  const extras = [];
+  for (const req of requests) {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url).pathname;
+    } catch {
+      await cache.delete(req);
+      continue;
+    }
+    const resp = await cache.match(req);
+    if (!isSafeSameOriginResponse(resp, undefined, pathname)) {
+      await cache.delete(req);
+      continue;
+    }
+    if (!precacheSet.has(pathname)) {
+      extras.push(req);
+    }
+  }
+  if (extras.length > MAX_EXTRA_ASSETS_CACHE) {
+    const stale = extras.slice(0, extras.length - MAX_EXTRA_ASSETS_CACHE);
+    await Promise.all(stale.map((r) => cache.delete(r)));
+  }
 }
 
 self.addEventListener('install', (event) => {
@@ -37,7 +85,7 @@ self.addEventListener('install', (event) => {
               if (url.startsWith('/assets/') && (await assetCache.match(url))) return;
               const res = await fetch(new Request(url, { cache: 'reload' }));
               const expectHtml = url === '/' || url === '/index.html';
-              if (isSafeSameOriginResponse(res, expectHtml ? 'text/html' : undefined)) {
+              if (isSafeSameOriginResponse(res, expectHtml ? 'text/html' : undefined, url)) {
                 await targetCache.put(url, res);
               }
             } catch {
@@ -65,6 +113,7 @@ self.addEventListener('activate', (event) => {
           )
           .map((k) => caches.delete(k))
       );
+      await pruneAssetsCache().catch(() => {});
       await self.clients.claim();
     })()
   );
@@ -81,6 +130,8 @@ self.addEventListener('fetch', (event) => {
   if (
     url.origin !== self.location.origin ||
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/worker/') ||
+    url.pathname === '/worker' ||
     url.pathname.startsWith('/opds') ||
     url.pathname.startsWith('/kosync') ||
     url.pathname.startsWith('/kobo') ||
@@ -96,9 +147,9 @@ self.addEventListener('fetch', (event) => {
       (async () => {
         const cache = await caches.open(ASSETS_CACHE);
         const cached = (await cache.match(req)) || (await caches.match(req));
-        if (cached) return cached;
+        if (cached && isSafeSameOriginResponse(cached, undefined, url.pathname)) return cached;
         const res = await fetch(req);
-        if (isSafeSameOriginResponse(res)) {
+        if (isSafeSameOriginResponse(res, undefined, url.pathname)) {
           cache.put(req, res.clone()).catch(() => {});
         }
         return res;
@@ -136,7 +187,7 @@ self.addEventListener('fetch', (event) => {
       const cached = await cache.match(req);
       const networkPromise = fetch(req)
         .then((res) => {
-          if (isSafeSameOriginResponse(res)) {
+          if (isSafeSameOriginResponse(res, undefined, url.pathname)) {
             cache.put(req, res.clone()).catch(() => {});
           }
           return res;

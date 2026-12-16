@@ -143,6 +143,15 @@ func NewLocalWorker(pythonBin, rootDir, booksDir, lexiconsDir, cacheDir string, 
 	}
 }
 
+// LocalAvailable reports whether the configured Python executable exists on this host.
+func (w *LocalWorker) LocalAvailable() bool {
+	if w == nil || strings.TrimSpace(w.PythonBin) == "" {
+		return false
+	}
+	_, err := exec.LookPath(w.PythonBin)
+	return err == nil
+}
+
 func (w *LocalWorker) getSem() chan struct{} {
 	w.semInit.Do(func() {
 		if w.sem == nil {

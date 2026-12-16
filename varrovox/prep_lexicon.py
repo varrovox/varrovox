@@ -71,11 +71,19 @@ _WIKT_IPA_RE = re.compile(r"\{\{\s*IPA\s*\|\s*en\s*\|([^}]+)\}\}", re.I)
 _WIKI_PARENS_SUFFIX_RE = re.compile(r"\s*\([^)]*\)\s*$")
 
 
+MAX_HTTP_TEXT_BYTES = 16 * 1024 * 1024  # 16 MiB cap for dictionary/wiki text fetches
+
+
 def _http_get_text(url: str, *, headers: dict[str, str] | None = None, timeout: float = 45.0) -> str:
-    """Fetch a UTF-8 text resource over HTTP(S) using stdlib `urllib.request`."""
+    """Fetch a UTF-8 text resource over HTTPS using stdlib `urllib.request` with a size cap."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError(f"Refusing non-HTTPS URL: {url!r}")
     req = urllib.request.Request(url, headers=headers or {})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
+        raw = resp.read(MAX_HTTP_TEXT_BYTES + 1)
+        if len(raw) > MAX_HTTP_TEXT_BYTES:
+            raise ValueError(f"Response from {parsed.netloc} exceeds {MAX_HTTP_TEXT_BYTES} bytes")
         charset = resp.headers.get_content_charset() or "utf-8"
     return raw.decode(charset, errors="replace")
 

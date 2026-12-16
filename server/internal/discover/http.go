@@ -101,17 +101,23 @@ func IsAllowedUpstreamHost(host string) bool {
 }
 
 var blockedSpecialPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),        // RFC 1122 "This host on this network" (routes to loopback on some stacks)
 	netip.MustParsePrefix("100.64.0.0/10"),    // RFC 6598 CGNAT / Tailscale
 	netip.MustParsePrefix("192.0.0.0/24"),     // RFC 6890 IETF Protocol Assignments
 	netip.MustParsePrefix("192.0.2.0/24"),     // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),   // RFC 7526 6to4 Relay Anycast
 	netip.MustParsePrefix("198.18.0.0/15"),    // RFC 2544 Benchmarking
 	netip.MustParsePrefix("198.51.100.0/24"),  // RFC 5737 TEST-NET-2
 	netip.MustParsePrefix("203.0.113.0/24"),   // RFC 5737 TEST-NET-3
 	netip.MustParsePrefix("240.0.0.0/4"),      // Reserved / future use
+	netip.MustParsePrefix("::ffff:0:0:0/96"),  // RFC 8215 IPv4-translated
 	netip.MustParsePrefix("100::/64"),         // RFC 6666 Discard-Only
+	netip.MustParsePrefix("2001::/32"),        // RFC 4380 Teredo tunneling
 	netip.MustParsePrefix("2001:db8::/32"),    // RFC 3849 Documentation
+	netip.MustParsePrefix("2002::/16"),        // RFC 3056 6to4
 	netip.MustParsePrefix("64:ff9b::/96"),     // RFC 6052 NAT64 Well-Known Prefix
 	netip.MustParsePrefix("64:ff9b:1::/48"),   // RFC 8215 Local-Use NAT64
+	netip.MustParsePrefix("fec0::/10"),        // RFC 3879 Deprecated site-local
 }
 
 func isPublicIP(ip net.IP) bool {

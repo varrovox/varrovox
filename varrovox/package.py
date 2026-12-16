@@ -26,11 +26,15 @@ from .readaloud import package_readaloud
 
 
 def ffmeta(value) -> str:
-    return re.sub(r"([=;#\\\n])", r"\\\1", str(value))
+    normalized = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"([=;#\\\n])", r"\\\1", normalized)
 
 
 def _concat_line(p: Path) -> str:
-    escaped = str(p).replace("'", r"'\''")
+    resolved = str(p.resolve())
+    if "\n" in resolved or "\r" in resolved or "\x00" in resolved:
+        raise ValueError(f"Refusing unsafe path in ffmpeg concat list: {resolved!r}")
+    escaped = resolved.replace("'", r"'\''")
     return f"file '{escaped}'\n"
 
 
@@ -223,12 +227,16 @@ def package(
                         start = end
                     (tmp / "meta.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
                     base_cmd = [
-                        "ffmpeg", "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", str(tmp / "list.txt"),
-                        "-i", str(tmp / "meta.txt"),
+                        "ffmpeg", "-y", "-hide_banner",
+                        "-protocol_whitelist", "file",
+                        "-f", "concat", "-safe", "0", "-i", str((tmp / "list.txt").resolve()),
+                        "-protocol_whitelist", "file",
+                        "-i", str((tmp / "meta.txt").resolve()),
                     ]
                     if cover:
                         base_cmd += [
-                            "-i", str(cover), "-map", "2:v", "-c:v", _cover_video_codec(cover),
+                            "-protocol_whitelist", "file",
+                            "-i", str(cover.resolve()), "-map", "2:v", "-c:v", _cover_video_codec(cover),
                             "-disposition:v", "attached_pic",
                         ]
                     base_cmd += ["-map", "0:a", "-map_metadata", "1", "-map_chapters", "1"]
@@ -265,11 +273,14 @@ def package(
             mp3_dir.mkdir(parents=True, exist_ok=True)
             for i, (ch, src) in enumerate(zip(active_chapters, audio_sources), 1):
                 name = mp3_dir / f"{i:02d} - {safe_name(ch['title'])}.mp3"
-                tmp_mp3 = name.with_suffix(".tmp.mp3")
-                cmd = ["ffmpeg", "-y", "-hide_banner", "-i", str(src)]
+                fd_mp3, tmp_mp3_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.mp3", dir=str(mp3_dir))
+                os.close(fd_mp3)
+                tmp_mp3 = Path(tmp_mp3_name)
+                cmd = ["ffmpeg", "-y", "-hide_banner", "-protocol_whitelist", "file", "-i", str(src.resolve())]
                 if cover:
                     cmd += [
-                        "-i", str(cover), "-map", "0:a", "-map", "1:v", "-c:v", _cover_video_codec(cover),
+                        "-protocol_whitelist", "file",
+                        "-i", str(cover.resolve()), "-map", "0:a", "-map", "1:v", "-c:v", _cover_video_codec(cover),
                         "-disposition:v", "attached_pic",
                         "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)",
                     ]
@@ -280,6 +291,7 @@ def package(
                 cmd += ["-c:a", "libmp3lame", "-b:a", "96k", "-id3v2_version", "3", str(tmp_mp3)]
                 try:
                     run_ffmpeg(cmd, context="ffmpeg mp3 packaging")
+                    os.chmod(tmp_mp3, 0o644)
                     os.replace(tmp_mp3, name)
                 except BaseException:
                     tmp_mp3.unlink(missing_ok=True)

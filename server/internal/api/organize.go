@@ -775,6 +775,13 @@ func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) canViewCollectionMeta(user auth.User, c *db.CollectionRow) bool {
+	if c == nil {
+		return false
+	}
+	return c.OwnerUserID == "" || c.OwnerUserID == user.ID
+}
+
 func (s *Server) canEditCollection(user auth.User, c *db.CollectionRow) bool {
 	if c == nil {
 		return false
@@ -783,6 +790,23 @@ func (s *Server) canEditCollection(user auth.User, c *db.CollectionRow) bool {
 		return user.IsAdmin
 	}
 	return c.OwnerUserID == user.ID
+}
+
+func (s *Server) filterVisibleSeriesIDs(user auth.User, ids []string) []string {
+	if len(ids) == 0 || user.IsAdmin {
+		return ids
+	}
+	snap, err := s.buildOrgSnapshot(user)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := snap.seriesSummaries[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) {
@@ -815,6 +839,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 			seriesIDs = append(seriesIDs, sr.ID)
 		}
 	}
+	seriesIDs = s.filterVisibleSeriesIDs(user, seriesIDs)
 	validBooks := make([]string, 0, len(req.BookSlugs))
 	for _, bs := range req.BookSlugs {
 		if s.canAccessSlug(user, bs) {
@@ -835,7 +860,7 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 	user := auth.FromContext(r.Context())
 	slug := r.PathValue("slug")
 	cur, err := s.DB.GetCollectionBySlug(slug)
-	if err != nil || cur == nil {
+	if err != nil || cur == nil || !s.canViewCollectionMeta(user, cur) {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("collection %q not found", slug))
 		return
 	}
@@ -869,7 +894,11 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 			ownerUserID = &uid
 		}
 	}
-	updated, err := s.DB.UpdateCollection(slug, req.Name, req.Description, req.Kind, req.CoverPath, req.CollapseOnShelf, ownerUserID)
+	coverPath := req.CoverPath
+	if !user.IsAdmin {
+		coverPath = nil
+	}
+	updated, err := s.DB.UpdateCollection(slug, req.Name, req.Description, req.Kind, coverPath, req.CollapseOnShelf, ownerUserID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -882,7 +911,7 @@ func (s *Server) handleDeleteCollection(w http.ResponseWriter, r *http.Request) 
 	user := auth.FromContext(r.Context())
 	slug := r.PathValue("slug")
 	cur, err := s.DB.GetCollectionBySlug(slug)
-	if err != nil || cur == nil {
+	if err != nil || cur == nil || !s.canViewCollectionMeta(user, cur) {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("collection %q not found", slug))
 		return
 	}
@@ -902,7 +931,7 @@ func (s *Server) handleModifyCollectionItems(w http.ResponseWriter, r *http.Requ
 	user := auth.FromContext(r.Context())
 	slug := r.PathValue("slug")
 	cur, err := s.DB.GetCollectionBySlug(slug)
-	if err != nil || cur == nil {
+	if err != nil || cur == nil || !s.canViewCollectionMeta(user, cur) {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("collection %q not found", slug))
 		return
 	}
@@ -947,7 +976,7 @@ func (s *Server) handleModifyCollectionItems(w http.ResponseWriter, r *http.Requ
 				allowedBooks = append(allowedBooks, bs)
 			}
 		}
-		if err := s.DB.AddCollectionItems(cur.ID, allowedBooks, resolveSeriesIDs(req.Series)); err != nil {
+		if err := s.DB.AddCollectionItems(cur.ID, allowedBooks, s.filterVisibleSeriesIDs(user, resolveSeriesIDs(req.Series))); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}

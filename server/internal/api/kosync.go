@@ -22,6 +22,7 @@ import (
 //
 // Also supports header-based auth (x-auth-key = sync_token or md5(sync_token)) on /kosync/...
 func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, bool) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if tok := strings.TrimSpace(r.PathValue("token")); tok != "" {
 		if u, ok := s.authBySyncToken(tok); ok {
 			return u, true
@@ -102,12 +103,8 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if book == nil {
+	if book == nil || !s.canAccessSlug(u, book.Slug) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"message": fmt.Sprintf("Document %q not found in library", doc)})
-		return
-	}
-	if !s.canAccessSlug(u, book.Slug) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Forbidden"})
 		return
 	}
 
@@ -185,12 +182,8 @@ func (s *Server) handleKoSyncGetProgress(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if book == nil {
+	if book == nil || !s.canAccessSlug(u, book.Slug) {
 		writeJSON(w, http.StatusOK, map[string]any{})
-		return
-	}
-	if !s.canAccessSlug(u, book.Slug) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Forbidden"})
 		return
 	}
 	prog, err := s.DB.GetProgress(u.ID, book.Slug)

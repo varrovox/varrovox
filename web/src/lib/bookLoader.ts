@@ -46,18 +46,27 @@ export async function loadBookOfflineFirst(
   await offline.init();
   if (opts.isCancelled?.()) return cancelled();
 
-  const localRec = await offline.getBookRecord(slug);
+  let localRec = await offline.getBookRecord(slug);
   if (opts.isCancelled?.()) return cancelled();
 
-  const localAudioFiles = new Set(Object.keys(localRec?.audio_files || {}));
+  let localAudioFiles = new Set(Object.keys(localRec?.audio_files || {}));
   if (localRec?.has_cover) {
     covers.ensureOffline(slug, { eager: true });
   }
 
   if (!offline.isOffline) {
     try {
-      await offline.flushSyncQueue({ slug }).catch(() => {});
+      // Confirm live signed-in user identity before flushing queued offline edits or
+      // merging server metadata into IndexedDB (prevents cross-user contamination on shared devices).
+      const userVerified = await offline.verifyCurrentUser();
       if (opts.isCancelled?.()) return cancelled();
+      if (userVerified) {
+        localRec = await offline.getBookRecord(slug);
+        if (opts.isCancelled?.()) return cancelled();
+        localAudioFiles = new Set(Object.keys(localRec?.audio_files || {}));
+        await offline.flushSyncQueue({ slug }).catch(() => {});
+        if (opts.isCancelled?.()) return cancelled();
+      }
 
       const detailPromise = api.getBook(slug);
       const annotationsPromise = opts.includeAnnotations
@@ -78,7 +87,7 @@ export async function loadBookOfflineFirst(
       if (opts.isCancelled?.()) return cancelled();
 
       offline.setServerReachable(true);
-      if (localRec && opts.syncCache) {
+      if (userVerified && localRec && opts.syncCache) {
         await offline.syncCachedBookMetadata(slug, detail, alignment, annotations);
       }
 

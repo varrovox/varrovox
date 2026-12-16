@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/varrovox/varrovox/server/internal/fsutil"
@@ -19,6 +20,9 @@ import (
 
 const (
 	maxEPUBInlineBootstrapBytes = 512 << 10 // 512 KiB max per inlined XML bootstrap file
+	maxEPUBInlineTotalBytes     = 2 << 20   // 2 MiB cumulative inline budget per manifest
+	maxEPUBBootstrapNavItems    = 2         // cap OPF nav documents inlined per manifest
+	maxEPUBBootstrapNCXItems    = 1         // cap NCX documents inlined per manifest
 	maxEPUBEntryReadBytes       = 64 << 20  // 64 MiB cap per single entry read
 )
 
@@ -32,6 +36,20 @@ type EPUBManifest struct {
 	Inline  map[string]string `json:"inline"`
 }
 
+func (s *Service) slugSegLock(slug string) *sync.Mutex {
+	s.segMu.Lock()
+	defer s.segMu.Unlock()
+	if s.segLocks == nil {
+		s.segLocks = map[string]*sync.Mutex{}
+	}
+	mu, ok := s.segLocks[slug]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.segLocks[slug] = mu
+	}
+	return mu
+}
+
 // EnsureSegmentedEPUB builds (or returns cached) an audio-free EPUB containing original assets
 // plus pre-segmented `xhtml/` spine files (`<span id="pXXX-sYYYY">`) so `foliate-js`
 // can render authentic publisher layout while streaming `.m4a` chapter audio independently.
@@ -40,6 +58,9 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	mu := s.slugSegLock(slug)
+	mu.Lock()
+	defer mu.Unlock()
 	origPath, origErr := s.ResolveOriginalEPUB(slug)
 	xhtmlDir := filepath.Join(dir, "xhtml")
 	segJSON := filepath.Join(dir, "segments.json")
@@ -343,15 +364,23 @@ func parseOPFBootstrapHrefs(opfPath string, opfXML []byte) []string {
 			}
 		}
 	}
+	navCount := 0
+	ncxCount := 0
 	for _, it := range items {
+		isNav := false
 		for _, prop := range strings.Fields(it.properties) {
 			if prop == "nav" {
-				addHref(it.href)
+				isNav = true
 				break
 			}
 		}
-		if (spineTocID != "" && it.id == spineTocID) || it.mediaType == "application/x-dtbncx+xml" {
+		if isNav && navCount < maxEPUBBootstrapNavItems {
 			addHref(it.href)
+			navCount++
+		}
+		if ((spineTocID != "" && it.id == spineTocID) || it.mediaType == "application/x-dtbncx+xml") && ncxCount < maxEPUBBootstrapNCXItems {
+			addHref(it.href)
+			ncxCount++
 		}
 	}
 	return out
@@ -383,6 +412,7 @@ func (s *Service) BuildEPUBManifest(slug string) (*EPUBManifest, error) {
 	}
 
 	inline := map[string]string{}
+	inlineTotal := 0
 	tryInline := func(name string, maxBytes int64) []byte {
 		f, ok := byName[name]
 		if !ok {
@@ -393,8 +423,9 @@ func (s *Service) BuildEPUBManifest(slug string) (*EPUBManifest, error) {
 			return nil
 		}
 		if _, done := inline[name]; !done {
-			if text, ok := decodeInlineEPUBText(raw); ok {
+			if text, ok := decodeInlineEPUBText(raw); ok && inlineTotal+len(text) <= maxEPUBInlineTotalBytes {
 				inline[name] = text
+				inlineTotal += len(text)
 			}
 		}
 		return raw

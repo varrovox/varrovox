@@ -24,7 +24,7 @@ __pycache__
 .pytest_cache
 .ruff_cache
 web/node_modules
-server/internal/api/dist/assets
+server/internal/api/dist
 
 # Static landing site & docs not needed in the container image
 site

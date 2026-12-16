@@ -844,8 +844,11 @@ def _split_pdf_into_chapters(
 
 def convert_pdf_to_epub(src_path: Path, out_epub: Path, source_format: str = "pdf") -> ConversionResult:
     """Convert a text PDF into a clean reflowable EPUB3 using layout-aware extraction."""
+    from .convert import _check_file_size_limit
+
     src_path = Path(src_path)
     out_epub = Path(out_epub)
+    _check_file_size_limit(src_path)
 
     meta, outlines, pages = _extract_pdf_document(src_path)
     total_pages = len(pages)

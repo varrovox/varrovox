@@ -513,6 +513,80 @@ class TestUntrustedEpubPaths(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     safe_zip_read(zf, "big.xhtml", max_bytes=4096, budget=budget)
 
+    def test_xhtml_allowlist_svg_smil_opf_path_and_strict_image_sniff(self):
+        from varrovox.epub_build import media_type_for_bytes, sanitize_uri
+        from varrovox.package import _concat_line, ffmeta
+        from varrovox.xmlutil import TocNode, build_nav_xhtml, read_epub_package
+
+        # 1. SVG SMIL tags, data:image/svg+xml, srcset, and root <script> are stripped.
+        svg_html = (
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<a href="x"><set attributeName="href" to="javascript:alert(1)"/></a>'
+            b'<foreignObject><div>hidden</div></foreignObject>'
+            b'</svg>'
+            b'<p><a href="data:image/svg+xml;base64,PHN2Zz4=">bad</a>'
+            b'<img src="data:image/svg+xml;base64,PHN2Zz4=" srcset="evil.jpg 2x" alt="x"/>'
+            b'<a href="\\\\evil.example/pwn">bslash</a> Safe text.</p>'
+            b'</body></html>'
+        )
+        tagged, _ = segment_xhtml(svg_html, 0, "ch1.xhtml")
+        for forbidden in (b"<set", b"javascript:", b"foreignObject", b"data:image/svg+xml", b"srcset", b"evil.example"):
+            self.assertNotIn(forbidden, tagged)
+        self.assertIn(b"Safe text.", tagged)
+
+        root_script, _ = segment_xhtml(b"<script>alert(1)</script>", 0, "ch1.xhtml")
+        self.assertNotIn(b"alert(1)", root_script)
+        self.assertNotIn(b"<script", root_script)
+
+        # 2. sanitize_uri rejects leading backslash protocol-relative URLs.
+        self.assertEqual(sanitize_uri("href", r"\\evil.example/x"), "")
+        self.assertEqual(sanitize_uri("src", r"\\evil.example/x.png"), "")
+
+        # 3. media_type_for_bytes never trusts .jpg/.png filename extensions over magic bytes.
+        self.assertEqual(media_type_for_bytes(b"<html>not an image</html>", "fake.jpg"), "application/octet-stream")
+        self.assertEqual(media_type_for_bytes(b"\xff\xd8\xff\xe0rest", "anything.bin"), "image/jpeg")
+
+        # 4. read_epub_package rejects escaping opf_path; build_nav_xhtml drops javascript:/escaping hrefs.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_epub = Path(tmp) / "bad-opf.epub"
+            with zipfile.ZipFile(bad_epub, "w") as zf:
+                zf.writestr(
+                    "META-INF/container.xml",
+                    '<?xml version="1.0"?><container version="1.0" '
+                    'xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="../escape.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+                    '</container>',
+                )
+                zf.writestr("../escape.opf", "<package/>")
+            with zipfile.ZipFile(bad_epub, "r") as zf:
+                with self.assertRaises(ValueError):
+                    read_epub_package(zf)
+
+        nav = build_nav_xhtml("T", [
+            TocNode(title="Bad JS", href="javascript:alert(1)"),
+            TocNode(title="Bad Esc", href="../../etc/passwd"),
+            TocNode(title="Good", href="OEBPS/ch1.xhtml"),
+        ], nav_zip_path="OEBPS/nav.xhtml")
+        self.assertNotIn(b"javascript:", nav)
+        self.assertNotIn(b"etc/passwd", nav)
+        self.assertIn(b"ch1.xhtml", nav)
+
+        # 5. ffmpeg concat & metadata escaping harden against newline/CR injection.
+        self.assertEqual(ffmeta("a\r\nb=c"), "a\\\nb\\=c")
+        with self.assertRaises(ValueError):
+            _concat_line(Path("/tmp/bad\nfile 'http://evil'"))
+
+        # 6. Book path helpers reject escaping chapter scripts and lexicon names.
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "demo"
+            (bdir / "script").mkdir(parents=True)
+            b = Book(dir=bdir, meta={"title": "Demo", "lexicons": ["../evil"], "chapters": [{"file": "../secret.txt"}]})
+            with self.assertRaises(ValueError):
+                b.script(b.chapters[0])
+            with self.assertRaises(ValueError):
+                b.lexicon_paths(Path(tmp) / "lexicons")
+
 
 class TestRealEpubEndToEnd(unittest.TestCase):
     def test_epub2_multi_spine_and_epub3_readaloud_builds(self):

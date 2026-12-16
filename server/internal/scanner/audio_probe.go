@@ -103,9 +103,10 @@ type ffprobeOutput struct {
 func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) {
 	cmd := exec.CommandContext(ctx,
 		"ffprobe", "-v", "quiet",
+		"-protocol_whitelist", "file",
 		"-print_format", "json",
 		"-show_format", "-show_streams", "-show_chapters",
-		filePath,
+		"-i", filePath,
 	)
 	out, err := cmd.Output()
 	if err != nil {
@@ -669,6 +670,7 @@ func ExtractEmbeddedCover(ctx context.Context, trackPath, outPath, picCodec stri
 	}
 	cmd := exec.CommandContext(ctx,
 		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-protocol_whitelist", "file",
 		"-i", trackPath,
 		"-an", "-map", "0:v:0", "-frames:v", "1", "-c:v", vcodec,
 		outPath,

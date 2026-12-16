@@ -53,7 +53,7 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		filtered := make([]db.JobRow, 0, len(list))
 		finishedSeen := 0
 		for _, j := range list {
-			if j.BookSlug == "" || !s.canAccessSlug(user, j.BookSlug) {
+			if !isReaderVisibleJobKind(j.Kind) || j.BookSlug == "" || !s.canAccessSlug(user, j.BookSlug) {
 				continue
 			}
 			isActive := j.Status == model.JobStatusRunning || j.Status == model.JobStatusQueued
@@ -90,7 +90,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !user.IsAdmin {
-		if j.BookSlug == "" || !s.canAccessSlug(user, j.BookSlug) {
+		if !isReaderVisibleJobKind(j.Kind) || j.BookSlug == "" || !s.canAccessSlug(user, j.BookSlug) {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("job %q not found", id))
 			return
 		}
@@ -208,7 +208,7 @@ func (s *Server) canUserSeeEvent(u auth.User, ev events.Event) bool {
 	}
 	switch d := ev.Data.(type) {
 	case db.JobRow:
-		return d.BookSlug != "" && s.canAccessSlug(u, d.BookSlug)
+		return isReaderVisibleJobKind(d.Kind) && d.BookSlug != "" && s.canAccessSlug(u, d.BookSlug)
 	case map[string]any:
 		if slug, ok := d["slug"].(string); ok {
 			if slug == "*" && ev.Type == "library_updated" {
@@ -227,6 +227,40 @@ func (s *Server) canUserSeeEvent(u auth.User, ev events.Event) bool {
 	return false
 }
 
+const (
+	maxSSEPerUser = 16
+	maxSSEGlobal  = 256
+)
+
+func (s *Server) acquireSSESlot(userID string) bool {
+	uid := strings.ToLower(strings.TrimSpace(userID))
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	if s.sseByUser == nil {
+		s.sseByUser = map[string]int{}
+	}
+	if s.sseTotal >= maxSSEGlobal || s.sseByUser[uid] >= maxSSEPerUser {
+		return false
+	}
+	s.sseTotal++
+	s.sseByUser[uid]++
+	return true
+}
+
+func (s *Server) releaseSSESlot(userID string) {
+	uid := strings.ToLower(strings.TrimSpace(userID))
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	if s.sseTotal > 0 {
+		s.sseTotal--
+	}
+	if n := s.sseByUser[uid]; n <= 1 {
+		delete(s.sseByUser, uid)
+	} else {
+		s.sseByUser[uid] = n - 1
+	}
+}
+
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -234,6 +268,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := auth.FromContext(r.Context())
+	if !s.acquireSSESlot(user.ID) {
+		w.Header().Set("Retry-After", "10")
+		writeErr(w, http.StatusTooManyRequests, fmt.Errorf("too many active event streams"))
+		return
+	}
+	defer s.releaseSSESlot(user.ID)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")

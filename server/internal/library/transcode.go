@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,26 +15,38 @@ import (
 )
 
 const (
-	transcodeJobTimeout = 15 * time.Minute
-	evictGraceWindow    = 60 * time.Second
+	transcodeJobTimeout      = 15 * time.Minute
+	evictGraceWindow         = 60 * time.Second
+	defaultMaxConcurrent     = 3
+	defaultOrphanCancelGrace = 15 * time.Second
 )
 
+// ErrTranscodeBusy is returned when too many distinct audio tracks are transcoding concurrently.
+var ErrTranscodeBusy = errors.New("audio transcoder busy; retry shortly")
+
 type transcodeCall struct {
-	done    chan struct{}
-	waiters int
-	path    string
-	err     error
+	done          chan struct{}
+	waiters       int // coalesced secondary callers (for InflightWaiters)
+	activeCallers int // total live callers (initiator + coalesced)
+	orphanTimer   *time.Timer
+	cancelFn      context.CancelFunc
+	finished      bool
+	path          string
+	err           error
 }
 
 // TranscodeCache lazily transcodes incompatible external audio tracks (e.g. .wma, or .ogg on Safari)
 // into faststart AAC .m4a files under <CacheDir>/transcode/, deduplicating concurrent Range requests
-// via single-flight with a detached transcode context (so an aborted browser Range probe never kills
-// the shared ffmpeg job for waiting callers) and bounding disk usage via mutex-serialized LRU eviction.
+// via single-flight with a bounded semaphore, orphan cancellation, and mutex-serialized LRU eviction.
 type TranscodeCache struct {
-	dir      string
-	maxBytes int64
-	RunFn    func(ctx context.Context, srcPath, dstTmp string, bitRate, channels int) error
+	dir               string
+	maxBytes          int64
+	MaxConcurrent     int
+	OrphanCancelGrace time.Duration
+	RunFn             func(ctx context.Context, srcPath, dstTmp string, bitRate, channels int) error
 
+	semInit  sync.Once
+	sem      chan struct{}
 	mu       sync.Mutex
 	inflight map[string]*transcodeCall
 	evictMu  sync.Mutex
@@ -44,11 +57,34 @@ func NewTranscodeCache(cacheDir string, maxGB int) *TranscodeCache {
 		maxGB = 5
 	}
 	return &TranscodeCache{
-		dir:      filepath.Join(cacheDir, "transcode"),
-		maxBytes: int64(maxGB) << 30,
-		RunFn:    defaultTranscodeAAC,
-		inflight: map[string]*transcodeCall{},
+		dir:               filepath.Join(cacheDir, "transcode"),
+		maxBytes:          int64(maxGB) << 30,
+		MaxConcurrent:     defaultMaxConcurrent,
+		OrphanCancelGrace: defaultOrphanCancelGrace,
+		RunFn:             defaultTranscodeAAC,
+		inflight:          map[string]*transcodeCall{},
 	}
+}
+
+func (c *TranscodeCache) maxConcurrent() int {
+	if c.MaxConcurrent > 0 {
+		return c.MaxConcurrent
+	}
+	return defaultMaxConcurrent
+}
+
+func (c *TranscodeCache) orphanGrace() time.Duration {
+	if c.OrphanCancelGrace > 0 {
+		return c.OrphanCancelGrace
+	}
+	return defaultOrphanCancelGrace
+}
+
+func (c *TranscodeCache) getSem() chan struct{} {
+	c.semInit.Do(func() {
+		c.sem = make(chan struct{}, c.maxConcurrent())
+	})
+	return c.sem
 }
 
 func targetAACBitrate(bitRate, channels int) string {
@@ -71,6 +107,7 @@ func defaultTranscodeAAC(ctx context.Context, srcPath, dstTmp string, bitRate, c
 	targetBR := targetAACBitrate(bitRate, channels)
 	cmd := exec.CommandContext(ctx,
 		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-protocol_whitelist", "file",
 		"-i", srcPath,
 		"-vn", "-sn", "-dn", "-map", "0:a:0",
 		"-c:a", "aac", "-b:a", targetBR,
@@ -106,6 +143,30 @@ func (c *TranscodeCache) InflightWaiters() int {
 	return total
 }
 
+func (c *TranscodeCache) releaseCaller(call *transcodeCall, wasWaiter bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if wasWaiter && call.waiters > 0 {
+		call.waiters--
+	}
+	if call.activeCallers > 0 {
+		call.activeCallers--
+	}
+	if call.activeCallers == 0 && !call.finished && call.orphanTimer == nil {
+		grace := c.orphanGrace()
+		call.orphanTimer = time.AfterFunc(grace, func() {
+			c.mu.Lock()
+			cancel := call.cancelFn
+			stillOrphaned := call.activeCallers == 0 && !call.finished
+			call.orphanTimer = nil
+			c.mu.Unlock()
+			if stillOrphaned && cancel != nil {
+				cancel()
+			}
+		})
+	}
+}
+
 func (c *TranscodeCache) EnsureAAC(ctx context.Context, srcPath, fingerprint string, bitRate, channels int) (string, error) {
 	targetBR := targetAACBitrate(bitRate, channels)
 	key := c.cacheKey(srcPath, fingerprint) + "-" + targetBR
@@ -119,12 +180,13 @@ func (c *TranscodeCache) EnsureAAC(ctx context.Context, srcPath, fingerprint str
 	c.mu.Lock()
 	if call, ok := c.inflight[key]; ok {
 		call.waiters++
+		call.activeCallers++
+		if call.orphanTimer != nil {
+			call.orphanTimer.Stop()
+			call.orphanTimer = nil
+		}
 		c.mu.Unlock()
-		defer func() {
-			c.mu.Lock()
-			call.waiters--
-			c.mu.Unlock()
-		}()
+		defer c.releaseCaller(call, true)
 		select {
 		case <-call.done:
 			return call.path, call.err
@@ -132,19 +194,49 @@ func (c *TranscodeCache) EnsureAAC(ctx context.Context, srcPath, fingerprint str
 			return "", ctx.Err()
 		}
 	}
-	call := &transcodeCall{done: make(chan struct{})}
+	maxInflight := c.maxConcurrent() * 2
+	if maxInflight < 6 {
+		maxInflight = 6
+	}
+	if len(c.inflight) >= maxInflight {
+		c.mu.Unlock()
+		return "", ErrTranscodeBusy
+	}
+	tctx, cancel := context.WithTimeout(context.Background(), transcodeJobTimeout)
+	call := &transcodeCall{
+		done:          make(chan struct{}),
+		activeCallers: 1,
+		cancelFn:      cancel,
+	}
 	c.inflight[key] = call
 	c.mu.Unlock()
+	defer c.releaseCaller(call, false)
 
-	// Run the shared transcode in a goroutine with a detached bounded context so Caller 1
-	// cancelling an initial browser Range probe never poisons Caller 2 waiting on call.done.
+	// Run the shared transcode in a goroutine with a bounded semaphore and orphan cancellation so
+	// Caller 1 cancelling an initial browser Range probe never poisons Caller 2, while disconnected
+	// bursts cannot run unbounded parallel 15-minute ffmpeg jobs.
 	go func() {
 		defer func() {
+			cancel()
 			c.mu.Lock()
+			call.finished = true
+			if call.orphanTimer != nil {
+				call.orphanTimer.Stop()
+				call.orphanTimer = nil
+			}
 			delete(c.inflight, key)
 			c.mu.Unlock()
 			close(call.done)
 		}()
+
+		sem := c.getSem()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-tctx.Done():
+			call.err = tctx.Err()
+			return
+		}
 
 		if err := os.MkdirAll(c.dir, 0o755); err != nil {
 			call.err = err
@@ -157,9 +249,6 @@ func (c *TranscodeCache) EnsureAAC(ctx context.Context, srcPath, fingerprint str
 		}
 		tmpPath := tmp.Name()
 		_ = tmp.Close()
-
-		tctx, cancel := context.WithTimeout(context.Background(), transcodeJobTimeout)
-		defer cancel()
 
 		run := c.RunFn
 		if run == nil {
@@ -203,7 +292,8 @@ func (c *TranscodeCache) evictLRU(protectPath string) {
 		size int64
 		mt   time.Time
 	}
-	var files []item
+	var oldFiles []item
+	var recentFiles []item
 	var total int64
 	cutoff := time.Now().Add(-evictGraceWindow)
 	for _, e := range entries {
@@ -216,25 +306,43 @@ func (c *TranscodeCache) evictLRU(protectPath string) {
 		}
 		full := filepath.Join(c.dir, e.Name())
 		total += info.Size()
-		if full == protectPath || info.ModTime().After(cutoff) {
+		if full == protectPath {
 			continue
 		}
-		files = append(files, item{
+		it := item{
 			path: full,
 			size: info.Size(),
 			mt:   info.ModTime(),
-		})
+		}
+		if info.ModTime().After(cutoff) {
+			recentFiles = append(recentFiles, it)
+		} else {
+			oldFiles = append(oldFiles, it)
+		}
 	}
 	if total <= c.maxBytes {
 		return
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].mt.Before(files[j].mt) })
-	for _, f := range files {
+	sort.Slice(oldFiles, func(i, j int) bool { return oldFiles[i].mt.Before(oldFiles[j].mt) })
+	for _, f := range oldFiles {
 		if total <= c.maxBytes {
 			break
 		}
 		if os.Remove(f.path) == nil {
 			total -= f.size
+		}
+	}
+	// If burst transcodes still exceed 1.5x maxBytes, override the grace window for non-protected files.
+	hardCap := c.maxBytes + c.maxBytes/2
+	if total > hardCap && len(recentFiles) > 0 {
+		sort.Slice(recentFiles, func(i, j int) bool { return recentFiles[i].mt.Before(recentFiles[j].mt) })
+		for _, f := range recentFiles {
+			if total <= hardCap {
+				break
+			}
+			if os.Remove(f.path) == nil {
+				total -= f.size
+			}
 		}
 	}
 }

@@ -2,13 +2,18 @@ services:
   # All-in-one self-hosted server + on-demand local Kokoro worker
   # Run: docker compose up --build
   varrovox:
+    # Or use a prebuilt release image instead of building locally:
+    # image: ghcr.io/varrovox/varrovox:latest
     build:
       context: .
       target: local-worker
+    # Optional: override UID/GID or add media group IDs on NAS/Linux hosts whose files aren't owned by 1000:1000:
+    # user: "${UID:-1000}:${GID:-1000}"
+    # group_add: ["100"]
     ports:
-      # Loopback-only by default while VARROVOX_AUTH_MODE=none; use "8080:8080" on a trusted LAN
+      # Loopback-only by default while VARROVOX_AUTH_MODE=none; use "${VARROVOX_PORT:-8080}:8080" on a trusted LAN
       # or expose behind a reverse proxy / Cloudflare Tunnel with auth configured below.
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${VARROVOX_PORT:-8080}:8080"
     environment:
       VARROVOX_ADDR: ":8080"
       VARROVOX_WORKER_IDLE: "5m"
@@ -34,7 +39,8 @@ services:
       # VARROVOX_EXPORT_M4B_DIR: "/data/exports/m4b"
       # VARROVOX_EXPORT_READALOUD_DIR: "/data/exports/readaloud"
       # Auto-Prep defaults to "local" (IPA dictionary + Wikipedia/Wiktionary + ModernBERT NLI; optional neural G2P).
-      # Set VARROVOX_LLM_PROVIDER to "anthropic", "openai", "local", or "off" to override:
+      # Set VARROVOX_LLM_PROVIDER to "anthropic", "openai", "local", or "off" to override
+      # (ambient ANTHROPIC_API_KEY / OPENAI_API_KEY are ignored unless the matching provider is explicitly selected):
       # VARROVOX_LLM_PROVIDER: "local" # or "anthropic" | "openai" | "off"
       # VARROVOX_LLM_API_KEY: ""
       # VARROVOX_LLM_MODEL: ""
@@ -42,7 +48,8 @@ services:
     volumes:
       # Bundled shared lexicons are seeded automatically into /data/lexicons on first boot.
       - varrovox_data:/data
-      # Or use a host bind mount instead (run `mkdir -p data` first on Linux so it's owned by UID 1000):
+      # Or use a host bind mount instead (ensure ownership matches the container user, e.g. `chown -R 1000:1000 data`,
+      # or set `user: "${UID:-1000}:${GID:-1000}"` above):
       # - ./data:/data
     restart: unless-stopped
 
@@ -50,14 +57,16 @@ services:
   # audiobook scanning & transcoding, without Python). Ideal for browsing, streaming,
   # and e-reader sync on already-prepared libraries. (EPUB extraction, scanning, prep,
   # alignment, and packaging require the default `varrovox` local-worker service.)
-  # Run: docker compose --profile lean up --build varrovox-lean
+  # IMPORTANT: pass the service name `varrovox-lean` so Compose does not also start `varrovox` on port 8080:
+  #   docker compose --profile lean up --build varrovox-lean
   varrovox-lean:
     profiles: ["lean"]
+    # image: ghcr.io/varrovox/varrovox:lean
     build:
       context: .
       target: server-only
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${VARROVOX_PORT:-8080}:8080"
     environment:
       VARROVOX_ADDR: ":8080"
       # Optional: offload Kokoro rendering to a remote `varrovox agent`

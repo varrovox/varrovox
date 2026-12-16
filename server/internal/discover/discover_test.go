@@ -399,7 +399,7 @@ func TestStreamErrorSeriesSeparationAndDiacritics(t *testing.T) {
 	if err := badCfg.Validate(); err == nil {
 		t.Fatal("expected invalid VARROVOX_LIBBY_URL to fail validation")
 	}
-	goodCfg := config.Config{AuthMode: "none", DiscoverLibbyURL: "https://libbyapp.com/library/slco"}
+	goodCfg := config.Config{AuthMode: "none", DiscoverLibbyURL: "https://libbyapp.com/library/example"}
 	if err := goodCfg.Validate(); err != nil {
 		t.Fatalf("expected valid libbyapp.com URL to pass validation, got %v", err)
 	}

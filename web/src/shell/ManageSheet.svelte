@@ -275,6 +275,28 @@
       </section>
     {/if}
   {/if}
+
+  <footer class="qs-sheet-about">
+    <span>Varrovox</span>
+    <span aria-hidden="true">·</span>
+    <a
+      class="qs-sheet-about-link"
+      href="https://github.com/varrovox/varrovox/blob/main/LICENSE"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      GNU AGPL-3.0
+    </a>
+    <span aria-hidden="true">·</span>
+    <a
+      class="qs-sheet-about-link"
+      href="https://github.com/varrovox/varrovox"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      Source
+    </a>
+  </footer>
 </Dialog>
 
 <style>
@@ -332,5 +354,29 @@
     color: var(--color-danger);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
+  }
+
+  .qs-sheet-about {
+    margin-top: var(--space-4);
+    padding-top: var(--space-3);
+    border-top: var(--border-hairline) solid var(--color-line);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    color: var(--color-ink-tertiary);
+  }
+
+  .qs-sheet-about-link {
+    color: var(--color-ink-secondary);
+    text-decoration: none;
+  }
+
+  .qs-sheet-about-link:hover {
+    color: var(--color-ink);
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
 </style>

@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -215,9 +216,10 @@ def probe_track(path: Path) -> AudioTrack:
     """Inspect one audio file with `ffprobe` for streams, tags, duration, and embedded chapters."""
     cmd = [
         "ffprobe", "-v", "quiet",
+        "-protocol_whitelist", "file",
         "-print_format", "json",
         "-show_format", "-show_streams", "-show_chapters",
-        str(path),
+        "-i", str(path.resolve()),
     ]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0 or not r.stdout.strip():
@@ -507,20 +509,35 @@ def extract_cover(probe: AudiobookProbe, book_dir: Path) -> str:
             pass
 
     if probe.embedded_cover_track and probe.embedded_cover_track.exists():
+        from .epub import MAX_COVER_BYTES, _validate_raster_cover
+
         ext = ".png" if probe.embedded_cover_codec == "png" else ".jpg"
-        dst = book_dir / f"cover{ext}"
-        tmp = book_dir / f".cover.tmp{ext}"
+        book_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-cover-", suffix=ext, dir=str(book_dir))
+        os.close(fd)
+        tmp = Path(tmp_name)
         codec = "copy" if probe.embedded_cover_codec in ("mjpeg", "png") else "mjpeg"
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(probe.embedded_cover_track),
+            "-protocol_whitelist", "file",
+            "-i", str(probe.embedded_cover_track.resolve()),
             "-an", "-map", "0:v:0", "-frames:v", "1", "-c:v", codec,
             str(tmp),
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
-            os.replace(tmp, dst)
-            return dst.name
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0 and tmp.exists():
+                sz = tmp.stat().st_size
+                if 0 < sz <= MAX_COVER_BYTES:
+                    raw = tmp.read_bytes()
+                    valid_ext = _validate_raster_cover(raw)
+                    if valid_ext:
+                        dst = book_dir / f"cover{valid_ext}"
+                        os.chmod(tmp, 0o644)
+                        os.replace(tmp, dst)
+                        return dst.name
+        except OSError:
+            pass
         tmp.unlink(missing_ok=True)
     return ""
 
@@ -575,51 +592,59 @@ def materialize_chapter_m4a(
 ) -> int:
     """Create a faststart `.m4a` chapter file by lossless remux/slice (AAC in MP4/M4B) or fast AAC encode."""
     dst_m4a.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst_m4a.with_suffix(".tmp.m4a")
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-ch-", suffix=".tmp.m4a", dir=str(dst_m4a.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    src_resolved = str(src_path.resolve())
     can_copy = codec.lower() == "aac" and src_path.suffix.lower() in AAC_CONTAINER_EXTS
-    if can_copy:
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-        if not whole_file and start_ms > 0:
-            cmd += ["-ss", f"{start_ms / 1000.0:.3f}"]
-        cmd += ["-i", str(src_path)]
-        if not whole_file and end_ms is not None and end_ms > start_ms:
-            cmd += ["-t", f"{(end_ms - start_ms) / 1000.0:.3f}"]
-        cmd += [
-            "-vn", "-sn", "-dn", "-map", "0:a:0",
-            "-map_chapters", "-1",
-            "-c:a", "copy",
-            "-avoid_negative_ts", "make_zero",
-            "-movflags", "+faststart",
-            str(tmp_path),
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            tmp_path.unlink(missing_ok=True)
-            raise RuntimeError(f"ffmpeg chapter materialization failed for {src_path.name}:\n{r.stderr[-1500:]}")
-    else:
-        is_mp3 = _is_mp3_source(src_path, codec)
-
-        def _build_encode_cmd(enc: str) -> list[str]:
-            c = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-            pre_args, post_seek_ms = _hybrid_seek_args(start_ms, is_mp3=is_mp3)
-            c += pre_args
-            c += ["-i", str(src_path)]
-            if post_seek_ms > 0:
-                c += ["-ss", f"{post_seek_ms / 1000.0:.3f}"]
-            if end_ms is not None and end_ms > start_ms:
-                c += ["-t", f"{(end_ms - start_ms) / 1000.0:.3f}"]
-            c += [
+    try:
+        if can_copy:
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file"]
+            if not whole_file and start_ms > 0:
+                cmd += ["-ss", f"{start_ms / 1000.0:.3f}"]
+            cmd += ["-i", src_resolved]
+            if not whole_file and end_ms is not None and end_ms > start_ms:
+                cmd += ["-t", f"{(end_ms - start_ms) / 1000.0:.3f}"]
+            cmd += [
                 "-vn", "-sn", "-dn", "-map", "0:a:0",
                 "-map_chapters", "-1",
-                "-c:a", enc, "-b:a", _target_aac_bitrate(source_bit_rate, channels),
+                "-c:a", "copy",
+                "-avoid_negative_ts", "make_zero",
                 "-movflags", "+faststart",
                 str(tmp_path),
             ]
-            return c
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                tmp_path.unlink(missing_ok=True)
+                raise RuntimeError(f"ffmpeg chapter materialization failed for {src_path.name}:\n{r.stderr[-1500:]}")
+        else:
+            is_mp3 = _is_mp3_source(src_path, codec)
 
-        run_ffmpeg_aac(_build_encode_cmd, tmp_path, context=f"ffmpeg chapter materialization for {src_path.name}")
+            def _build_encode_cmd(enc: str) -> list[str]:
+                c = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file"]
+                pre_args, post_seek_ms = _hybrid_seek_args(start_ms, is_mp3=is_mp3)
+                c += pre_args
+                c += ["-i", src_resolved]
+                if post_seek_ms > 0:
+                    c += ["-ss", f"{post_seek_ms / 1000.0:.3f}"]
+                if end_ms is not None and end_ms > start_ms:
+                    c += ["-t", f"{(end_ms - start_ms) / 1000.0:.3f}"]
+                c += [
+                    "-vn", "-sn", "-dn", "-map", "0:a:0",
+                    "-map_chapters", "-1",
+                    "-c:a", enc, "-b:a", _target_aac_bitrate(source_bit_rate, channels),
+                    "-movflags", "+faststart",
+                    str(tmp_path),
+                ]
+                return c
 
-    os.replace(tmp_path, dst_m4a)
+            run_ffmpeg_aac(_build_encode_cmd, tmp_path, context=f"ffmpeg chapter materialization for {src_path.name}")
+
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dst_m4a)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return probe_duration_ms(dst_m4a)
 
 
@@ -659,7 +684,9 @@ def materialize_timeline_span_m4a(
 
     # Spans multiple tracks: trim & concatenate cleanly in one ffmpeg filter graph
     dst_m4a.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst_m4a.with_suffix(".tmp.m4a")
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-span-", suffix=".tmp.m4a", dir=str(dst_m4a.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
     target_sr = max((tr.sample_rate for tr, _, _ in pieces if tr.sample_rate > 0), default=24000)
     target_ch = 2 if any(tr.channels >= 2 for tr, _, _ in pieces) else 1
     target_br = _target_aac_bitrate(max((tr.bit_rate for tr, _, _ in pieces), default=0), target_ch)
@@ -672,10 +699,10 @@ def materialize_timeline_span_m4a(
         dur_s = (local_e - local_s) / 1000.0
         if _is_mp3_source(tr.path, tr.codec):
             pre_args, post_ms = _hybrid_seek_args(local_s, is_mp3=True)
-            base_cmd += pre_args + ["-i", str(tr.path)]
+            base_cmd += ["-protocol_whitelist", "file"] + pre_args + ["-i", str(tr.path.resolve())]
             trim_flt = f"atrim=start={post_ms / 1000.0:.3f}:duration={dur_s:.3f},"
         else:
-            base_cmd += ["-ss", f"{local_s / 1000.0:.3f}", "-t", f"{dur_s:.3f}", "-i", str(tr.path)]
+            base_cmd += ["-protocol_whitelist", "file", "-ss", f"{local_s / 1000.0:.3f}", "-t", f"{dur_s:.3f}", "-i", str(tr.path.resolve())]
             trim_flt = ""
         filter_parts.append(
             f"[{idx}:a:0]{trim_flt}aformat=sample_rates={target_sr}:channel_layouts={ch_layout},asetpts=PTS-STARTPTS[a{idx}]"
@@ -693,8 +720,13 @@ def materialize_timeline_span_m4a(
             str(tmp_path),
         ]
 
-    run_ffmpeg_aac(_concat_cmd, tmp_path, context="ffmpeg multi-track concat")
-    os.replace(tmp_path, dst_m4a)
+    try:
+        run_ffmpeg_aac(_concat_cmd, tmp_path, context="ffmpeg multi-track concat")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dst_m4a)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return probe_duration_ms(dst_m4a)
 
 
@@ -716,7 +748,8 @@ def iter_audio_16k_mono_window_batches(
     """
     cmd = [
         "ffmpeg", "-v", "error",
-        "-i", str(path),
+        "-protocol_whitelist", "file",
+        "-i", str(path.resolve()),
         "-vn", "-sn", "-dn", "-map", "0:a:0",
         "-f", "f32le", "-acodec", "pcm_f32le",
         "-ac", "1", "-ar", str(sample_rate),

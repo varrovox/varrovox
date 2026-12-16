@@ -182,6 +182,7 @@ def ext_for_media_type(mt: str) -> str:
 
 
 def media_type_for_bytes(data: bytes, filename: str = "") -> str:
+    """Strictly sniff raster image media types from magic bytes (never trusting filename extensions)."""
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -190,8 +191,7 @@ def media_type_for_bytes(data: bytes, filename: str = "") -> str:
         return "image/gif"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
-    mt, _ = mimetypes.guess_type(filename)
-    return mt or "application/octet-stream"
+    return "application/octet-stream"
 
 
 def sanitize_uri(attr: str, raw_val: str) -> str:
@@ -207,14 +207,14 @@ def sanitize_uri(attr: str, raw_val: str) -> str:
         if compact.startswith("#") or compact.startswith(("http://", "https://", "mailto:")):
             return val
         first_sep = min((i for i in (compact.find("/"), compact.find("?"), compact.find("#")) if i >= 0), default=len(compact))
-        if ":" not in compact[:first_sep] and not compact.startswith("//"):
+        if ":" not in compact[:first_sep] and not compact.startswith(("//", "\\")):
             return val
         return ""
     if attr == "src":
         if _DATA_RASTER_RE.match(compact):
             return compact
         first_sep = min((i for i in (compact.find("/"), compact.find("?"), compact.find("#")) if i >= 0), default=len(compact))
-        if ":" not in compact[:first_sep] and not compact.startswith("//"):
+        if ":" not in compact[:first_sep] and not compact.startswith(("//", "\\")):
             return val
         return ""
     return ""

@@ -275,9 +275,11 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     } catch {}
   }
 
-  async function syncPendingOffline(silent = false) {
+  async function syncPendingOffline(silent = false, syncOpts?: { verifyUser?: boolean }) {
     if (!navigator.onLine) return;
-    const { syncedProgress, syncedAnnotations } = await offline.flushSyncQueue();
+    const { syncedProgress, syncedAnnotations } = await offline.flushSyncQueue({
+      verifyUser: syncOpts?.verifyUser,
+    });
     if (!silent && (syncedProgress > 0 || syncedAnnotations > 0)) {
       opts.onNotify(formatOfflineSyncToast(syncedProgress, syncedAnnotations));
     }
@@ -582,7 +584,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
         connectSSE();
       }
       if (offline.pendingSyncCount > 0) {
-        syncPendingOffline(false).catch(() => {});
+        syncPendingOffline(false, { verifyUser: true }).catch(() => {});
       }
       refreshJobs();
       const r = opts.getRoute();

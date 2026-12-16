@@ -28,6 +28,7 @@ func legacyKoboBookID(slug string) string {
 }
 
 func (s *Server) authKobo(w http.ResponseWriter, r *http.Request) (auth.User, string, bool) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	token := strings.TrimSpace(r.PathValue("token"))
 	u, ok := s.authBySyncToken(token)
 	if !ok {

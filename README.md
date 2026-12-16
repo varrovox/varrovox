@@ -18,7 +18,7 @@ Varrovox unifies DRM-free ebooks, human-narrated audiobooks, and locally synthes
 
 ## Highlights
 
-- **Unified Library & "Quiet Shelf" PWA:** Browse ebooks, human audiobooks, and synced books together across **Library**, **Series** (ordered reading sequences with optional shelf collapse), **Authors** (normalized multi-author entities), **Collections** (universes, catalogs, playlists), and **Genres**, with multi-provider metadata/cover matching, offline downloads, and light/sepia/dark reading themes.
+- **Unified Library & "Quiet Shelf" PWA:** Browse ebooks, human audiobooks, and synced books together across **Library**, **Series** (ordered reading sequences with optional shelf collapse), **Authors** (normalized multi-author entities), and **Collections** (universes, catalogs, playlists), with genre filtering, multi-provider metadata/cover matching, offline downloads, and light/sepia/dark reading themes.
 - **Synced EPUB3 Reader & Audio Player (`foliate-js`):** Paginated or scrolled reading with real-time sentence highlighting synced to chapter audio, seamless switching between reading and listen-only playback, Media Session lock-screen controls, sentence-anchored highlights & audio bookmarks (Markdown export), chapter-first progressive synthesis, and **live tap-to-fix pronunciation** with incremental audio hot-swap.
 - **Drop-In External Libraries (Zero Copy):** Mount existing **Plex**, **Audiobookshelf**, or **Calibre** media folders read-only (`:ro`) for fast in-place indexing, zero-copy HTTP Range 206 streaming, automatic cross-library ebook↔audiobook matching, and safe opt-in provenance-tagged `.m4b` publishing.
 - **Human Audiobook Forced Alignment:** Pair existing DRM-free audiobooks (`.m4b`, `.m4a`, `.mp3`, `.opus`, `.flac`) with matching EPUBs via streaming CTC forced alignment—producing the exact same sentence-level `alignment.json` contract used by TTS books.
@@ -39,7 +39,7 @@ docker compose up --build
 ```
 
 - **Default (`local-worker`):** All-in-one Go server + on-demand Python Kokoro/alignment worker (CPU). The Python worker spawns on demand, stays warm across Studio previews (~200 ms), and auto-exits after `VARROVOX_WORKER_IDLE` (default `5m`).
-- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build varrovox-lean` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, and e-reader sync on already-prepared libraries—use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging, optionally paired with a remote `varrovox agent` for faster chapter rendering).
+- **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build varrovox-lean` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, and e-reader sync on already-prepared libraries—pass the `varrovox-lean` service name so Compose doesn't also launch `varrovox` on port 8080, and use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging, optionally paired with a remote `varrovox agent` for faster chapter rendering).
 - **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` and pass both `/dev/dri:/dev/dri` and the host's `render`/`video` group IDs so the non-root container user can open `/dev/dri/renderD128` (e.g., `--device /dev/dri:/dev/dri --group-add $(stat -c '%g' /dev/dri/renderD128) --group-add $(stat -c '%g' /dev/dri/card0)` or `group_add:` in Compose; includes Small-BAR-safe Intel Level Zero driver pins).
 
 To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio duplication, uncomment the external library volumes/vars in [docker-compose.yml](docker-compose.yml):
@@ -47,6 +47,9 @@ To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio dup
 ```yaml
 services:
   varrovox:
+    # On NAS/Linux hosts whose media or bind mounts aren't owned by UID/GID 1000:
+    # user: "${UID:-1000}:${GID:-1000}"
+    # group_add: ["100"]
     environment:
       VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
       VARROVOX_LIBRARY_AUDIOBOOK_DIRS: "/media/audiobooks"
@@ -54,12 +57,12 @@ services:
     volumes:
       - /path/to/books:/media/books:ro
       - /path/to/audiobooks:/media/audiobooks:ro # or :rw if opting into M4B publishing
-      - varrovox_data:/data # or ./data:/data (on Linux, run `mkdir -p data` first so UID 1000 owns it; bundled lexicons seed into /data/lexicons on boot)
+      - varrovox_data:/data # or ./data:/data (ensure ownership matches container user, e.g. `chown -R 1000:1000 data`; bundled lexicons seed on boot)
 ```
 
 ### Build from Source
 
-Requires **Go 1.26+**, **Node 22+**, **Python 3.12** ([uv](https://docs.astral.sh/uv/)), **ffmpeg**, and **espeak-ng**.
+Requires **Go 1.26+**, **Node 22.18+**, **Python 3.12** ([uv](https://docs.astral.sh/uv/)), **ffmpeg**, and **espeak-ng**.
 
 ```bash
 uv sync                          # install Python pipeline dependencies into .venv/
@@ -110,7 +113,7 @@ Create a revocable `read` or `write` Personal API Token (`vv_...`) in the web UI
 vv config init --profile home --url https://books.example.com --token-stdin
 vv whoami
 vv books list --needs-audio --fields slug,title,author
-vv series ensure "Cradle"
+vv series ensure "Sherlock Holmes"
 vv audio prep <slug> --wait
 vv audio render <slug> --only 1 --priority --wait
 vv audio align <slug> --wait
@@ -150,16 +153,16 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 | `VARROVOX_LIBRARY_EBOOK_DIRS` | `""` | External read-only ebook library roots (Plex/Calibre) |
 | `VARROVOX_LIBRARY_AUDIOBOOK_DIRS` | `""` | External audiobook library roots (Plex/Audiobookshelf) |
 | `VARROVOX_LIBRARY_DIRS` | `""` | Mixed external ebook + audiobook library roots |
+| `VARROVOX_MEDIA_ROOT` | `""` | Recommended when mounting external libraries: confines Admin UI folder browsing and root registration to this directory |
 | `VARROVOX_AUTO_PUBLISH_M4B` | `false` | Opt-in provenance-tagged `.m4b` publishing for generated audiobooks |
 | `VARROVOX_WATCH_DIR` | `""` | Inbox folder for automatic ebook/document import |
 | `VARROVOX_EXPORT_M4B_DIR` / `VARROVOX_EXPORT_READALOUD_DIR` | `""` | Outbound eject folders for `.m4b` / Readaloud `.epub` |
 | `VARROVOX_DEVICE` | auto | Force TTS/alignment accelerator (`mlx`, `cuda`, `xpu`, `mps`, `cpu`) |
 | `VARROVOX_WORKER_IDLE` | `5m` | Idle timeout before unloading the local Python worker |
 | `VARROVOX_WORKER_TOKEN` | `""` | Shared bearer token enabling `/worker/*` for `varrovox agent` |
-| `VARROVOX_LLM_PROVIDER` / `VARROVOX_LLM_API_KEY` | `local` | Auto-Prep engine (`local`, `anthropic`, `openai`, or `off`) |
+| `VARROVOX_LLM_PROVIDER` | `local` | Auto-Prep backend (`local`, `anthropic`, `openai`, or `off`) |
+| `VARROVOX_LLM_API_KEY` | `""` | API key for cloud Auto-Prep (ambient `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` are used only when `VARROVOX_LLM_PROVIDER` explicitly opts into that provider) |
 | `VARROVOX_DISCOVER_ENABLED` | `true` | Enable Open Library / Project Gutenberg discovery |
-
-*(Legacy `E2A_*` environment variables remain supported as fallbacks when migrating older deployments.)*
 
 ---
 
@@ -208,8 +211,9 @@ uv run varrovox build some-book --only 1,4 --readaloud       # quick partial ren
 ## Documentation & Specs
 
 - [AGENTS.md](AGENTS.md) — Architecture overview, local test/build commands, and critical codebase invariants.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, test checklist, and contribution guidelines.
 - [PRODUCT.md](PRODUCT.md) & [DESIGN.md](DESIGN.md) — Product brief and "Quiet Shelf" design system.
-- [docs/roadmap.md](docs/roadmap.md) — Phased product & technical roadmap.
+- [docs/README.md](docs/README.md) & [docs/roadmap.md](docs/roadmap.md) — Index of engineering specs and phased product roadmap.
 - Feature specs: [external-libraries-spec.md](docs/external-libraries-spec.md), [library-organization-spec.md](docs/library-organization-spec.md), [remote-worker-spec.md](docs/remote-worker-spec.md), [cli-api-tokens-spec.md](docs/cli-api-tokens-spec.md), plus Milestones [1](docs/milestone-1-spec.md), [2](docs/milestone-2-spec.md), and [3](docs/milestone-3-spec.md).
 
 ---
@@ -218,14 +222,14 @@ uv run varrovox build some-book --only 1,4 --readaloud       # quick partial ren
 
 Varrovox is built and maintained as a side project. Bug reports, hardware/EPUB edge cases, shared pronunciation fixes (`lexicons/*.toml`), and focused pull requests are welcome — please open an issue to discuss larger changes before writing code.
 
-See [AGENTS.md](AGENTS.md) for architecture notes, critical invariants, and the local verification commands (`npm --prefix web run check`, `npm --prefix web test`, Python unit tests, and `go test -race ./...`). Contributions are licensed under the project's `AGPL-3.0-only` license. To report a security vulnerability privately, see [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for setup, critical invariants, and verification commands. Contributions are licensed under the project's `AGPL-3.0-only` license. To report a security vulnerability privately, see [SECURITY.md](SECURITY.md).
 
 ---
 
-## License
+## License & Acknowledgments
 
 Copyright (C) 2026 Varrovox contributors.
 
 Varrovox is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
 
-Built with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), [foliate-js](https://github.com/johnfactotum/foliate-js), [Svelte 5](https://svelte.dev), and [modernc.org/sqlite](https://gitlab.com/cznic/sqlite).
+Built with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), [Misaki](https://github.com/hexgrad/misaki), [espeak-ng](https://github.com/espeak-ng/espeak-ng), [FFmpeg](https://ffmpeg.org), [PyTorch](https://pytorch.org), [Hugging Face Transformers](https://github.com/huggingface/transformers) (`wav2vec2-base-960h`, `ModernBERT-base-zeroshot-v2.0`), [foliate-js](https://github.com/johnfactotum/foliate-js), [Svelte 5](https://svelte.dev), and [modernc.org/sqlite](https://gitlab.com/cznic/sqlite). Local Auto-Prep and discovery optionally retrieve data from [WikiPron](https://github.com/CUNY-CL/wikipron), [ipa-dict](https://github.com/open-dict-data/ipa-dict), [Wikipedia](https://www.wikipedia.org) & [Wiktionary](https://www.wiktionary.org) ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), [Project Gutenberg](https://www.gutenberg.org), and [Open Library](https://openlibrary.org).

@@ -182,15 +182,15 @@ func TestMultiUserRolesShelvesProgressAndAnnotations(t *testing.T) {
 		t.Fatalf("kid should see ONLY kids-book, got %v", got)
 	}
 
-	// 4. Direct access to restricted book endpoints returns 403 for kid
+	// 4. Direct access to restricted book endpoints returns 404 for kid (no existence oracle)
 	for _, p := range []string{
 		"/api/books/adult-book",
 		"/api/books/adult-book/audio/01-ch1.m4a",
 		"/api/books/adult-book/segmented.epub",
 		"/api/books/adult-book/alignment",
 	} {
-		if rec := doReq("kid@family.test", "GET", p, ""); rec.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 for kid on %s, got %d", p, rec.Code)
+		if rec := doReq("kid@family.test", "GET", p, ""); rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for kid on %s, got %d", p, rec.Code)
 		}
 	}
 	if rec := doReq("kid@family.test", "GET", "/api/books/kids-book", ""); rec.Code != http.StatusOK {

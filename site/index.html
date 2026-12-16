@@ -30,11 +30,11 @@
       content="Self-hosted library for DRM-free ebooks, human audiobooks, and local Kokoro TTS with sentence-level sync and M4B/EPUB3 exports."
     />
     <meta name="twitter:image" content="https://varrovox.com/assets/og-image.png" />
-    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
-    <link rel="icon" href="favicon.ico" sizes="48x48" />
-    <link rel="icon" href="icon-180.png" sizes="180x180" type="image/png" />
-    <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png" />
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" href="/icon-180.png" sizes="180x180" type="image/png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png" />
+    <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
@@ -239,9 +239,9 @@
               <pre class="fix-rule-snippet"><code>Miltiades = { ipa = "mɪlˈtaɪədiːz" }</code></pre>
             </div>
 
-            <audio id="passage-audio" preload="metadata" src="assets/demo-passage.mp3"></audio>
-            <audio id="clip-before" preload="none" src="assets/demo-before.mp3"></audio>
-            <audio id="clip-after" preload="none" src="assets/demo-after.mp3"></audio>
+            <audio id="passage-audio" preload="metadata" src="/assets/demo-passage.mp3"></audio>
+            <audio id="clip-before" preload="none" src="/assets/demo-before.mp3"></audio>
+            <audio id="clip-after" preload="none" src="/assets/demo-after.mp3"></audio>
           </div>
         </div>
       </section>
@@ -260,9 +260,9 @@
           <figure class="shelf-figure">
             <div class="shelf-frame">
               <picture>
-                <source srcset="assets/shelf-dark.webp" media="(prefers-color-scheme: dark)" type="image/webp" />
+                <source srcset="/assets/shelf-dark.webp" media="(prefers-color-scheme: dark)" type="image/webp" />
                 <img
-                  src="assets/shelf-light.webp"
+                  src="/assets/shelf-light.webp"
                   width="1800"
                   height="983"
                   loading="lazy"
@@ -607,7 +607,7 @@ vv audio render some-book --only 1 --priority --wait</code></pre>
           <p class="copy-feedback" id="copy-feedback" aria-live="polite"></p>
 
           <p class="requirements-note">
-            <strong>What you need:</strong> Docker (or Go 1.26+, Node 22+, Python 3.12, ffmpeg, and espeak-ng for source
+            <strong>What you need:</strong> Docker (or Go 1.26+, Node 22.18+, Python 3.12, ffmpeg, and espeak-ng for source
             builds). The first synthesis run downloads Kokoro-82M weights (~330 MB); CPU rendering works anywhere, and a
             GPU or Apple Silicon Mac is much faster.
           </p>
@@ -654,6 +654,6 @@ vv audio render some-book --only 1 --priority --wait</code></pre>
       </div>
     </footer>
 
-    <script src="app.js" defer></script>
+    <script src="/app.js" defer></script>
   </body>
 </html>

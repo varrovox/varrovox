@@ -73,3 +73,39 @@ func TestDevOriginValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestAmbientCloudLLMKeysRequireExplicitProviderOptIn(t *testing.T) {
+	clearKeys := func() {
+		for _, k := range []string{
+			"VARROVOX_LLM_PROVIDER", "E2A_LLM_PROVIDER",
+			"VARROVOX_LLM_API_KEY", "E2A_LLM_API_KEY",
+			"ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	clearKeys()
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-ambient")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-ambient")
+	cfg := Load()
+	if cfg.LLMProvider != "" || cfg.LLMAPIKey != "" {
+		t.Fatalf("expected ambient keys ignored by default, got provider=%q key=%q", cfg.LLMProvider, cfg.LLMAPIKey)
+	}
+
+	clearKeys()
+	t.Setenv("VARROVOX_LLM_PROVIDER", "anthropic")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-explicit")
+	cfg = Load()
+	if cfg.LLMProvider != "anthropic" || cfg.LLMAPIKey != "sk-ant-explicit" {
+		t.Fatalf("expected explicit anthropic opt-in to load ANTHROPIC_API_KEY, got provider=%q key=%q", cfg.LLMProvider, cfg.LLMAPIKey)
+	}
+
+	clearKeys()
+	t.Setenv("VARROVOX_LLM_PROVIDER", "openai")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-explicit")
+	cfg = Load()
+	if cfg.LLMProvider != "openai" || cfg.LLMAPIKey != "sk-openai-explicit" {
+		t.Fatalf("expected explicit openai opt-in to load OPENAI_API_KEY, got provider=%q key=%q", cfg.LLMProvider, cfg.LLMAPIKey)
+	}
+}

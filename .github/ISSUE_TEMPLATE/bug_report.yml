@@ -1,0 +1,46 @@
+name: Bug report
+description: Report a bug, EPUB/audiobook edge case, or hardware/Docker issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thanks for reporting a bug! For security issues, please use
+        [GitHub Security Advisories](https://github.com/varrovox/varrovox/security/advisories/new) instead.
+        Note: Varrovox only supports **DRM-free** ebooks and audiobooks.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A concise summary of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment method
+      options:
+        - Docker Compose (local-worker)
+        - Docker (server-only / lean)
+        - Docker (local-worker-xpu / Intel Arc)
+        - Source build (macOS)
+        - Source build (Linux)
+        - Remote worker (`varrovox agent`)
+        - Standalone Python CLI (`varrovox`)
+        - Control CLI (`vv`)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & logs
+      description: OS/arch, GPU/accelerator (`mlx`, `cuda`, `xpu`, `mps`, `cpu`), browser/e-reader, and relevant error logs (please redact any tokens or private hostnames).

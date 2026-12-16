@@ -364,6 +364,10 @@ class Book:
         return self.original_epub.exists() and self.segments_path.exists()
 
     def script(self, chapter: dict) -> Path:
+        script_root = (self.dir / "script").resolve()
+        cand = (script_root / str(chapter["file"])).resolve()
+        if not cand.is_relative_to(script_root) or cand == script_root:
+            raise ValueError(f"Chapter script path escapes book directory: {chapter.get('file')!r}")
         return self.dir / "script" / chapter["file"]
 
     @staticmethod
@@ -397,8 +401,16 @@ class Book:
         return wav
 
     def lexicon_paths(self, lexicons_dir: Path | None = None, *, ignore_missing: bool = False) -> list[Path]:
-        base = lexicons_dir if lexicons_dir is not None else LEXICONS
-        paths = [base / f"{name}.toml" for name in self.meta.get("lexicons", [])]
+        base = (lexicons_dir if lexicons_dir is not None else LEXICONS).resolve()
+        paths: list[Path] = []
+        for name in self.meta.get("lexicons", []):
+            raw_name = str(name or "").strip()
+            if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name or "\x00" in raw_name:
+                raise ValueError(f"Invalid shared lexicon name: {name!r}")
+            cand = (base / f"{raw_name}.toml").resolve()
+            if not cand.is_relative_to(base):
+                raise ValueError(f"Shared lexicon path escapes lexicons dir: {name!r}")
+            paths.append(cand)
         if ignore_missing:
             paths = [p for p in paths if p.exists()]
         own = self.dir / "lexicon.toml"

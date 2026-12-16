@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -158,6 +159,20 @@ func (s *Server) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) uploadSessionLock(id string) *sync.Mutex {
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	if s.uploadLocks == nil {
+		s.uploadLocks = map[string]*sync.Mutex{}
+	}
+	mu, ok := s.uploadLocks[id]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.uploadLocks[id] = mu
+	}
+	return mu
+}
+
 func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -168,6 +183,11 @@ func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+
+	sessMu := s.uploadSessionLock(id)
+	sessMu.Lock()
+	defer sessMu.Unlock()
+
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("upload session not found"))
 		return
@@ -187,12 +207,27 @@ func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = parsed
 	}
-	if dirTotalBytes(dir) > maxSessionBytes {
+
+	dstPath := filepath.Join(dir, safeName)
+	curTotal := dirTotalBytes(dir)
+	var oldFileSize int64
+	if st, err := os.Stat(dstPath); err == nil && !st.IsDir() {
+		oldFileSize = st.Size()
+	}
+	baseOther := curTotal - oldFileSize
+	if baseOther < 0 {
+		baseOther = 0
+	}
+	if baseOther+offset > maxSessionBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("upload session exceeds maximum size"))
+		return
+	}
+	maxRemaining := maxSessionBytes - (baseOther + offset)
+	if r.ContentLength > 0 && r.ContentLength > maxRemaining {
 		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("upload session exceeds maximum size"))
 		return
 	}
 
-	dstPath := filepath.Join(dir, safeName)
 	flags := os.O_CREATE | os.O_WRONLY
 	if offset == 0 {
 		flags |= os.O_TRUNC
@@ -209,8 +244,13 @@ func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	written, copyErr := io.Copy(f, r.Body)
+	written, copyErr := io.Copy(f, io.LimitReader(r.Body, maxRemaining+1))
 	closeErr := f.Close()
+	if written > maxRemaining {
+		_ = os.Truncate(dstPath, oldFileSize)
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("upload session exceeds maximum size"))
+		return
+	}
 	if copyErr != nil {
 		status := http.StatusInternalServerError
 		var tooLarge *http.MaxBytesError
@@ -242,7 +282,13 @@ func (s *Server) handleUploadDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	sessMu := s.uploadSessionLock(id)
+	sessMu.Lock()
 	_ = os.RemoveAll(dir)
+	sessMu.Unlock()
+	s.uploadMu.Lock()
+	delete(s.uploadLocks, id)
+	s.uploadMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

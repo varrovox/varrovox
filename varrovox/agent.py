@@ -13,6 +13,7 @@ macOS ergonomics:
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -184,56 +185,103 @@ def _validate_bundle_member_path(raw_name: str, is_dir: bool) -> str:
     raise BundleSecurityError(f"file outside allowed bundle layout: {raw_name!r}")
 
 
+MAX_BUNDLE_MEMBERS = 512
+
+
+class _BoundedDecompressStream:
+    """Wrap a decompressed stream and abort immediately if total bytes exceed `limit`."""
+
+    def __init__(self, inner, limit: int):
+        self._inner = inner
+        self._limit = limit
+        self._read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._inner.read(size)
+        if chunk:
+            self._read += len(chunk)
+            if self._read > self._limit:
+                raise BundleSecurityError("bundle exceeds maximum decompressed stream size")
+        return chunk
+
+
+def _redact_url_userinfo(raw_url: str) -> str:
+    p = urllib.parse.urlsplit(raw_url.rstrip("/"))
+    if not p.username and not p.password:
+        return raw_url.rstrip("/")
+    host = p.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{p.port}" if p.port else host
+    return urllib.parse.urlunsplit((p.scheme, netloc, p.path, p.query, p.fragment))
+
+
 def safe_extract_bundle(bundle_bytes: bytes, dest_dir: Path) -> list[str]:
-    """Safely extract a `.tar.gz` chapter bundle into `dest_dir`, rejecting tar-slip and symlinks."""
+    """Safely extract a `.tar.gz` chapter bundle into `dest_dir` with streaming gzip-bomb,
+    member-count, tar-slip, and symlink defenses."""
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     extracted: list[str] = []
     total_bytes = 0
+    member_count = 0
+    stream_limit = MAX_BUNDLE_TOTAL_BYTES + 2 * 1024 * 1024
 
     try:
-        tf = tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz")
-    except tarfile.TarError as exc:
+        gz = gzip.GzipFile(fileobj=io.BytesIO(bundle_bytes), mode="rb")
+        bounded = _BoundedDecompressStream(gz, stream_limit)
+        tf = tarfile.open(fileobj=bounded, mode="r|")
+    except (tarfile.TarError, OSError, EOFError) as exc:
         raise BundleSecurityError(f"invalid tar.gz archive: {exc}") from exc
 
-    with tf:
-        for member in tf.getmembers():
-            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                raise BundleSecurityError(f"non-regular archive member rejected: {member.name!r}")
-            if not (member.isfile() or member.isdir()):
-                raise BundleSecurityError(f"unsupported archive member type: {member.name!r}")
+    try:
+        with gz, tf:
+            while True:
+                member = tf.next()
+                if member is None:
+                    break
+                member_count += 1
+                if member_count > MAX_BUNDLE_MEMBERS:
+                    raise BundleSecurityError(f"bundle exceeds maximum member count ({MAX_BUNDLE_MEMBERS})")
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise BundleSecurityError(f"non-regular archive member rejected: {member.name!r}")
+                if not (member.isfile() or member.isdir()):
+                    raise BundleSecurityError(f"unsupported archive member type: {member.name!r}")
 
-            rel = _validate_bundle_member_path(member.name, is_dir=member.isdir())
-            target = (dest_root / rel).resolve()
-            try:
-                target.relative_to(dest_root)
-            except ValueError as exc:
-                raise BundleSecurityError(f"archive member escapes destination: {member.name!r}") from exc
+                rel = _validate_bundle_member_path(member.name, is_dir=member.isdir())
+                target = (dest_root / rel).resolve()
+                try:
+                    target.relative_to(dest_root)
+                except ValueError as exc:
+                    raise BundleSecurityError(f"archive member escapes destination: {member.name!r}") from exc
 
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
 
-            if member.size < 0 or member.size > MAX_BUNDLE_MEMBER_BYTES:
-                raise BundleSecurityError(f"archive member too large ({member.size} bytes): {member.name!r}")
+                if member.size < 0 or member.size > MAX_BUNDLE_MEMBER_BYTES:
+                    raise BundleSecurityError(f"archive member too large ({member.size} bytes): {member.name!r}")
 
-            src = tf.extractfile(member)
-            if src is None:
-                raise BundleSecurityError(f"unable to read archive member: {member.name!r}")
+                src = tf.extractfile(member)
+                if src is None:
+                    raise BundleSecurityError(f"unable to read archive member: {member.name!r}")
 
-            target.parent.mkdir(parents=True, exist_ok=True)
-            member_read = 0
-            with src, open(target, "wb") as out_f:
-                while True:
-                    chunk = src.read(65536)
-                    if not chunk:
-                        break
-                    member_read += len(chunk)
-                    total_bytes += len(chunk)
-                    if member_read > MAX_BUNDLE_MEMBER_BYTES or total_bytes > MAX_BUNDLE_TOTAL_BYTES:
-                        raise BundleSecurityError("bundle exceeds maximum extracted size")
-                    out_f.write(chunk)
-            extracted.append(rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                member_read = 0
+                with src, open(target, "wb") as out_f:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        member_read += len(chunk)
+                        total_bytes += len(chunk)
+                        if member_read > MAX_BUNDLE_MEMBER_BYTES or total_bytes > MAX_BUNDLE_TOTAL_BYTES:
+                            raise BundleSecurityError("bundle exceeds maximum extracted size")
+                        out_f.write(chunk)
+                extracted.append(rel)
+    except BundleSecurityError:
+        raise
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise BundleSecurityError(f"invalid tar.gz archive: {exc}") from exc
 
     return extracted
 
@@ -421,6 +469,8 @@ class AgentClient:
         parsed = urllib.parse.urlparse(bundle_url)
         if parsed.scheme or parsed.netloc:
             raise BundleSecurityError(f"refusing cross-origin bundle_url: {bundle_url!r}")
+        if not parsed.path.startswith("/worker/"):
+            raise BundleSecurityError(f"refusing non-worker bundle_url path: {bundle_url!r}")
         path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
         status, body = self._request("GET", path, timeout=60.0, max_bytes=MAX_BUNDLE_TOTAL_BYTES)
         if status != 200:
@@ -661,7 +711,10 @@ def process_lease(
 
             book = Book.load(str(work_dir))
             ch_idx, ch = _resolve_chapter(book, lease)
-            script_path = book.script(ch)
+            try:
+                script_path = book.script(ch)
+            except ValueError as exc:
+                raise BundleSecurityError(f"Chapter script path escapes bundle: {ch.get('file')!r}") from exc
             if not _is_within_dir(work_dir / "script", script_path):
                 raise BundleSecurityError(f"Chapter script path escapes bundle: {ch.get('file')!r}")
             stem = book.chapter_stem(ch)
@@ -669,7 +722,10 @@ def process_lease(
                 raise BundleSecurityError(f"Unsafe chapter stem: {stem!r}")
             seg_index = load_segments_index(book)
             m = book.meta
-            lex_paths = book.lexicon_paths(lexicons_dir=work_dir / "lexicons", ignore_missing=True)
+            try:
+                lex_paths = book.lexicon_paths(lexicons_dir=work_dir / "lexicons", ignore_missing=True)
+            except ValueError as exc:
+                raise BundleSecurityError(f"Lexicon path escapes bundle: {exc}") from exc
             for lp in lex_paths:
                 if not _is_within_dir(work_dir, lp):
                     raise BundleSecurityError(f"Lexicon path escapes bundle: {lp!s}")
@@ -799,7 +855,7 @@ def run_agent(
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
 
     _log(
-        f"starting worker_id={wid!r} name={wname!r} url={url.rstrip('/')} "
+        f"starting worker_id={wid!r} name={wname!r} url={_redact_url_userinfo(url)} "
         f"caps={caps} ac_only={ac_only} idle_timeout={int(idle_timeout)}s"
     )
 

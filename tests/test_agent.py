@@ -149,6 +149,29 @@ class TestSafeExtractBundle(unittest.TestCase):
         client = AgentClient("http://127.0.0.1:8080", "tok", "mac", opener=lambda *_a: None)
         with self.assertRaises(BundleSecurityError):
             client.download_bundle("https://evil.example/worker/leases/1/bundle")
+        with self.assertRaises(BundleSecurityError):
+            client.download_bundle("/api/books/secret")
+
+    def test_rejects_gzip_bomb_and_excess_member_count(self):
+        # 1. Excess member count must fail streamingly before extracting the archive.
+        entries = [(f"script/{i:04d}.md", b"hi", tarfile.REGTYPE, "") for i in range(agent_mod.MAX_BUNDLE_MEMBERS + 5)]
+        bundle = _make_tar_gz(entries)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(BundleSecurityError):
+                safe_extract_bundle(bundle, Path(tmp))
+
+        # 2. Highly compressible gzip bomb must abort on decompressed stream cap.
+        with mock.patch.object(agent_mod, "MAX_BUNDLE_TOTAL_BYTES", 1024 * 1024):
+            big_tar = _make_tar_gz([("script/01-ch1.md", b"\x00" * (4 * 1024 * 1024), tarfile.REGTYPE, "")])
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(BundleSecurityError):
+                    safe_extract_bundle(big_tar, Path(tmp))
+
+        # 3. URL userinfo redaction hides embedded credentials from logs.
+        self.assertEqual(
+            agent_mod._redact_url_userinfo("https://user:secret@books.example.com:8443/"),
+            "https://books.example.com:8443",
+        )
 
 
 class TestMacOSErgonomics(unittest.TestCase):

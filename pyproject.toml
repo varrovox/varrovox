@@ -3,7 +3,8 @@ name = "varrovox"
 version = "0.1.0"
 description = "Varrovox: self-hosted EPUB & synced audiobook library, narration studio, and Readaloud EPUB3 publisher"
 readme = "README.md"
-license = { text = "AGPL-3.0-only" }
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
 authors = [{ name = "Varrovox contributors" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [

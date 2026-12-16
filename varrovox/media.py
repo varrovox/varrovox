@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import wave
 from pathlib import Path
@@ -91,9 +92,10 @@ def probe_duration_ms(audio_path: Path, wav_fallback: Path | None = None) -> int
     r = subprocess.run(
         [
             "ffprobe", "-v", "error",
+            "-protocol_whitelist", "file",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
-            str(audio_path),
+            "-i", str(audio_path.resolve()),
         ],
         capture_output=True,
         text=True,
@@ -118,9 +120,11 @@ def audio_stream_sig(p: Path) -> tuple[str, int, int] | None:
     """Return `(codec_name, sample_rate, channels)` for `p` via ffprobe, or None."""
     r = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "ffprobe", "-v", "error",
+            "-protocol_whitelist", "file",
+            "-select_streams", "a:0",
             "-show_entries", "stream=codec_name,sample_rate,channels",
-            "-of", "json", str(p),
+            "-of", "json", "-i", str(p.resolve()),
         ],
         capture_output=True,
         text=True,
@@ -140,19 +144,27 @@ def audio_stream_sig(p: Path) -> tuple[str, int, int] | None:
 def encode_chapter_m4a(wav_path: Path, m4a_path: Path) -> int:
     """Encode a chapter WAV to 64kbps mono AAC (.m4a) with `-movflags +faststart`."""
     m4a_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = m4a_path.with_suffix(".tmp.m4a")
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.m4a", dir=str(m4a_path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
 
     def _build(codec: str) -> list[str]:
         return [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(wav_path),
+            "-protocol_whitelist", "file",
+            "-i", str(wav_path.resolve()),
             "-c:a", codec, "-b:a", "64k", "-ac", "1",
             "-movflags", "+faststart",
             str(tmp_path),
         ]
 
-    run_ffmpeg_aac(_build, tmp_path, context="ffmpeg chapter m4a encoding")
-    os.replace(tmp_path, m4a_path)
+    try:
+        run_ffmpeg_aac(_build, tmp_path, context="ffmpeg chapter m4a encoding")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, m4a_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return probe_duration_ms(m4a_path, wav_fallback=wav_path)
 
 
@@ -219,17 +231,24 @@ def encode_pcm_to_m4a(audio, m4a_path: Path, *, sample_rate: int = 24000) -> int
     avoiding writing hundreds of MB of temporary uncompressed WAV audio to disk.
     """
     m4a_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = m4a_path.with_suffix(".tmp.m4a")
-    codec = aac_encoder()
-    rc, broken_pipe, err_text = _stream_pcm_encode(audio, tmp_path, codec, sample_rate)
-    if (rc != 0 or broken_pipe) and codec != "aac":
-        tmp_path.unlink(missing_ok=True)
-        rc, broken_pipe, err_text = _stream_pcm_encode(audio, tmp_path, "aac", sample_rate)
-    if rc != 0 or broken_pipe:
-        tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(f"ffmpeg piped chapter m4a encoding failed (rc={rc}):\n{err_text}")
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.m4a", dir=str(m4a_path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        codec = aac_encoder()
+        rc, broken_pipe, err_text = _stream_pcm_encode(audio, tmp_path, codec, sample_rate)
+        if (rc != 0 or broken_pipe) and codec != "aac":
+            tmp_path.unlink(missing_ok=True)
+            rc, broken_pipe, err_text = _stream_pcm_encode(audio, tmp_path, "aac", sample_rate)
+        if rc != 0 or broken_pipe:
+            tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(f"ffmpeg piped chapter m4a encoding failed (rc={rc}):\n{err_text}")
 
-    os.replace(tmp_path, m4a_path)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, m4a_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     dur_ms = probe_duration_ms(m4a_path)
     if dur_ms <= 0 and len(audio) > 0:
         dur_ms = round(len(audio) * 1000 / sample_rate)

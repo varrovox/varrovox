@@ -34,17 +34,21 @@ MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024   # 256 MiB cumulative uncompressed read
 _XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
+MAX_ZIP_ENTRIES = 10_000
+
+
 def safe_zip_read(
     zf: zipfile.ZipFile,
-    name: str,
+    name: str | zipfile.ZipInfo,
     *,
     max_bytes: int = MAX_ZIP_ENTRY_BYTES,
     budget: list[int] | None = None,
 ) -> bytes:
     """Read a ZIP member with per-entry and optional cumulative uncompressed byte limits."""
-    info = zf.getinfo(name)
+    info = name if isinstance(name, zipfile.ZipInfo) else zf.getinfo(name)
+    label = info.filename
     if info.file_size > max_bytes:
-        raise ValueError(f"EPUB entry {name!r} exceeds size limit ({info.file_size} > {max_bytes} bytes)")
+        raise ValueError(f"EPUB entry {label!r} exceeds size limit ({info.file_size} > {max_bytes} bytes)")
     effective_cap = max_bytes
     if budget is not None:
         if budget[0] <= 0:
@@ -59,7 +63,7 @@ def safe_zip_read(
                 break
             total += len(chunk)
             if total > effective_cap:
-                raise ValueError(f"EPUB entry {name!r} exceeds uncompressed size limit ({effective_cap} bytes)")
+                raise ValueError(f"EPUB entry {label!r} exceeds uncompressed size limit ({effective_cap} bytes)")
             chunks.append(chunk)
     if budget is not None:
         budget[0] -= total
@@ -99,8 +103,14 @@ def rel_href(from_file: str, to_file: str) -> str:
 
 def inside_container(href: str) -> bool:
     """True if a normalized manifest href stays inside the EPUB container root. hrefs are
-    reused as on-disk paths under xhtml/, so '/abs' or '../up' must never get through."""
-    return bool(href) and href not in (".", "..") and not href.startswith(("/", "../")) and "\x00" not in href
+    reused as on-disk paths under xhtml/, so '/abs', '../up', or '\\' must never get through."""
+    return (
+        bool(href)
+        and href not in (".", "..")
+        and not href.startswith(("/", "../"))
+        and "\x00" not in href
+        and "\\" not in href
+    )
 
 
 def clean_xml_text(s: str) -> str:
@@ -170,7 +180,12 @@ def read_epub_package(
     rootfile = container.find(".//c:rootfile", namespaces=EPUB_NSMAP)
     if rootfile is None or not rootfile.get("full-path"):
         raise ValueError("EPUB container.xml missing rootfile full-path")
-    opf_path = rootfile.get("full-path")
+    raw_opf_path = (rootfile.get("full-path") or "").strip()
+    if not raw_opf_path or "\\" in raw_opf_path or "\x00" in raw_opf_path or raw_opf_path.startswith("/"):
+        raise ValueError(f"EPUB container.xml has invalid rootfile full-path: {raw_opf_path!r}")
+    opf_path = posixpath.normpath(raw_opf_path)
+    if not inside_container(opf_path):
+        raise ValueError(f"EPUB container.xml rootfile escapes container: {raw_opf_path!r}")
     base = posixpath.dirname(opf_path)
     opf = etree.fromstring(
         safe_zip_read(zf, opf_path, max_bytes=16 * 1024 * 1024, budget=budget),
@@ -181,9 +196,26 @@ def read_epub_package(
     return opf_path, base, opf, version, manifest, spine_ids, spine
 
 
+def _is_safe_internal_href(href: str) -> bool:
+    if not inside_container(href):
+        return False
+    first_sep = href.find("/")
+    prefix = href if first_sep < 0 else href[:first_sep]
+    return ":" not in prefix
+
+
 def _href_and_frag(base: str, raw_href: str) -> tuple[str, str]:
-    path_part, _, frag_part = raw_href.partition("#")
-    href = posixpath.normpath(posixpath.join(base, urllib.parse.unquote(path_part))) if path_part else ""
+    path_part, _, frag_part = (raw_href or "").strip().partition("#")
+    if not path_part:
+        return "", urllib.parse.unquote(frag_part)
+    unquoted = urllib.parse.unquote(path_part)
+    first_sep = unquoted.find("/")
+    prefix = unquoted if first_sep < 0 else unquoted[:first_sep]
+    if ":" in prefix or "\\" in unquoted or "\x00" in unquoted or unquoted.startswith("/"):
+        return "", ""
+    href = posixpath.normpath(posixpath.join(base, unquoted))
+    if not _is_safe_internal_href(href):
+        return "", ""
     return href, urllib.parse.unquote(frag_part)
 
 
@@ -344,7 +376,7 @@ def build_nav_xhtml(
                 continue
             li = etree.SubElement(parent_ol, f"{{{XHTML_NS}}}li")
             label = clean_xml_text(node.title) or "Section"
-            if node.href:
+            if node.href and _is_safe_internal_href(node.href):
                 href = rel_href(nav_zip_path, node.href) if nav_zip_path else node.href
                 if node.fragment:
                     href = f"{href}#{node.fragment}"

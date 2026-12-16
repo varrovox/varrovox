@@ -158,14 +158,19 @@ func Load() Config {
 		}
 	}
 
-	// Convenience fallback to standard provider API keys when VARROVOX_LLM_API_KEY isn't explicitly set
+	// Convenience fallback to standard provider API keys only when the user explicitly opts into
+	// that cloud provider via VARROVOX_LLM_PROVIDER (so ambient developer keys never trigger silent
+	// external API calls when Auto-Prep is left at its default "local" mode).
 	if cfg.LLMAPIKey == "" {
-		if k := os.Getenv("ANTHROPIC_API_KEY"); k != "" && (cfg.LLMProvider == "" || cfg.LLMProvider == "anthropic") {
-			cfg.LLMProvider = "anthropic"
-			cfg.LLMAPIKey = k
-		} else if k := os.Getenv("OPENAI_API_KEY"); k != "" && (cfg.LLMProvider == "" || cfg.LLMProvider == "openai") {
-			cfg.LLMProvider = "openai"
-			cfg.LLMAPIKey = k
+		switch cfg.LLMProvider {
+		case "anthropic":
+			if k := os.Getenv("ANTHROPIC_API_KEY"); k != "" {
+				cfg.LLMAPIKey = k
+			}
+		case "openai":
+			if k := os.Getenv("OPENAI_API_KEY"); k != "" {
+				cfg.LLMAPIKey = k
+			}
 		}
 	}
 	if cfg.LLMProvider == "" && cfg.LLMAPIKey != "" {

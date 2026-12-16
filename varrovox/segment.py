@@ -124,13 +124,21 @@ def parse_xhtml(raw: bytes) -> etree._Element:
     if isinstance(root.tag, str) and not root.tag.startswith("{"):
         _apply_xhtml_ns(root)
 
-    # Defense-in-depth: strip active/form/framing elements, inline event handlers,
-    # and dangerous URI schemes from untrusted EPUB XHTML (alongside strict CSP).
+    # Defense-in-depth: strip active/form/framing/SVG-SMIL elements, inline event handlers,
+    # and non-allowlisted URI schemes from untrusted EPUB XHTML (alongside strict CSP).
+    from .epub_build import sanitize_uri
+
     _STRIP_TAGS = {
         "script", "iframe", "frame", "frameset", "object", "embed", "applet",
         "base", "form", "input", "button", "textarea", "select",
+        "set", "animate", "animatetransform", "animatemotion", "handler", "foreignobject",
     }
-    _URL_ATTRS = {"href", "src", "action", "formaction", "poster"}
+    _STRIP_ATTRS = {"srcset", "ping", "background", "action", "formaction"}
+    if localname(root) in _STRIP_TAGS:
+        safe_root = etree.Element(f"{{{XHTML_NS}}}html", nsmap={None: XHTML_NS})
+        etree.SubElement(safe_root, f"{{{XHTML_NS}}}body")
+        return safe_root
+
     to_remove = []
     for n in root.iter():
         tag = localname(n)
@@ -155,12 +163,20 @@ def parse_xhtml(raw: bytes) -> etree._Element:
             continue
         for attr_name in list(el.attrib):
             attr_local = attr_name.rsplit("}", 1)[-1].lower()
-            if attr_local.startswith("on"):
+            if attr_local.startswith("on") or attr_local in _STRIP_ATTRS:
                 del el.attrib[attr_name]
                 continue
-            if attr_local in _URL_ATTRS:
-                val_norm = re.sub(r"[\x00-\x20]+", "", (el.attrib.get(attr_name) or "")).lower()
-                if val_norm.startswith(("javascript:", "vbscript:", "data:text/html")):
+            if attr_local == "href":
+                safe = sanitize_uri("href", el.attrib.get(attr_name) or "")
+                if safe:
+                    el.attrib[attr_name] = safe
+                else:
+                    del el.attrib[attr_name]
+            elif attr_local in ("src", "poster"):
+                safe = sanitize_uri("src", el.attrib.get(attr_name) or "")
+                if safe:
+                    el.attrib[attr_name] = safe
+                else:
                     del el.attrib[attr_name]
     return root
 

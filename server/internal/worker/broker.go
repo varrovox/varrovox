@@ -327,6 +327,42 @@ func (b *RemoteBroker) lockBook(slug string) *sync.Mutex {
 	return m
 }
 
+const (
+	workerPruneAge    = 10 * time.Minute
+	maxTrackedWorkers = 256
+)
+
+func (b *RemoteBroker) pruneStaleWorkersLocked(now time.Time) {
+	if len(b.workers) == 0 {
+		return
+	}
+	for id, w := range b.workers {
+		if w.ActiveLease == "" && !b.isWorkerOnlineLocked(w, now) && now.Sub(w.LastSeen) > workerPruneAge {
+			delete(b.workers, id)
+		}
+	}
+	if len(b.workers) <= maxTrackedWorkers {
+		return
+	}
+	type stale struct {
+		id       string
+		lastSeen time.Time
+	}
+	var offline []stale
+	for id, w := range b.workers {
+		if w.ActiveLease == "" && !b.isWorkerOnlineLocked(w, now) {
+			offline = append(offline, stale{id: id, lastSeen: w.LastSeen})
+		}
+	}
+	sort.Slice(offline, func(i, j int) bool { return offline[i].lastSeen.Before(offline[j].lastSeen) })
+	for _, s := range offline {
+		if len(b.workers) <= maxTrackedWorkers {
+			break
+		}
+		delete(b.workers, s.id)
+	}
+}
+
 func (b *RemoteBroker) isWorkerOnlineLocked(w *remoteWorkerRecord, now time.Time) bool {
 	if w.ActiveLease != "" {
 		return true
@@ -533,6 +569,7 @@ func (b *RemoteBroker) Claim(ctx context.Context, req ClaimRequest) (*LeaseAssig
 		return nil, ErrBrokerClosed
 	}
 	now := b.now()
+	b.pruneStaleWorkersLocked(now)
 	w, ok := b.workers[workerID]
 	if !ok {
 		w = &remoteWorkerRecord{ID: workerID}

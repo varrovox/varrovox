@@ -49,6 +49,12 @@ type Server struct {
 	Mux          *http.ServeMux
 
 	importMu          sync.Mutex
+	renderMu          sync.Mutex
+	sseMu             sync.Mutex
+	sseTotal          int
+	sseByUser         map[string]int
+	uploadMu          sync.Mutex
+	uploadLocks       map[string]*sync.Mutex
 	inflightGutenberg map[int]bool
 	bgCtx             context.Context
 	bgCancel          context.CancelFunc
@@ -118,6 +124,8 @@ func New(cfg config.Config, database *db.DB, lib *library.Service, w worker.Conv
 		Discover:          discover.New(cfg, database),
 		Transcode:         library.NewTranscodeCache(cfg.CacheDir, cfg.TranscodeCacheMaxGB),
 		Mux:               http.NewServeMux(),
+		sseByUser:         map[string]int{},
+		uploadLocks:       map[string]*sync.Mutex{},
 		inflightGutenberg: map[int]bool{},
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
@@ -297,12 +305,8 @@ func (s *Server) authorizeBook(w http.ResponseWriter, r *http.Request, slug stri
 		return u, true
 	}
 	row, ok := s.resolveBookForAccess(slug)
-	if !ok || row.Hidden {
+	if !ok || row.Hidden || (len(u.AllowedTags) > 0 && !u.CanAccessTags(row.Tags)) {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("book %q not found", slug))
-		return u, false
-	}
-	if len(u.AllowedTags) > 0 && !u.CanAccessTags(row.Tags) {
-		writeErr(w, http.StatusForbidden, fmt.Errorf("book %q is not available on your shelf", slug))
 		return u, false
 	}
 	return u, true
@@ -375,12 +379,19 @@ func (s *Server) markPublishedM4BStale(slug string) bool {
 	return true
 }
 
+func isReaderVisibleJobKind(kind string) bool {
+	return kind == model.JobKindRender || kind == model.JobKindExtract
+}
+
 func sanitizeJobForUser(u auth.User, j db.JobRow) db.JobRow {
 	if u.IsAdmin {
 		return j
 	}
 	j.ParamsJSON = ""
 	j.ResultJSON = ""
+	if j.Error != "" {
+		j.Error = "Operation failed"
+	}
 	return j
 }
 

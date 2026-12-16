@@ -102,9 +102,14 @@ def _check_zip_uncompressed_limit(
     max_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
 ) -> None:
     """Stream-verify actual decompressed ZIP bytes (never trusting spoofable central-directory headers)."""
+    from .xmlutil import MAX_ZIP_ENTRIES
+
     with zipfile.ZipFile(path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise ValueError(f"{path.name} exceeds the {MAX_ZIP_ENTRIES} ZIP entry safety limit")
         total = 0
-        for info in zf.infolist():
+        for info in infos:
             if info.is_dir():
                 continue
             if info.file_size > max_entry_bytes:
@@ -223,13 +228,15 @@ def _repair_epub_toc_if_needed(epub_path: Path, fallback_title: str, *, check_li
             new_opf = etree.tostring(opf_root, xml_declaration=True, encoding="utf-8")
 
             zout.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            seen_names: set[str] = set()
             for info in zin.infolist():
-                if info.filename in ("mimetype", nav_href):
+                if info.filename in ("mimetype", nav_href) or info.filename in seen_names:
                     continue
+                seen_names.add(info.filename)
                 if info.filename == opf_path:
                     zout.writestr(info.filename, new_opf, compress_type=zipfile.ZIP_DEFLATED)
                 else:
-                    zout.writestr(info, safe_zip_read(zin, info.filename, budget=copy_budget))
+                    zout.writestr(info, safe_zip_read(zin, info, budget=copy_budget))
             zout.writestr(nav_href, nav_bytes, compress_type=zipfile.ZIP_DEFLATED)
         os.replace(tmp_path, epub_path)
         return True
@@ -327,6 +334,7 @@ def _safe_contained_file(root_dir: Path, raw_rel: str) -> Path | None:
 
 def convert_mobi_to_epub(src_path: Path, out_epub: Path) -> ConversionResult:
     """Convert a DRM-free .azw3 / .kf8 / .mobi file into a valid EPUB3."""
+    _check_file_size_limit(src_path)
     _check_mobi_drm(src_path)
     from mobi.kindleunpack import unpackBook
 
@@ -660,8 +668,7 @@ def convert_fb2_to_epub(src_path: Path, out_epub: Path) -> ConversionResult:
                 continue
             if not data or len(data) > 16 * 1024 * 1024:
                 continue
-            raw_mt = (el.get("content-type") or "").split(";", 1)[0].strip().lower()
-            mt = raw_mt if raw_mt in ALLOWED_IMAGE_MEDIA_TYPES else media_type_for_bytes(data, bid)
+            mt = media_type_for_bytes(data)
             if mt not in ALLOWED_IMAGE_MEDIA_TYPES:
                 continue
             binary_raw[bid] = (data, mt)

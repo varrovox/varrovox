@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import posixpath
 import tempfile
 import urllib.parse
@@ -529,7 +530,9 @@ def _write_readaloud_archive(
     stale_overlay_hrefs: set[str],
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = out_path.with_suffix(".tmp.epub")
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=".varrovox-readaloud-", suffix=".tmp.epub")
+    os.close(fd)
+    tmp_out = Path(tmp_name)
 
     skip_from_orig = {
         "mimetype", opf_path, *updated_xhtmls.keys(), css_zip_path,
@@ -538,16 +541,33 @@ def _write_readaloud_archive(
     if nav_zip_path:
         skip_from_orig.add(nav_zip_path)
 
+    from .xmlutil import MAX_ZIP_ENTRIES, inside_container
+
     try:
         with zipfile.ZipFile(tmp_out, "w") as dst_zip:
             # mimetype MUST be first and uncompressed per EPUB OCF spec
             dst_zip.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
 
+            infos = src_zip.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise ValueError(f"EPUB exceeds maximum entry count ({len(infos)} > {MAX_ZIP_ENTRIES})")
+
             copy_budget = [512 * 1024 * 1024]
-            for info in src_zip.infolist():
-                if info.filename in skip_from_orig or info.is_dir():
+            seen_names: set[str] = set()
+            for info in infos:
+                if info.filename in skip_from_orig or info.is_dir() or info.filename in seen_names:
                     continue
-                data = safe_zip_read(src_zip, info.filename, budget=copy_budget)
+                if not inside_container(posixpath.normpath(info.filename)):
+                    continue
+                seen_names.add(info.filename)
+                data = safe_zip_read(src_zip, info, budget=copy_budget)
+                lower_name = info.filename.lower()
+                if lower_name.endswith((".xhtml", ".html", ".htm", ".svg")):
+                    try:
+                        sanitized_root = parse_xhtml(data)
+                        data = etree.tostring(sanitized_root, xml_declaration=True, encoding="utf-8")
+                    except (ValueError, etree.XMLSyntaxError):
+                        pass
                 comp = zipfile.ZIP_STORED if info.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
                 dst_zip.writestr(info.filename, data, compress_type=comp)
 
@@ -565,6 +585,7 @@ def _write_readaloud_archive(
             for audio_zip_path, local_m4a in sorted(chapter_audio_files.items()):
                 dst_zip.write(local_m4a, arcname=audio_zip_path, compress_type=zipfile.ZIP_STORED)
 
+        os.chmod(tmp_out, 0o644)
         tmp_out.replace(out_path)
     except BaseException:
         tmp_out.unlink(missing_ok=True)
@@ -591,7 +612,12 @@ def package_readaloud(book: Book) -> Path:
 
     segments_doc = json.loads(book.segments_path.read_text(encoding="utf-8"))
     alignment_doc = json.loads(book.alignment_path.read_text(encoding="utf-8"))
-    opf_path: str = segments_doc["opf_path"]
+    from .xmlutil import inside_container
+
+    raw_opf_path: str = segments_doc["opf_path"]
+    opf_path = posixpath.normpath(raw_opf_path)
+    if not inside_container(opf_path):
+        raise ValueError(f"Invalid opf_path in segments.json: {raw_opf_path!r}")
     opf_base = posixpath.dirname(opf_path)
 
     audio_dir_zip = posixpath.normpath(posixpath.join(opf_base, "varrovox-audio"))

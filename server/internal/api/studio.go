@@ -475,16 +475,22 @@ func (s *Server) handleStartRender(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	for _, idx := range req.Only {
-		if idx <= 0 {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid chapter index %d", idx))
-			return
-		}
-	}
 	if !user.IsAdmin && !(len(req.Only) == 1 && req.Priority) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("only admins can queue bulk book renders"))
 		return
 	}
+	maxChapter := 0
+	if row, _ := s.DB.GetBook(slug); row != nil && row.ChapterCount > 0 {
+		maxChapter = row.ChapterCount
+	}
+	for _, idx := range req.Only {
+		if idx <= 0 || (maxChapter > 0 && idx > maxChapter) {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid chapter index %d", idx))
+			return
+		}
+	}
+	s.renderMu.Lock()
+	defer s.renderMu.Unlock()
 	if len(req.Only) == 1 && req.Priority {
 		targetCh := req.Only[0]
 		if existing, aErr := s.DB.ListActiveJobsForSlugAndKind(slug, model.JobKindRender); aErr == nil {

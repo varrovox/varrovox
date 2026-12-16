@@ -17,8 +17,8 @@ jobs:
     name: Web (typecheck, test, build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -29,28 +29,30 @@ jobs:
       - run: npm --prefix web run build
 
   go:
-    name: Go (test -race)
+    name: Go (vet + test -race)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
       - name: Install ffmpeg for scanner tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - name: Run Go tests with race detector
+      - name: Run go vet and Go tests with race detector
         working-directory: server
-        run: go test -race ./...
+        run: |
+          go vet ./...
+          go test -race ./...
 
   python:
     name: Python (unit tests)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install ffmpeg and espeak-ng
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
         with:
           python-version: "3.12"
           enable-cache: true
@@ -73,10 +75,24 @@ jobs:
             tests.test_milestone1.TestScriptParsingAndLegacyCompat \
             tests.test_milestone1.TestUntrustedEpubPaths -v
 
-  docker:
-    name: Docker (server-only build)
+  docker-server-only:
+    name: Docker (server-only)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Build server-only image (embedded web + Go binaries)
-        run: docker build --target server-only -t varrovox:ci-server-only .
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build and smoke-test server-only image
+        run: |
+          docker build --target server-only -t varrovox:ci-server-only .
+          docker run --rm --entrypoint /usr/local/bin/vv varrovox:ci-server-only --help >/dev/null
+
+  docker-local-worker:
+    name: Docker (local-worker default)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build and smoke-test default local-worker image
+        run: |
+          docker build --target local-worker -t varrovox:ci-local-worker .
+          docker run --rm --entrypoint /app/.venv/bin/python varrovox:ci-local-worker \
+            -c "import varrovox, torch, spacy; spacy.load('en_core_web_sm'); print('ok', torch.__version__)"
+          docker run --rm --entrypoint /usr/local/bin/vv varrovox:ci-local-worker --help >/dev/null

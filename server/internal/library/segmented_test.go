@@ -3,11 +3,15 @@ package library
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -176,5 +180,92 @@ func TestEnsureSegmentedEPUBRejectsZipBombEntry(t *testing.T) {
 	matches, _ := filepath.Glob(filepath.Join(svc.BooksDir, slug, "out", ".segmented-*.epub"))
 	if len(matches) != 0 {
 		t.Fatalf("expected temp segmented epub files cleaned up on error, found %v", matches)
+	}
+}
+
+func TestTranscodeCacheConcurrencyLimitAndOrphanCancel(t *testing.T) {
+	tc := NewTranscodeCache(t.TempDir(), 1)
+	tc.MaxConcurrent = 2
+	tc.OrphanCancelGrace = 50 * time.Millisecond
+
+	var active atomic.Int32
+	var maxSeen atomic.Int32
+	cancelled := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	tc.RunFn = func(ctx context.Context, srcPath, dstTmp string, bitRate, channels int) error {
+		cur := active.Add(1)
+		defer active.Add(-1)
+		for {
+			prev := maxSeen.Load()
+			if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			select {
+			case cancelled <- struct{}{}:
+			default:
+			}
+			return ctx.Err()
+		case <-gate:
+			return os.WriteFile(dstTmp, []byte("m4a"), 0o644)
+		}
+	}
+
+	// Caller disconnecting must cancel orphaned transcode after OrphanCancelGrace.
+	cctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := tc.EnsureAAC(cctx, "/tmp/track-orphan.wma", "fp-orphan", 128000, 1)
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected caller context.Canceled, got %v", err)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected orphaned transcode job to be cancelled after grace window")
+	}
+
+	// Launching more than maxInflight (6) distinct tracks must fail fast with ErrTranscodeBusy
+	// and never exceed MaxConcurrent (2) simultaneous ffmpeg executions.
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		fp := "fp-" + string(rune('a'+i))
+		go func(fp string) {
+			_, err := tc.EnsureAAC(context.Background(), "/tmp/"+fp+".wma", fp, 128000, 1)
+			errs <- err
+		}(fp)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if m := maxSeen.Load(); m > 2 {
+		t.Fatalf("expected max 2 concurrent transcodes, observed %d", m)
+	}
+	close(gate)
+	busyCount := 0
+	for i := 0; i < 8; i++ {
+		if errors.Is(<-errs, ErrTranscodeBusy) {
+			busyCount++
+		}
+	}
+	if busyCount == 0 {
+		t.Fatal("expected excess distinct transcodes to return ErrTranscodeBusy")
+	}
+}
+
+func TestResolveCoverPathRejectsEscapingSymlink(t *testing.T) {
+	svc, bdir := setupLib(t)
+	outside := filepath.Join(t.TempDir(), "secret.jpg")
+	_ = os.WriteFile(outside, []byte{0xff, 0xd8, 0xff, 0xe0}, 0o644)
+	link := filepath.Join(bdir, "cover.jpg")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	if _, err := svc.ResolveCoverPath("demo-book", "cover.jpg"); err == nil {
+		t.Fatal("expected ResolveCoverPath to reject escaping symlink cover")
 	}
 }

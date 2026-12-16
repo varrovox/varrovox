@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/fsutil"
@@ -20,6 +21,9 @@ type Service struct {
 	CacheDir     string
 	ExportM4BDir string
 	DB           *db.DB
+
+	segMu    sync.Mutex
+	segLocks map[string]*sync.Mutex
 }
 
 type BookConfig = model.BookConfig

@@ -151,6 +151,9 @@ func (s *Service) ResolveCoverPath(slug, coverPath string) (string, error) {
 		if !fsutil.FileExists(full) {
 			return "", os.ErrNotExist
 		}
+		if inside, err := fsutil.IsPathInsideDir(coversRoot, full); err != nil || !inside {
+			return "", os.ErrNotExist
+		}
 		return full, nil
 	}
 	if !fsutil.IsCoverExt(coverPath) {
@@ -165,6 +168,9 @@ func (s *Service) ResolveCoverPath(slug, coverPath string) (string, error) {
 	}
 	full := filepath.Join(dir, coverPath)
 	if !fsutil.FileExists(full) {
+		return "", os.ErrNotExist
+	}
+	if inside, err := fsutil.IsPathInsideDir(dir, full); err != nil || !inside {
 		return "", os.ErrNotExist
 	}
 	return full, nil

@@ -33,7 +33,12 @@ type CFJWTVerifier struct {
 
 func NewCFJWTVerifier(teamDomain, aud string, client *http.Client) *CFJWTVerifier {
 	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
+		client = &http.Client{
+			Timeout: 8 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("unexpected redirect fetching Cloudflare JWKS")
+			},
+		}
 	}
 	certsURL := ""
 	if teamDomain != "" {
@@ -227,18 +232,18 @@ func (v *CFJWTVerifier) refreshKeys() error {
 			continue
 		}
 		nb, err := base64.RawURLEncoding.DecodeString(jwk.N)
-		if err != nil {
+		if err != nil || len(nb) < 256 {
 			continue
 		}
 		eb, err := base64.RawURLEncoding.DecodeString(jwk.E)
-		if err != nil {
+		if err != nil || len(eb) == 0 || len(eb) > 4 {
 			continue
 		}
 		eVal := 0
 		for _, b := range eb {
 			eVal = (eVal << 8) | int(b)
 		}
-		if eVal <= 0 {
+		if eVal < 3 || eVal%2 == 0 {
 			continue
 		}
 		next[jwk.Kid] = &rsa.PublicKey{

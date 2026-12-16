@@ -75,6 +75,7 @@ func writeOPDSFeed(w http.ResponseWriter, feed opdsFeed, feedType string) {
 		return
 	}
 	w.Header().Set("Content-Type", feedType+";charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(xml.Header))
 	_, _ = w.Write(raw)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -504,6 +505,16 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 		return summary, nil
 	}
 
+	// When the local Gutenberg catalog is populated, skip outbound fetches & disk writes for IDs
+	// that do not exist in the catalog.
+	if s.Catalog != nil {
+		if cnt, _, _, err := s.Catalog.Info(); err == nil && cnt > 0 {
+			if ent, gErr := s.Catalog.GetByID(gutenbergID); gErr == nil && ent == nil {
+				return "", nil
+			}
+		}
+	}
+
 	dir := s.summariesCacheDir()
 	txtPath := filepath.Join(dir, fmt.Sprintf("gt-%d.txt", gutenbergID))
 	missPath := filepath.Join(dir, fmt.Sprintf("gt-%d.missing", gutenbergID))
@@ -518,12 +529,49 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 		return "", nil
 	}
 
+	s.summaryMu.Lock()
+	if s.summaryFlights == nil {
+		s.summaryFlights = map[int]*summaryFlight{}
+	}
+	if s.summarySem == nil {
+		s.summarySem = make(chan struct{}, maxSummaryConcurrency)
+	}
+	if fl, ok := s.summaryFlights[gutenbergID]; ok {
+		s.summaryMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.summary, fl.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	fl := &summaryFlight{done: make(chan struct{})}
+	s.summaryFlights[gutenbergID] = fl
+	sem := s.summarySem
+	s.summaryMu.Unlock()
+
+	defer func() {
+		s.summaryMu.Lock()
+		delete(s.summaryFlights, gutenbergID)
+		s.summaryMu.Unlock()
+		close(fl.done)
+	}()
+
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		fl.err = ctx.Err()
+		return "", fl.err
+	}
+
 	u := fmt.Sprintf("%s/cache/epub/%d/pg%d.rdf", defaultGutenbergBaseURL, gutenbergID, gutenbergID)
 	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(qCtx, http.MethodGet, u, nil)
 	if err != nil {
+		fl.err = err
 		return "", err
 	}
 	req.Header.Set("User-Agent", s.userAgent())
@@ -531,6 +579,7 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 
 	resp, err := s.httpClient().Do(req)
 	if err != nil {
+		fl.err = err
 		return "", err
 	}
 	defer resp.Body.Close()
@@ -539,14 +588,17 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 		_ = os.MkdirAll(dir, 0o755)
 		_ = os.WriteFile(missPath, []byte("404"), 0o644)
 		s.gtSummaryCache.put(gutenbergID, "")
+		s.maybePruneSummaryCache(dir)
 		return "", nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("gutenberg rdf HTTP %d", resp.StatusCode)
+		fl.err = fmt.Errorf("gutenberg rdf HTTP %d", resp.StatusCode)
+		return "", fl.err
 	}
 
 	summary, err := ParseGutenbergRDFSummary(resp.Body)
 	if err != nil {
+		fl.err = err
 		return "", err
 	}
 
@@ -554,6 +606,7 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 	if summary == "" {
 		_ = os.WriteFile(missPath, []byte("empty"), 0o644)
 		s.gtSummaryCache.put(gutenbergID, "")
+		s.maybePruneSummaryCache(dir)
 		return "", nil
 	}
 
@@ -561,5 +614,65 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 		_ = os.Remove(missPath)
 	}
 	s.gtSummaryCache.put(gutenbergID, summary)
+	s.maybePruneSummaryCache(dir)
+	fl.summary = summary
 	return summary, nil
+}
+
+func (s *Service) maybePruneSummaryCache(dir string) {
+	s.summaryMu.Lock()
+	s.summaryWritesSincePrune++
+	if s.summaryWritesSincePrune < pruneWriteThreshold && time.Since(s.lastSummaryPruneTime) < coverPruneInterval {
+		s.summaryMu.Unlock()
+		return
+	}
+	s.summaryWritesSincePrune = 0
+	s.lastSummaryPruneTime = time.Now()
+	s.summaryMu.Unlock()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type fileInfo struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	var kept []fileInfo
+	var totalBytes int64
+	now := time.Now()
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		full := filepath.Join(dir, name)
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if strings.HasSuffix(name, ".missing") && now.Sub(info.ModTime()) >= missingCoverTTL {
+			_ = os.Remove(full)
+			continue
+		}
+		if strings.Contains(name, ".tmp-") && now.Sub(info.ModTime()) >= time.Hour {
+			_ = os.Remove(full)
+			continue
+		}
+		kept = append(kept, fileInfo{path: full, size: info.Size(), modTime: info.ModTime()})
+		totalBytes += info.Size()
+	}
+	if len(kept) <= maxSummaryCacheFiles && totalBytes <= maxSummaryCacheBytes {
+		return
+	}
+	sort.Slice(kept, func(i, j int) bool {
+		return kept[i].modTime.Before(kept[j].modTime)
+	})
+	for len(kept) > maxSummaryCacheFiles || totalBytes > maxSummaryCacheBytes {
+		victim := kept[0]
+		kept = kept[1:]
+		totalBytes -= victim.size
+		_ = os.Remove(victim.path)
+	}
 }

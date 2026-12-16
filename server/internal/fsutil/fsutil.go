@@ -101,19 +101,72 @@ func AtomicWriteFileMode(path string, data []byte, perm os.FileMode, syncFile bo
 	return nil
 }
 
+// EnsureNearestExistingParentInside checks that the deepest existing ancestor of candidatePath
+// resolves (via EvalSymlinks) to a directory inside rootRes, preventing symlink escape during writes.
+func EnsureNearestExistingParentInside(rootRes, candidatePath string) error {
+	cur := filepath.Dir(candidatePath)
+	for {
+		if st, err := os.Lstat(cur); err == nil {
+			if !st.IsDir() && (st.Mode()&os.ModeSymlink == 0) {
+				return fmt.Errorf("destination parent %q is not a directory", cur)
+			}
+			res, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return fmt.Errorf("resolve destination parent %q: %w", cur, err)
+			}
+			if resSt, sErr := os.Stat(res); sErr != nil || !resSt.IsDir() {
+				return fmt.Errorf("destination parent %q does not resolve to a directory", cur)
+			}
+			if !PathAtOrInsideDir(rootRes, res) {
+				return fmt.Errorf("destination path %q escapes destination root", candidatePath)
+			}
+			return nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return fmt.Errorf("destination path %q has no existing ancestor inside root", candidatePath)
+		}
+		cur = parent
+	}
+}
+
 // ExportArtifact copies a packaged .m4b or Readaloud .epub into destRoot preserving its
 // <Author>/<Title (Year)>/<File> relative path under formatRoot (e.g. out/m4b or out/readaloud).
 func ExportArtifact(srcPath, formatRoot, destRoot string) (string, error) {
 	if destRoot == "" {
 		return "", fmt.Errorf("export destination directory is not configured")
 	}
+	if err := os.MkdirAll(destRoot, 0o755); err != nil {
+		return "", err
+	}
+	rootRes, err := filepath.EvalSymlinks(destRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve export root: %w", err)
+	}
 	rel, err := filepath.Rel(formatRoot, srcPath)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
 		rel = filepath.Base(srcPath)
 	}
+	if !IsSafeSubpath(destRoot, rel) {
+		return "", fmt.Errorf("export path %q escapes export root", rel)
+	}
 	dst := filepath.Join(destRoot, rel)
+	if err := EnsureNearestExistingParentInside(rootRes, filepath.Join(rootRes, rel)); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", err
+	}
+	if dirRes, err := filepath.EvalSymlinks(filepath.Dir(dst)); err != nil || !PathAtOrInsideDir(rootRes, dirRes) {
+		return "", fmt.Errorf("export directory escapes export root")
+	}
+	if st, err := os.Lstat(dst); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to overwrite symlink %q", dst)
+		}
+		if st.IsDir() {
+			return "", fmt.Errorf("export destination %q is a directory", dst)
+		}
 	}
 	src, err := os.Open(srcPath)
 	if err != nil {
