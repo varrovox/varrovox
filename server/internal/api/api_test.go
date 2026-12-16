@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/api"
@@ -595,7 +596,13 @@ func TestOfflineProgressConflictAndConditionalAudio(t *testing.T) {
 		t.Fatalf("expected 304 Not Modified on unchanged audio, got %d", rec.Code)
 	}
 
-	// 5. PWA static asset headers preserved
+	// 5. PWA static asset headers preserved (and unbuilt dist fails clearly with 503)
+	srv.DistFS = fstest.MapFS{
+		"index.html":           &fstest.MapFile{Data: []byte(`<!doctype html><script type="module" src="/assets/app.js"></script>`)},
+		"assets/app.js":        &fstest.MapFile{Data: []byte(`console.log("ok");`)},
+		"sw.js":                &fstest.MapFile{Data: []byte(`self.addEventListener('fetch', () => {});`)},
+		"manifest.webmanifest": &fstest.MapFile{Data: []byte(`{"name":"Varrovox"}`)},
+	}
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/sw.js", nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-cache" {
@@ -605,6 +612,12 @@ func TestOfflineProgressConflictAndConditionalAudio(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/manifest.webmanifest", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "application/manifest+json") {
 		t.Fatalf("unexpected /manifest.webmanifest headers: code=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	srv.DistFS = fstest.MapFS{".gitkeep": &fstest.MapFile{Data: nil}}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "make build") {
+		t.Fatalf("expected 503 diagnostic when SPA assets are not built, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

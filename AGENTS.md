@@ -4,7 +4,7 @@ This file captures the architecture, test commands, and non-obvious invariants s
 
 ## Project Overview
 
-`Varrovox` (`varrovox.com`, formerly `ebook2audiobook` / `e2a`) is a self-hosted EPUB & synced audiobook library, narration studio, and Readaloud EPUB3 publisher:
+`Varrovox` (`varrovox.com`) is a self-hosted EPUB & synced audiobook library, narration studio, and Readaloud EPUB3 publisher:
 - **Python pipeline (`varrovox/`):** EPUB extraction & DOM sentence segmentation (`segment.py`, `epub.py`), multi-format/PDF conversion (`convert.py`, `pdf_import.py`), audiobook ingest & zero-copy CTC forced alignment (`audiobook.py`, `align.py`), pronunciation scanning & lexicons (`scan.py`, `text.py`, `phonemes.py`), contextual Roman-numeral normalization (`roman.py`), local non-LLM Auto-Prep (`prep.py`), Kokoro-82M synthesis with `pred_dur` alignment (`tts.py`, `mlx_kokoro.py`, `render.py`), packaging to M4B/MP3/EPUB3 Media Overlays (`package.py`, `readaloud.py`), warm JSON-RPC worker (`worker.py`), and pull-based remote worker daemon (`agent.py`).
 - **Go server & CLI (`server/`):** Pure-Go (zero-CGO) SQLite + HTTP API + embedded Svelte SPA (`server/internal/api/dist/`), resumable checkpointed job runner with graceful shutdown (`server/internal/jobs/`), external Plex/ABS/Calibre library scanner (`server/internal/scanner/`), watch-folder auto-import (`server/internal/watch/`), optional LLM auto-prep (`server/internal/prep/`), Cloudflare Access RS256 JWT / proxy-header / scoped API-token multi-user auth (`server/internal/auth/`), and the `vv` control CLI (`server/cmd/vv/`).
 - **Svelte 5 PWA (`web/`):** Quiet Shelf library & unified `foliate-js` EPUB3 reader/player (`EpubReader.svelte`, `web/src/screens/`, `web/src/shell/`), tap-to-fix pronunciation hot-swap, highlights/bookmarks, family shelf/user management, offline downloads, and PWA install UI (`public/sw.js`).
@@ -37,14 +37,14 @@ npm --prefix web test
   tests.test_milestone1.TestUntrustedEpubPaths -v
 
 # 3. Go test suite with race detector (includes warm local worker + multi-user + JWT + checkpoint recovery tests)
-cd server && go test -race ./...
+cd server && go vet ./... && go test -race ./...
 
 # 4. Production build (compiles web/ into server/internal/api/dist/ and builds bin/varrovox-server + bin/vv)
 make build
 ```
 
 Notes on local development:
-- Never commit `books/`, `ebooks/`, `cache/`, `data/`, `bin/`, `AGENTS.local.md`, or `server/internal/api/dist/assets/` (all gitignored). Static PWA assets in `server/internal/api/dist/` (`index.html`, `manifest.webmanifest`, `sw.js`, `icon-*.png`) are updated by `make build`.
+- Never commit `books/`, `ebooks/`, `cache/`, `data/`, `bin/`, `AGENTS.local.md`, or generated SPA files under `server/internal/api/dist/` (all gitignored; only `server/internal/api/dist/.gitkeep` is tracked and `make build` populates `dist/`).
 - Kokoro-82M synthesis auto-selects the fastest available accelerator (`mlx` on Apple Silicon when installed → `cuda` → `xpu` → `mps` → `cpu`; override via `VARROVOX_DEVICE`).
 
 ## Critical Codebase & Hardware Invariants (Do Not Break)
@@ -60,7 +60,7 @@ Notes on local development:
    - `varrovox/tts.py` shifts new alignment starts earlier by `62.5 ms` (`0.0625 * SR`, clamped non-overlapping).
    - `web/src/lib/readerSync.ts` / `EpubReader.svelte` pre-roll sentence jumps by `SEEK_PREROLL_MS = 180` (with `seekGuard` to avoid highlight flicker during silence lead-in) and use `HIGHLIGHT_LEAD_MS = 60` so both existing and newly rendered books never clip the first word.
 4. **PWA Service Worker Pass-Through (`web/public/sw.js`, `server/internal/api/spa.go`):**
-   - `sw.js` MUST pass `/api/*` and non-GET requests straight through untouched so Cloudflare Access cookies, audio `Range` (206) streaming, and SSE `/api/events` are never intercepted or cached.
+   - `sw.js` MUST pass `/api/*`, `/worker/*`, `/opds/*`, `/kosync/*`, `/kobo/*`, `/cdn-cgi/*`, and non-GET requests straight through untouched so Cloudflare Access cookies, audio `Range` (206) streaming, and SSE `/api/events` are never intercepted or cached.
    - `handleSPA` in `spa.go` explicitly sets `Content-Type: application/manifest+json; charset=utf-8` on `/manifest.webmanifest` and `Cache-Control: no-cache` on `/sw.js`.
 5. **Go `auth_test.go` Sandbox Compatibility:**
    - Keep `server/internal/auth/auth_test.go` using an in-memory `http.RoundTripper` (not `httptest.NewServer` TCP listeners) so `go test -race ./...` passes cleanly inside restricted sandboxes.

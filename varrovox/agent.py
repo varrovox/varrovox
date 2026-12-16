@@ -389,6 +389,9 @@ def _is_within_dir(root: Path, target: Path) -> bool:
         return False
 
 
+DEFAULT_CONTROL_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
 class AgentClient:
     """Stdlib HTTP client for `/worker/*` endpoints with injectable opener for offline testing."""
 
@@ -399,7 +402,10 @@ class AgentClient:
         worker_id: str,
         opener: Callable[[urllib.request.Request, float], object] | None = None,
     ):
-        self.base_url = base_url.rstrip("/")
+        parsed = urllib.parse.urlparse(base_url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Agent server URL must use http:// or https://, got {base_url!r}")
+        self.base_url = base_url.strip().rstrip("/")
         self.token = token
         self.worker_id = worker_id
         self._opener = opener or (lambda req, timeout: _SAFE_URL_OPENER.open(req, timeout=timeout))
@@ -422,7 +428,7 @@ class AgentClient:
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
-        max_bytes: int | None = None,
+        max_bytes: int | None = DEFAULT_CONTROL_RESPONSE_BYTES,
     ) -> tuple[int, bytes]:
         if not path.startswith("/"):
             raise ValueError(f"Expected server-relative path, got {path!r}")

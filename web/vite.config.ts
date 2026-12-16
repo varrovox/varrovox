@@ -57,6 +57,12 @@ function varrovoxServiceWorkerManifest(): Plugin {
         .replace("'__VARROVOX_CACHE_VERSION__'", JSON.stringify(version))
         .replace('/*__VARROVOX_PRECACHE_URLS__*/ []', JSON.stringify(urls, null, 2));
       fs.writeFileSync(swPath, sw, 'utf8');
+
+      // Keep tracked .gitkeep intact after emptyOutDir so `make build` never dirties git.
+      const keepPath = path.join(outDir, '.gitkeep');
+      if (!fs.existsSync(keepPath)) {
+        fs.writeFileSync(keepPath, '', 'utf8');
+      }
     },
   };
 }

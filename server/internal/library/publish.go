@@ -88,8 +88,8 @@ func (s *Service) ActiveM4BPublishDirCached() (dir string, label string, ok bool
 	return "", "", false
 }
 
-// PublishRootForPath returns the matching enabled library root (or ExportM4BDir) that strictly
-// contains absPath, or empty string if unmatched.
+// PublishRootForPath returns the matching enabled publish-target library root (or ExportM4BDir)
+// that strictly contains absPath, or empty string if unmatched.
 func (s *Service) PublishRootForPath(absPath string) string {
 	if strings.TrimSpace(absPath) == "" {
 		return ""
@@ -101,7 +101,7 @@ func (s *Service) PublishRootForPath(absPath string) string {
 	if s.DB != nil {
 		if roots, err := s.DB.ListLibraryRoots(); err == nil {
 			for _, r := range roots {
-				if !r.Enabled || r.Kind == "ebooks" || strings.TrimSpace(r.Path) == "" {
+				if !r.Enabled || !r.PublishTarget || r.Kind == "ebooks" || strings.TrimSpace(r.Path) == "" {
 					continue
 				}
 				rootRes, err := filepath.EvalSymlinks(r.Path)

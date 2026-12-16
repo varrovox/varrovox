@@ -186,9 +186,14 @@ func TestOrganizeAPIsMultiUserAndOPDS(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("kid POST /api/collections: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = doOrgReq(t, h, http.MethodGet, "/api/collections/my-favorites", "kid@example.com", nil)
+	var createdKidCol db.CollectionRow
+	_ = json.Unmarshal(rec.Body.Bytes(), &createdKidCol)
+	if createdKidCol.Slug == "" || !strings.HasPrefix(createdKidCol.Slug, "my-favorites-") {
+		t.Fatalf("expected opaque suffixed private collection slug, got %q", createdKidCol.Slug)
+	}
+	rec = doOrgReq(t, h, http.MethodGet, "/api/collections/"+createdKidCol.Slug, "kid@example.com", nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("kid GET /api/collections/my-favorites: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("kid GET /api/collections/%s: %d %s", createdKidCol.Slug, rec.Code, rec.Body.String())
 	}
 	var kidFav model.CollectionDetailResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &kidFav)

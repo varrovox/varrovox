@@ -176,7 +176,7 @@ class TestPhonemesAndLexicon(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stderr(buf):
             lex = Lexicon(
-                [ROOT / "lexicons/english.toml", ROOT / "lexicons/golf.toml", ROOT / "lexicons/greek.toml"],
+                [ROOT / "lexicons/english.toml", ROOT / "lexicons/greek.toml"],
                 "b",
             )
         self.assertEqual(buf.getvalue(), "", f"Unexpected warnings on existing lexicons: {buf.getvalue()}")
@@ -187,9 +187,9 @@ class TestPhonemesAndLexicon(unittest.TestCase):
             p = Path(tmp) / "custom.toml"
             p.write_text(
                 """
-[Geiberger]
-ipa = { b = "ˈgaɪbəgə", a = "ˈgaɪbɜːrgər" }
-respell = "GUY-ber-ger"
+[Miltiades]
+ipa = { b = "mɪlˈtaɪədiːz", a = "mɪlˈtaɪədiːz" }
+respell = "mil-TYE-uh-deez"
 
 [FallbackOnly]
 respell = "FAWL-bak"
@@ -198,8 +198,8 @@ respell = "FAWL-bak"
             )
             lex_b = Lexicon([p], "b")
             lex_a = Lexicon([p], "a")
-            self.assertEqual(lex_b.apply("Al Geiberger won."), "Al [Geiberger](/ɡˈIbəɡə/) won.")
-            self.assertEqual(lex_a.apply("Al Geiberger won."), "Al [Geiberger](/ɡˈIbɜɹɡəɹ/) won.")
+            self.assertEqual(lex_b.apply("Miltiades led."), "[Miltiades](/mɪltˈIədiːz/) led.")
+            self.assertEqual(lex_a.apply("Miltiades led."), "[Miltiades](/mɪltˈIədiz/) led.")
             self.assertEqual(lex_b.apply("FallbackOnly works."), "FAWL-bak works.")
 
 
@@ -293,10 +293,10 @@ class TestScriptParsingAndLegacyCompat(unittest.TestCase):
         md = """<!-- source: ch04.xhtml -->
 
 # [p004-s0001] Chapter Four.
-# [p004-s0002] Your Putting Signature.
+# [p004-s0002] Crossing the Strait.
 
-[p004-s0003] [Putting](/pˈʌtɪŋ/) is the heart of the game.
-[p004-s0004] When you [read](/ɹˈiːd/) a green, stay calm.
+[p004-s0003] [Miltiades](/mɪltˈIədiːz/) addressed the council.
+[p004-s0004] When you [read](/ɹˈiːd/) the chart, check the current.
 
 ---
 
@@ -308,19 +308,19 @@ class TestScriptParsingAndLegacyCompat(unittest.TestCase):
         self.assertEqual([b.kind for b in blocks], ["heading", "para", "section", "heading", "para"])
         self.assertEqual([(l.seg_id, l.text) for l in blocks[0].lines], [
             ("p004-s0001", "Chapter Four."),
-            ("p004-s0002", "Your Putting Signature."),
+            ("p004-s0002", "Crossing the Strait."),
         ])
         self.assertEqual(blocks[1].lines[0].seg_id, "p004-s0003")
-        self.assertTrue(blocks[1].lines[0].text.startswith("[Putting](/pˈʌtɪŋ/)"))
+        self.assertTrue(blocks[1].lines[0].text.startswith("[Miltiades](/mɪltˈIədiːz/)"))
         self.assertIsNone(blocks[3].lines[0].seg_id)
         self.assertEqual(blocks[3].lines[0].text, "Dedication.")
 
     def test_legacy_untagged_script_and_book_compat(self):
-        md = "# Foreword.\n\n[Putting](/pˈʌtɪŋ/) starts here.\nSecond wrapped line.\n"
+        md = "# Foreword.\n\n[Miltiades](/mɪltˈIədiːz/) starts here.\nSecond wrapped line.\n"
         blocks = parse_script_blocks(md)
         self.assertEqual(len(blocks), 2)
         self.assertIsNone(blocks[1].lines[0].seg_id)
-        self.assertEqual(blocks[1].lines[0].text, "[Putting](/pˈʌtɪŋ/) starts here. Second wrapped line.")
+        self.assertEqual(blocks[1].lines[0].text, "[Miltiades](/mɪltˈIədiːz/) starts here. Second wrapped line.")
 
         with tempfile.TemporaryDirectory() as tmp:
             legacy_dir = Path(tmp) / "legacy-odyssey"
@@ -587,6 +587,135 @@ class TestUntrustedEpubPaths(unittest.TestCase):
             with self.assertRaises(ValueError):
                 b.lexicon_paths(Path(tmp) / "lexicons")
 
+    def test_xhtml_control_chars_empty_svg_namespace_zip_entries_and_slug_bounds(self):
+        from lxml import etree
+
+        from varrovox.book import book_slug, chapter_slug_stem, safe_name
+        from varrovox.readaloud import package_readaloud
+        from varrovox.segment import parse_xhtml, sanitize_svg
+        from varrovox.xmlutil import MAX_ZIP_ENTRIES, read_epub_package
+
+        # 1. Control chars in HTML attributes never cause parse_xhtml to fail open or preserve <script>.
+        ctrl_html = b'<html xmlns="http://www.w3.org/1999/xhtml"><body a="\x01"><script>alert(1)</script><p>Hi</p></body></html>'
+        sanitized = etree.tostring(parse_xhtml(ctrl_html))
+        self.assertNotIn(b"<script", sanitized)
+        self.assertIn(b"Hi", sanitized)
+
+        # 2. Empty and comment-only XHTML do not crash with etree.ParserError.
+        for empty_doc in (b"", b"   \n ", b"<!-- only comment -->"):
+            out = etree.tostring(parse_xhtml(empty_doc))
+            self.assertIn(b"<body", out)
+
+        # 3. Non-anchor hrefs reject external http(s):// while <a href="https://..."> stays allowed.
+        ext_href = (
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+            b'<link rel="stylesheet" href="https://tracker.example/x.css"/>'
+            b'<link rel="stylesheet" href="styles/book.css"/>'
+            b'</head><body><a href="https://example.org">ok</a></body></html>'
+        )
+        out_href = etree.tostring(parse_xhtml(ext_href))
+        self.assertNotIn(b"tracker.example", out_href)
+        self.assertIn(b"styles/book.css", out_href)
+        self.assertIn(b"https://example.org", out_href)
+
+        # 4. sanitize_svg preserves http://www.w3.org/2000/svg namespace while stripping scripts/external refs.
+        svg_in = (
+            b'<svg viewBox="0 0 10 10"><script>alert(1)</script>'
+            b'<image href="https://tracker.example/p.png"/><path d="M0 0 L10 10" onclick="evil()"/></svg>'
+        )
+        svg_out = sanitize_svg(svg_in)
+        self.assertIn(b"http://www.w3.org/2000/svg", svg_out)
+        self.assertNotIn(b"http://www.w3.org/1999/xhtml", svg_out)
+        self.assertNotIn(b"<script", svg_out)
+        self.assertNotIn(b"tracker.example", svg_out)
+        self.assertNotIn(b"onclick", svg_out)
+
+        # 5. Slug and filename helpers bound lengths cleanly so verbose titles never trigger ENAMETOOLONG.
+        long_title = "A Very Long Historical Treatise " * 25
+        self.assertLessEqual(len(book_slug(long_title)), 80)
+        self.assertLessEqual(len(safe_name(long_title).encode("utf-8")), 200)
+        used: set[str] = set()
+        stem = chapter_slug_stem(1, long_title, used)
+        self.assertLessEqual(len(stem), 90)
+
+        # 6. read_epub_package enforces MAX_ZIP_ENTRIES.
+        class _FakeZip:
+            def infolist(self):
+                return [object()] * (MAX_ZIP_ENTRIES + 1)
+
+        with self.assertRaises(ValueError):
+            read_epub_package(_FakeZip())
+
+        # 7. package_readaloud fails closed on broken SVG, sanitizes control-char HTML, and normalizes ./ paths.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            epub_p = tmp_p / "tricky.epub"
+            with zipfile.ZipFile(epub_p, "w") as zf:
+                zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                zf.writestr(
+                    "META-INF/container.xml",
+                    '<?xml version="1.0"?><container version="1.0" '
+                    'xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+                    '</container>',
+                )
+                zf.writestr(
+                    "OEBPS/content.opf",
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Tricky</dc:title><dc:identifier id="uid">id1</dc:identifier></metadata>'
+                    '<manifest>'
+                    '<item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>'
+                    '<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+                    '</manifest>'
+                    '<spine><itemref idref="c1"/></spine></package>',
+                )
+                zf.writestr(
+                    "OEBPS/nav.xhtml",
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+                    '<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Chapter 1</a></li></ol></nav></body></html>',
+                )
+                zf.writestr("OEBPS/ch1.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello world.</p></body></html>')
+                zf.writestr("./OEBPS/ch1.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><script>dup()</script></body></html>')
+                zf.writestr("OEBPS/extra.html", b'<html xmlns="http://www.w3.org/1999/xhtml"><body a="\x01"><script>alert(1)</script><p>Extra</p></body></html>')
+                zf.writestr("OEBPS/good.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script>x()</script><rect width="1" height="1"/></svg>')
+                zf.writestr("OEBPS/broken.svg", b'<svg><script>alert(1)</script>')
+            books_dir = tmp_p / "books"
+            extract(epub_p, slug="tricky", force=True, books_dir=books_dir)
+            b = Book.load("tricky", books_dir=books_dir)
+            # Minimal valid alignment + dummy m4a file for packaging test
+            ch_stem = Path(b.chapters[0]["file"]).stem
+            (b.out / "audio").mkdir(parents=True, exist_ok=True)
+            (b.out / "audio" / f"{ch_stem}.m4a").write_bytes(b"ftypM4A ")
+            seg_data = json.loads(b.segments_path.read_text(encoding="utf-8"))
+            first_seg = seg_data["segments"][0]
+            b.alignment_path.write_text(json.dumps({
+                "version": 1,
+                "chapters": [{
+                    "index": 1,
+                    "title": b.chapters[0]["title"],
+                    "file": b.chapters[0]["file"],
+                    "audio": f"audio/{ch_stem}.m4a",
+                    "duration_ms": 1000,
+                    "segments": [{
+                        "id": first_seg["id"],
+                        "spine_href": first_seg["spine_href"],
+                        "start_ms": 0,
+                        "end_ms": 1000,
+                    }],
+                }],
+            }), encoding="utf-8")
+            ra = package_readaloud(b)
+            with zipfile.ZipFile(ra, "r") as zout:
+                names = zout.namelist()
+                self.assertNotIn("./OEBPS/ch1.xhtml", names)
+                self.assertNotIn("OEBPS/broken.svg", names)
+                self.assertNotIn(b"<script", zout.read("OEBPS/extra.html"))
+                good_svg = zout.read("OEBPS/good.svg")
+                self.assertIn(b"http://www.w3.org/2000/svg", good_svg)
+                self.assertNotIn(b"<script", good_svg)
+
 
 class TestRealEpubEndToEnd(unittest.TestCase):
     def test_epub2_multi_spine_and_epub3_readaloud_builds(self):
@@ -804,13 +933,13 @@ class TestSyntheticFullPipeline(unittest.TestCase):
                 z.writestr("OEBPS/Chapter 1.html", """<!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch 1</title></head><body>
   <h1>Chapter 1</h1>
-  <p>Good putting&nbsp;comes from the mind.<sup><a href="#fn1">1</a></sup> Jack Nicklaus agreed.</p>
+  <p>Good seamanship&nbsp;comes from calm preparation.<sup><a href="#fn1">1</a></sup> Miltiades agreed.</p>
   <p>Skip this line in narration.</p>
 </body></html>""")
                 z.writestr("OEBPS/Chapter 2.html", """<!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch 2</title></head><body>
   <h1>Chapter 2</h1>
-  <p>When you read a putt, trust your line. Then stroke it smoothly.</p>
+  <p>When you read a chart, check the tide. Then steer steadily.</p>
 </body></html>""")
 
             extract(epub_path, slug=slug, force=True, books_dir=books_dir)

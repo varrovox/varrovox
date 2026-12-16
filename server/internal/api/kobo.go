@@ -401,6 +401,11 @@ func (s *Server) handleKoboPutState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(req.ReadingStates) > 100 {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("too many reading states in a single request (max 100)"))
+		return
+	}
+
 	updateResults := make([]map[string]any, 0, len(req.ReadingStates))
 	for _, st := range req.ReadingStates {
 		pct := st.CurrentBookmark.ProgressPercent / 100.0
@@ -424,7 +429,7 @@ func (s *Server) handleKoboPutState(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		extLoc := ""
-		if len(st.CurrentBookmark.Location) > 0 && string(st.CurrentBookmark.Location) != "null" {
+		if len(st.CurrentBookmark.Location) > 0 && string(st.CurrentBookmark.Location) != "null" && len(st.CurrentBookmark.Location) <= 4096 {
 			extLoc = string(st.CurrentBookmark.Location)
 		}
 

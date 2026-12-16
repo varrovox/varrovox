@@ -3,6 +3,7 @@ import {
   api,
   ApiError,
   CLIENT_ID,
+  isAuthExpired,
   isNetworkError,
   jobKindLabel,
   parseJobParams,
@@ -323,6 +324,13 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
         opts.onNotify(formatOfflineSyncToast(syncedProgress, syncedAnnotations));
       }
     } catch (e: any) {
+      if (isAuthExpired(e)) {
+        offline.clearLastUserHint();
+        if (!silentOffline) {
+          opts.onNotify(e.message || 'Sign-in required', true);
+        }
+        return;
+      }
       if (isNetworkError(e)) {
         offline.setServerReachable(false);
         await loadOfflineFallback();

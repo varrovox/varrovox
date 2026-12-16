@@ -609,6 +609,21 @@ class TestHybridM4BPackaging(unittest.TestCase):
             self.assertGreater(m4a.stat().st_size, 1000)
             self.assertAlmostEqual(dur_ms, 1000, delta=60)
 
+    def test_agent_client_rejects_non_http_schemes_and_oversized_control_response(self):
+        with self.assertRaises(ValueError):
+            AgentClient("file:///etc/passwd", "tok", "w1")
+        with self.assertRaises(ValueError):
+            AgentClient("ftp://example.com", "tok", "w1")
+
+        client = AgentClient(
+            "http://homeserver:8080",
+            "tok",
+            "w1",
+            opener=lambda _req, _t: _FakeHTTPResponse(200, b"x" * (agent_mod.DEFAULT_CONTROL_RESPONSE_BYTES + 10)),
+        )
+        with self.assertRaises(BundleSecurityError):
+            client.claim("worker", ["render"], wait_sec=1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -224,3 +224,36 @@ func TestProviderPrecedenceAndLocalWorkerPrep(t *testing.T) {
 		t.Fatalf("expected skipped sentence removed from script, got %q", string(updatedScript))
 	}
 }
+
+type prepRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f prepRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestLLMHTTPClientBlocksRedirectsAndTruncatesErrors(t *testing.T) {
+	svc := &Service{LLM: LLMConfig{Provider: "anthropic", APIKey: "sk-ant-secret"}}
+	client := svc.httpClient()
+	if client.CheckRedirect == nil {
+		t.Fatal("expected CheckRedirect to be configured on prep HTTP client")
+	}
+	if err := client.CheckRedirect(&http.Request{}, nil); err == nil {
+		t.Fatal("expected prep HTTP client to reject redirects")
+	}
+
+	hugeBody := strings.Repeat("E", 4096)
+	svc.HTTPClient = &http.Client{
+		Transport: prepRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader(hugeBody)),
+			}, nil
+		}),
+	}
+	_, err := svc.postLLMJSON(context.Background(), "https://api.anthropic.com/v1/messages", map[string]string{"x-api-key": "sk-ant-secret"}, map[string]any{}, "anthropic")
+	if err == nil {
+		t.Fatal("expected error on 502 response")
+	}
+	if len(err.Error()) > 600 {
+		t.Fatalf("expected truncated upstream error, got length %d", len(err.Error()))
+	}
+}

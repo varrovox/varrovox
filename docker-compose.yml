@@ -2,7 +2,8 @@ services:
   # All-in-one self-hosted server + on-demand local Kokoro worker
   # Run: docker compose up --build
   varrovox:
-    # Or use a prebuilt release image instead of building locally:
+    # To pull a prebuilt release image instead of building locally, uncomment `image:`
+    # and comment out the `build:` block below (then run `docker compose up -d`):
     # image: ghcr.io/varrovox/varrovox:latest
     build:
       context: .
@@ -61,6 +62,7 @@ services:
   #   docker compose --profile lean up --build varrovox-lean
   varrovox-lean:
     profiles: ["lean"]
+    # To pull prebuilt instead of building locally, uncomment `image:` and comment out `build:` below:
     # image: ghcr.io/varrovox/varrovox:lean
     build:
       context: .

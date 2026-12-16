@@ -10,7 +10,7 @@ test('buildPersonUpsertPayload refuses adding a shelf-restricted reader with zer
   const res = buildPersonUpsertPayload({
     mode: 'add',
     email: 'kid@example.com',
-    name: 'Leo',
+    name: 'Sam',
     effectiveRole: 'reader',
     shelfScope: 'selected',
     selectedTags: [],
@@ -27,9 +27,9 @@ test('buildPersonUpsertPayload refuses adding a shelf-restricted reader with zer
 test('buildPersonUpsertPayload refuses editing a shelf-restricted reader when all shelves are toggled off', () => {
   const res = buildPersonUpsertPayload({
     mode: 'edit',
-    existingUserId: 'leo@example.com',
-    email: 'leo@example.com',
-    name: 'Leo',
+    existingUserId: 'sam@example.com',
+    email: 'sam@example.com',
+    name: 'Sam',
     effectiveRole: 'reader',
     shelfScope: 'selected',
     selectedTags: ['   '],
@@ -47,7 +47,7 @@ test('buildPersonUpsertPayload refuses adding a person with an empty email befor
   const res = buildPersonUpsertPayload({
     mode: 'add',
     email: '   ',
-    name: 'Leo',
+    name: 'Sam',
     effectiveRole: 'reader',
     shelfScope: 'selected',
     selectedTags: [],
@@ -64,7 +64,7 @@ test('buildPersonUpsertPayload refuses adding a person with an empty email befor
 test('buildPersonUpsertPayload allows selected shelves when at least one tag is chosen', () => {
   const res = buildPersonUpsertPayload({
     mode: 'add',
-    email: '  Leo@Example.com ',
+    email: '  Sam@Example.com ',
     name: '',
     effectiveRole: 'reader',
     shelfScope: 'selected',
@@ -75,8 +75,8 @@ test('buildPersonUpsertPayload allows selected shelves when at least one tag is 
   assert.deepEqual(res, {
     ok: true,
     payload: {
-      id: 'leo@example.com',
-      display_name: 'leo',
+      id: 'sam@example.com',
+      display_name: 'sam',
       role: 'reader',
       allowed_tags: ['kids', 'family'],
       can_discover: null,
@@ -87,9 +87,9 @@ test('buildPersonUpsertPayload allows selected shelves when at least one tag is 
 test('buildPersonUpsertPayload sends empty allowed_tags when All books is chosen', () => {
   const res = buildPersonUpsertPayload({
     mode: 'edit',
-    existingUserId: 'leo@example.com',
-    email: 'leo@example.com',
-    name: 'Leo',
+    existingUserId: 'sam@example.com',
+    email: 'sam@example.com',
+    name: 'Sam',
     effectiveRole: 'reader',
     shelfScope: 'all',
     selectedTags: ['kids'],
@@ -99,8 +99,8 @@ test('buildPersonUpsertPayload sends empty allowed_tags when All books is chosen
   assert.deepEqual(res, {
     ok: true,
     payload: {
-      id: 'leo@example.com',
-      display_name: 'Leo',
+      id: 'sam@example.com',
+      display_name: 'Sam',
       role: 'reader',
       allowed_tags: [],
       can_discover: false,

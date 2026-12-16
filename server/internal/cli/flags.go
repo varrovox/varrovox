@@ -252,6 +252,7 @@ type GlobalOpts struct {
 	DryRun         bool
 	Quiet          bool
 	Help           bool
+	Version        bool
 }
 
 // extractGlobalFlags strips global flags from argv (stopping at "--") and returns
@@ -270,6 +271,7 @@ func extractGlobalFlags(argv []string) (GlobalOpts, []string, error) {
 	fs.Bool(&g.DryRun, "dry-run", "", false, "")
 	fs.Bool(&g.Quiet, "quiet", "q", false, "")
 	fs.Bool(&g.Help, "help", "h", false, "")
+	fs.Bool(&g.Version, "version", "V", false, "")
 	if err := fs.parse(argv, true); err != nil {
 		return g, nil, err
 	}

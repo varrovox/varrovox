@@ -19,19 +19,40 @@ func isStaticAssetPath(cleanPath string) bool {
 	}
 }
 
+func hasBuiltSPAAssets(sub fs.FS) bool {
+	if f, err := sub.Open("index.html"); err != nil {
+		return false
+	} else {
+		_ = f.Close()
+	}
+	entries, err := fs.ReadDir(sub, "assets")
+	return err == nil && len(entries) > 0
+}
+
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/worker/") || r.URL.Path == "/worker" {
 		http.NotFound(w, r)
 		return
 	}
-	sub, err := fs.Sub(embeddedDist, "dist")
-	if err != nil {
-		http.Error(w, "embedded web assets unavailable", http.StatusInternalServerError)
-		return
+	sub := s.DistFS
+	if sub == nil {
+		var err error
+		sub, err = fs.Sub(embeddedDist, "dist")
+		if err != nil {
+			http.Error(w, "embedded web assets unavailable", http.StatusInternalServerError)
+			return
+		}
 	}
 	cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 	if cleanPath == "" || cleanPath == "." {
 		cleanPath = "index.html"
+	}
+	if cleanPath == "index.html" && !hasBuiltSPAAssets(sub) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("Varrovox web UI assets are not built into this binary. Run 'make build' (or 'npm --prefix web run build' before 'go build').\n"))
+		return
 	}
 	if f, err := sub.Open(cleanPath); err == nil {
 		st, _ := f.Stat()
@@ -52,6 +73,13 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	// breaks module imports and can poison service worker caches.
 	if isStaticAssetPath(cleanPath) {
 		http.NotFound(w, r)
+		return
+	}
+	if !hasBuiltSPAAssets(sub) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("Varrovox web UI assets are not built into this binary. Run 'make build' (or 'npm --prefix web run build' before 'go build').\n"))
 		return
 	}
 	raw, err := fs.ReadFile(sub, "index.html")

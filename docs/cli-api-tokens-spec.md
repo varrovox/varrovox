@@ -183,7 +183,7 @@ Secret hygiene:
   - `--fields a,b,c` projects arbitrary top-level keys on JSON objects and arrays of objects.
 - **Context-budget protection:**
   - `vv books list`: client-side filters `--query` (matches slug, title, subtitle, author, series, narrator, isbn, tags), `--author`, `--series`, `--tag`, `--unassigned` (no series), `--audio-source tts|imported|none` (where `none` is derived: `audio_source == "tts" && rendered_chapters == 0 && !has_alignment && !has_external_audio`), `--needs-audio` (`has_epub && audio_source == "tts" && (chapter_count == 0 || rendered_chapters < chapter_count)`), `--extracted`, `--missing`, `--sort title|author|added|updated`, `--limit N`. Emits compact summary records by default (pass `--full` for raw `BookRow`).
-  - `vv audio scan <slug>`: supports `--section` (e.g., `unknowns`, `heteronyms`, `numbers`, `symbols`, `summary`) and `--limit N`.
+  - `vv audio scan <slug>`: supports `--section` (`unknown` [alias `unknowns`], `heteronyms`, `numeric`, `refs`, `symbols`, `id_issues`) and `--limit N`.
   - `vv script get <slug> <chapter-file>`: omits `raw_script` by default (pass `--raw` to include it).
   - `vv books sync`: returns a concise count summary by default (pass `--full` for the entire books array).
 - **Predictable exit codes:**

@@ -41,7 +41,23 @@ def _default_root() -> Path:
     configured = env_get("ROOT")
     if configured:
         return Path(configured)
-    return Path(__file__).resolve().parents[1]
+    pkg_parent = Path(__file__).resolve().parents[1]
+    if (pkg_parent / "pyproject.toml").exists() or (pkg_parent / "lexicons").is_dir():
+        return pkg_parent
+    return Path.cwd()
+
+
+def _default_lexicons(base_state_dir: Path) -> Path:
+    configured = env_get("LEXICONS_DIR")
+    if configured:
+        return Path(configured)
+    candidate = base_state_dir / "lexicons"
+    if candidate.is_dir():
+        return candidate
+    bundled = Path(__file__).resolve().parent / "_bundled_lexicons"
+    if bundled.is_dir():
+        return bundled
+    return candidate
 
 
 ROOT = _default_root()
@@ -49,8 +65,12 @@ _DATA_DIR = env_get("DATA_DIR")
 _BASE_STATE_DIR = Path(_DATA_DIR) if _DATA_DIR else ROOT
 
 BOOKS = Path(env_get("BOOKS_DIR") or (_BASE_STATE_DIR / "books"))
-LEXICONS = Path(env_get("LEXICONS_DIR") or (_BASE_STATE_DIR / "lexicons"))
+LEXICONS = _default_lexicons(_BASE_STATE_DIR)
 CACHE = Path(env_get("CACHE_DIR") or (_BASE_STATE_DIR / "cache"))
+
+MAX_SLUG_LEN = 80
+MAX_SAFE_NAME_CHARS = 120
+MAX_SAFE_NAME_BYTES = 200
 
 
 def slugify(s: str) -> str:
@@ -58,19 +78,29 @@ def slugify(s: str) -> str:
 
 
 def book_slug(title: str) -> str:
-    """Slug for a book directory. Never empty: titles with no ASCII letters/digits
-    (e.g. CJK or Cyrillic) get a stable hash so they can't resolve to the books/ root."""
-    return slugify(title) or "book-" + hashlib.sha1(title.encode("utf-8")).hexdigest()[:10]
+    """Slug for a book directory. Never empty and bounded to avoid OS filename length limits."""
+    raw = slugify(title)
+    if not raw:
+        return "book-" + hashlib.sha1(title.encode("utf-8")).hexdigest()[:10]
+    if len(raw) > MAX_SLUG_LEN:
+        h = hashlib.sha1(title.encode("utf-8")).hexdigest()[:8]
+        prefix = raw[: MAX_SLUG_LEN - len(h) - 1].rstrip("-") or "book"
+        return f"{prefix}-{h}"
+    return raw
 
 
 def validate_slug(slug: str) -> str:
-    if slug in ("", ".", "..") or not SAFE_SLUG_RE.fullmatch(slug):
+    if slug in ("", ".", "..") or len(slug) > 128 or not SAFE_SLUG_RE.fullmatch(slug):
         raise ValueError(f"invalid slug {slug!r}")
     return slug
 
 
 def safe_name(s: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "-", (s or "").replace(": ", " - ")).strip(" .")
+    if len(cleaned) > MAX_SAFE_NAME_CHARS:
+        cleaned = cleaned[:MAX_SAFE_NAME_CHARS].rstrip(" .")
+    while len(cleaned.encode("utf-8")) > MAX_SAFE_NAME_BYTES and cleaned:
+        cleaned = cleaned[:-1].rstrip(" .")
     if cleaned in ("", ".", ".."):
         return "book"
     return cleaned
@@ -86,6 +116,9 @@ def chapter_slug_stem(
 ) -> str:
     """Return a unique numbered chapter filename stem like `01-the-beginning`."""
     base_slug = slugify(title.replace("Chapter ", "ch ")) or fallback
+    if len(base_slug) > MAX_SLUG_LEN:
+        h = hashlib.sha1(title.encode("utf-8")).hexdigest()[:6]
+        base_slug = (base_slug[: MAX_SLUG_LEN - len(h) - 1].rstrip("-") or fallback) + "-" + h
     stem = f"{index:0{width}d}-{base_slug}"
     if stem in used:
         suffix = 2

@@ -38,7 +38,7 @@ func TestParseSeriesFromTitle(t *testing.T) {
 	}
 }
 
-func TestMessyHomeserverHeuristics(t *testing.T) {
+func TestMessyExternalLibraryHeuristics(t *testing.T) {
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -592,32 +592,32 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 
 	// 2. Audible Reels promo URL in `album` falls back cleanly to `title` and parses SERIES + PART.
 	onyx := scanner.InferAudiobookMetadata([]*scanner.ProbedTrack{{
-		Path: "/media/audiobooks/Rebecca Yarros/Onyx Storm/Onyx Storm - Empyrean, Book 3.m4b",
+		Path: "/media/audiobooks/Jane Example/Storm Chronicles/Storm Chronicles - Skyward, Book 3.m4b",
 		Ext:  ".m4b",
 		Tags: map[string]string{
-			"title":        "Onyx Storm",
-			"album":        "https://m.media-amazon.com/images/G/01/Audible/en_US/Reels/11_RebeccaYarros_OnyxStorm.mp4 |adbl| The Empyrean series continues...",
-			"artist":       "Rebecca Yarros",
-			"album_artist": "Rebecca Yarros",
-			"series":       "The Empyrean",
+			"title":        "Storm Chronicles",
+			"album":        "https://m.media-amazon.com/images/G/01/Audible/en_US/Reels/00_ExampleAuthor_StormChronicles.mp4 |adbl| Example promotional teaser text...",
+			"artist":       "Jane Example",
+			"album_artist": "Jane Example",
+			"series":       "Skyward",
 			"part":         "3",
 		},
-	}}, "Onyx Storm", "Rebecca Yarros")
-	if onyx.Title != "Onyx Storm" || onyx.Series != "The Empyrean" || onyx.SeriesIndex != 3 {
-		t.Fatalf("unexpected Onyx Storm metadata: %+v", onyx)
+	}}, "Storm Chronicles", "Jane Example")
+	if onyx.Title != "Storm Chronicles" || onyx.Series != "Skyward" || onyx.SeriesIndex != 3 {
+		t.Fatalf("unexpected Storm Chronicles metadata: %+v", onyx)
 	}
 
 	// 3. Long unrelated promo blurb in `album` (even without URL/|adbl|) falls back to clean `title`,
 	// whereas legitimate "Title: Subtitle" album tags are preserved.
 	blurb := scanner.InferAudiobookMetadata([]*scanner.ProbedTrack{{
-		Path: "/media/audiobooks/Andy Weir/Project Hail Mary/Project Hail Mary.m4b",
+		Path: "/media/audiobooks/Alex Author/Orbital Rescue/Orbital Rescue.m4b",
 		Ext:  ".m4b",
 		Tags: map[string]string{
-			"title": "Project Hail Mary",
-			"album": "A lone astronaut must save the earth from disaster in this incredible new science-based thriller from the number-one New York Times best-selling author of The Martian.",
+			"title": "Orbital Rescue",
+			"album": "An engineer stranded far from home must solve a deep-space navigation crisis in this synthetic long promotional summary designed to exceed the album tag length threshold.",
 		},
-	}}, "Project Hail Mary", "Andy Weir")
-	if blurb.Title != "Project Hail Mary" {
+	}}, "Orbital Rescue", "Alex Author")
+	if blurb.Title != "Orbital Rescue" {
 		t.Fatalf("expected blurb album fallback to title, got %+v", blurb)
 	}
 
@@ -668,12 +668,12 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		return full
 	}
 
-	phmPath := writeTrack("Andy Weir/Project Hail Mary/Project Hail Mary.m4b", map[string]string{
-		"title":        "Project Hail Mary",
-		"album":        "https://m.media-amazon.com/images/I/C1IwwWbQscL.mp4 |adbl| A lone astronaut must save the earth.",
-		"artist":       "Andy Weir",
-		"album_artist": "Andy Weir",
-		"composer":     "Ray Porter",
+	phmPath := writeTrack("Alex Author/Orbital Rescue/Orbital Rescue.m4b", map[string]string{
+		"title":        "Orbital Rescue",
+		"album":        "https://m.media-amazon.com/images/I/ExampleClip01.mp4 |adbl| Synthetic promotional synopsis for orbital story.",
+		"artist":       "Alex Author",
+		"album_artist": "Alex Author",
+		"composer":     "Morgan Voice",
 	})
 	edwardPath := writeTrack("Christopher Marlowe/Edward II/Edward II.mp3", map[string]string{
 		"album":  "http://mp3splt.sourceforge.net",
@@ -719,7 +719,7 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seedBroken("legacy-phm", "https://m.media-amazon.com/images/I/C1IwwWbQscL.mp4 |adbl| A lone astronaut must save the earth.", "Andy Weir", phmPath)
+	seedBroken("legacy-phm", "https://m.media-amazon.com/images/I/ExampleClip01.mp4 |adbl| Synthetic promotional synopsis for orbital story.", "Alex Author", phmPath)
 	seedBroken("legacy-edward", "http://mp3splt.sourceforge.net", "File wrapped with Mp3Wrap", edwardPath)
 
 	if _, err := sc.ScanRoot(context.Background(), rootID); err != nil {
@@ -727,7 +727,7 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 	}
 
 	phmRow, _ := database.GetBook("legacy-phm")
-	if phmRow == nil || phmRow.Title != "Project Hail Mary" || phmRow.Narrator != "Ray Porter" {
+	if phmRow == nil || phmRow.Title != "Orbital Rescue" || phmRow.Narrator != "Morgan Voice" {
 		t.Fatalf("expected pre-existing Audible Reels book self-healed on scan, got %+v", phmRow)
 	}
 	edwardRow, _ := database.GetBook("legacy-edward")

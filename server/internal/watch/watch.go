@@ -106,7 +106,11 @@ func (w *Watcher) Close() {
 func (w *Watcher) ScanOnce() {
 	w.scanMu.Lock()
 	defer w.scanMu.Unlock()
-	entries, err := os.ReadDir(w.Dir)
+	rootResolved, err := filepath.EvalSymlinks(w.Dir)
+	if err != nil {
+		return
+	}
+	entries, err := os.ReadDir(rootResolved)
 	if err != nil {
 		return
 	}
@@ -116,10 +120,21 @@ func (w *Watcher) ScanOnce() {
 		if strings.HasPrefix(name, ".") || name == "__MACOSX" {
 			continue
 		}
-		full := filepath.Join(w.Dir, name)
+		// Never follow symlinks dropped into an inbound watch folder.
+		if e.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		full := filepath.Join(rootResolved, name)
 		if e.IsDir() {
+			dirRes, dErr := filepath.EvalSymlinks(full)
+			if dErr != nil || !fsutil.PathStrictlyInsideDir(rootResolved, dirRes) {
+				continue
+			}
 			present[full] = true
-			w.scanDirectoryEntry(full, name)
+			w.scanDirectoryEntry(rootResolved, full, name)
+			continue
+		}
+		if ok, iErr := fsutil.IsPathInsideDir(rootResolved, full); iErr != nil || !ok {
 			continue
 		}
 
@@ -130,8 +145,8 @@ func (w *Watcher) ScanOnce() {
 			continue
 		}
 		present[full] = true
-		info, err := e.Info()
-		if err != nil || info.Size() == 0 {
+		info, err := os.Lstat(full)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			continue
 		}
 		size := info.Size()
@@ -212,7 +227,7 @@ func isLooseDocClutter(path string) bool {
 	return strings.HasPrefix(base, "readme") || strings.Contains(base, "tracklist")
 }
 
-func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
+func (w *Watcher) scanDirectoryEntry(rootResolved, dirPath, dirName string) {
 	type fileEntry struct {
 		path string
 		rel  string
@@ -234,7 +249,14 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 			}
 			return nil
 		}
+		// Never traverse or ingest symlinks inside a watched subfolder.
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
 		if d.IsDir() {
+			return nil
+		}
+		if ok, iErr := fsutil.IsPathInsideDir(rootResolved, p); iErr != nil || !ok {
 			return nil
 		}
 		lower := strings.ToLower(base)
@@ -244,8 +266,8 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 		if !isStrictEbook && !isLooseDoc && !isAudio {
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil || info.Size() == 0 {
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			return nil
 		}
 		rel, _ := filepath.Rel(dirPath, p)
@@ -334,13 +356,18 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 	}
 	sortEbooks(strictEbooks)
 	sortEbooks(looseDocs)
+	sort.Slice(audios, func(i, j int) bool { return audios[i].path < audios[j].path })
+	audioPaths := make([]string, 0, len(audios))
+	for _, a := range audios {
+		audioPaths = append(audioPaths, a.path)
+	}
 
 	switch {
 	case len(strictEbooks) > 0 && len(audios) > 0:
 		log.Printf("[watch] discovered paired ebook+audiobook folder: %s (%d ebook, %d audio)", dirName, len(strictEbooks), len(audios))
 		if _, err := w.Jobs.Enqueue("", model.JobKindAlign, map[string]any{
 			"epub":         strictEbooks[0].path,
-			"audio":        []string{dirPath},
+			"audio":        audioPaths,
 			"watch_sha":    sha,
 			"watch_name":   dirName,
 			"source_title": dirName,
@@ -351,7 +378,7 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 	case len(audios) > 0:
 		log.Printf("[watch] discovered multi-file audiobook folder: %s (%d files)", dirName, len(audios))
 		if _, err := w.Jobs.Enqueue("", model.JobKindImportAudio, map[string]any{
-			"audio":        []string{dirPath},
+			"audio":        audioPaths,
 			"watch_sha":    sha,
 			"watch_name":   dirName,
 			"source_title": dirName,

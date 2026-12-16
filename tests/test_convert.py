@@ -165,31 +165,31 @@ class TestFormatConversion(unittest.TestCase):
   <description>
     <title-info>
       <genre>sf_history</genre>
-      <author><first-name>Ursula</first-name><last-name>Le Guin</last-name></author>
-      <book-title>Earthsea Notes</book-title>
-      <annotation><p>Short tales from the archipelago.</p></annotation>
+      <author><first-name>Clara</first-name><last-name>Vane</last-name></author>
+      <book-title>Archipelago Notes</book-title>
+      <annotation><p>Short fictional notes from an island voyage.</p></annotation>
       <date value="1968">1968</date>
       <coverpage><image l:href="#cover.jpg"/></coverpage>
       <lang>en</lang>
-      <sequence name="Earthsea" number="1"/>
+      <sequence name="Island Chronicles" number="1"/>
     </title-info>
   </description>
   <body>
     <section>
       <title><p>Chapter One</p></title>
-      <epigraph><p>Only in silence the word.</p></epigraph>
-      <p>The island of Gont rises high above the <emphasis>North Reach</emphasis>.</p>
+      <epigraph><p>Calm water keeps the compass true.</p></epigraph>
+      <p>The headland of Veria rises high above the <emphasis>North Channel</emphasis>.</p>
     </section>
     <section>
       <title><p>Chapter Two</p></title>
-      <p>Sparrowhawk sailed south into open water.</p>
+      <p>The lookout steered south into open water.</p>
     </section>
   </body>
   <binary id="cover.jpg" content-type="image/jpeg">{cover_b64}</binary>
 </FictionBook>
 """
         with tempfile.TemporaryDirectory() as td:
-            src = Path(td) / "earthsea.fb2"
+            src = Path(td) / "archipelago.fb2"
             src.write_text(fb2_xml, encoding="utf-8")
             books_dir = Path(td) / "books"
             info = extract_with_info(src, copy_epub=False, books_dir=books_dir)
@@ -199,9 +199,9 @@ class TestFormatConversion(unittest.TestCase):
             self.assertTrue((info.book_dir / "segments.json").exists())
             self.assertTrue((info.book_dir / "cover.jpg").exists())
             meta = tomllib.loads((info.book_dir / "book.toml").read_text(encoding="utf-8"))
-            self.assertEqual(meta["title"], "Earthsea Notes")
-            self.assertEqual(meta["author"], "Ursula Le Guin")
-            self.assertEqual(meta["series"], "Earthsea")
+            self.assertEqual(meta["title"], "Archipelago Notes")
+            self.assertEqual(meta["author"], "Clara Vane")
+            self.assertEqual(meta["series"], "Island Chronicles")
             self.assertEqual(meta["series_index"], 1)
             self.assertEqual(meta["source_format"], "fb2")
             self.assertNotIn("source_epub", meta)
@@ -277,7 +277,7 @@ A calm room restores attention better than any crowd.
     <h1 onclick="evil()">Part One</h1>
     <p>Computing machinery and intelligence starts with a simple imitation game.</p>
     <h1>Part Two</h1>
-    <p>We can only see a short distance ahead, but we can see plenty there that needs to be done.</p>
+    <p>Careful experiments help verify every step of the design.</p>
   </article>
 </body>
 </html>"""

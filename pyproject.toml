@@ -9,6 +9,7 @@ authors = [{ name = "Varrovox contributors" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "kokoro>=0.9",
+    "torch",
     "huggingface-hub",
     "numpy",
     "transformers>=4.48",
@@ -33,5 +34,8 @@ Issues = "https://github.com/varrovox/varrovox/issues"
 varrovox = "varrovox.cli:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel.force-include]
+"lexicons" = "varrovox/_bundled_lexicons"

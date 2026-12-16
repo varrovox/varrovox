@@ -20,6 +20,7 @@ import {
   coverBlobKey,
   epubBlobKey,
   getOfflineDbUser,
+  idbClearCurrentUserDatabase,
   idbDeleteBlob,
   idbDeleteBookAndBlobs,
   idbDeleteSyncOp,
@@ -62,6 +63,15 @@ function writeLastUserHint(userId: string): void {
     localStorage.setItem(LAST_OFFLINE_USER_KEY, normalizeOfflineUserId(userId));
   } catch {
     // ignore storage quota / private-browsing errors
+  }
+}
+
+function clearLastUserHintStorage(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(LAST_OFFLINE_USER_KEY);
+  } catch {
+    // ignore private-browsing errors
   }
 }
 
@@ -387,7 +397,10 @@ class OfflineManager {
         this.userVerifiedOnline = true;
         return true;
       } catch (e) {
-        if (isNetworkError(e)) {
+        if (isAuthExpired(e)) {
+          this.clearLastUserHint();
+          this.userVerifiedOnline = false;
+        } else if (isNetworkError(e)) {
           this.setServerReachable(false);
         }
         return false;
@@ -1062,6 +1075,28 @@ class OfflineManager {
     } catch (e) {
       logIdbError('syncCachedBookMetadata', e);
     }
+  }
+
+  clearLastUserHint() {
+    clearLastUserHintStorage();
+  }
+
+  async clearAllOfflineData(): Promise<void> {
+    const pendingSettled = Array.from(this.downloadSettled.values());
+    for (const slug of Array.from(this.controllers.keys())) {
+      this.cancelDownload(slug);
+    }
+    if (pendingSettled.length > 0) {
+      await Promise.allSettled(pendingSettled);
+    }
+    if (this.supported) {
+      await idbClearCurrentUserDatabase();
+    }
+    clearLastUserHintStorage();
+    this.savedBooks = {};
+    this.activeDownloads = {};
+    this.pendingSyncCount = 0;
+    await this.refreshStorageStats();
   }
 
   async removeBookOffline(slug: string): Promise<void> {

@@ -34,12 +34,12 @@ class TestRomanNumeralNormalization(unittest.TestCase):
         cases = [
             ("Part I.", "Part 1."),
             ("Part IV.", "Part 4."),
-            ("(We’ll explore this 4% concept in Part IV.)", "(We’ll explore this 4% concept in Part 4.)"),
+            ("(We will revisit this topic in Part IV.)", "(We will revisit this topic in Part 4.)"),
             ("Parts I and II", "Parts 1 and 2"),
             ("Parts I, II, and III", "Parts 1, 2, and 3"),
             ("Books I–IV", "Books 1 to 4"),
-            ("Level I: It’s not just about spending.", "Level 1: It’s not just about spending."),
-            ("Level III: How to think about your investments.", "Level 3: How to think about your investments."),
+            ("Level I: Foundations of cartography.", "Level 1: Foundations of cartography."),
+            ("Level III: Practical coastal navigation.", "Level 3: Practical coastal navigation."),
             ("Chapter XII: The Finale", "Chapter 12: The Finale"),
             ("Act III, Scene II", "Act 3, Scene 2"),
             ("World War I and World War II", "World War 1 and World War 2"),
@@ -75,14 +75,14 @@ class TestRomanNumeralNormalization(unittest.TestCase):
             ("Philip II of Macedon and Ptolemy III.", "Philip the second of Macedon and Ptolemy the third."),
             ("Catherine II of Russia and Nekos II of Egypt.", "Catherine the second of Russia and Nekos the second of Egypt."),
             ("Davis Love III is playing.", "Davis Love the third is playing."),
-            ("Michael Clark II and I started working.", "Michael Clark the second and I started working."),
+            ("Arthur Sterling II and I started working.", "Arthur Sterling the second and I started working."),
         ]
         for raw, expected in cases:
             self.assertEqual(normalize_roman_numerals(raw), expected, raw)
 
     def test_false_positive_guards(self):
         unchanged = [
-            "Throughout this book I’ve recommended index funds.",
+            "Throughout this book I’ve kept notes in the margins.",
             "The book I read last summer was great.",
             "The part I liked best was the ending.",
             "The level I reached took years.",
@@ -91,7 +91,7 @@ class TestRomanNumeralNormalization(unittest.TestCase):
             "Part C and Grade D and Class X stay letters.",
             "The nurse started an IV drip and checked the IV line.",
             "Hospital IV therapy and Mobile IV fluids.",
-            "I make $XX,XXX a year.",
+            "The form displays $XX,XXX as a placeholder.",
             "Play the CD in Washington, DC at 5 PM.",
             "Malcolm X gave a speech.",
             "Philosophia Togata II: Plato and Aristotle.",

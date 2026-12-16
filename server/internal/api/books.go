@@ -79,6 +79,8 @@ func (s *Server) handleImportBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 16 MB in memory; larger parts spill to temp files. Total size is capped in Handler.
+	// RemoveAll is required explicitly because Server.Handler wraps r via r.WithContext,
+	// so net/http's finishRequest sees w.req.MultipartForm == nil.
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
 		status := http.StatusBadRequest
 		var tooLarge *http.MaxBytesError
@@ -88,6 +90,11 @@ func (s *Server) handleImportBook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, fmt.Errorf("parse upload: %w", err))
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	slug := strings.TrimSpace(r.FormValue("slug"))
 	if slug != "" {
 		if err := fsutil.ValidateSlug(slug); err != nil {

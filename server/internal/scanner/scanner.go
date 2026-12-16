@@ -1017,7 +1017,7 @@ func extractVarrovoxSourceTag(tags map[string]string) string {
 	return strings.ToLower(strings.TrimSpace(tags["com.apple.itunes:varrovox_source"]))
 }
 
-func (s *Service) isVarrovoxPublishedM4B(tr *ProbedTrack) bool {
+func (s *Service) isVarrovoxPublishedM4B(root *db.LibraryRootRow, tr *ProbedTrack) bool {
 	if tr == nil || tr.Ext != ".m4b" {
 		return false
 	}
@@ -1027,24 +1027,33 @@ func (s *Service) isVarrovoxPublishedM4B(tr *ProbedTrack) bool {
 	if vSlug := ExtractVarrovoxSlugTag(tr.Tags); vSlug != "" {
 		vSrc := extractVarrovoxSourceTag(tr.Tags)
 		if vSrc != "imported" {
-			if existing, err := s.DB.GetBook(vSlug); err == nil && existing != nil {
-				// Re-associate published_exports ONLY if no live published_exports target currently
-				// exists on disk for this book (never clobber a newer path or clear stale=true!).
-				curPub, _ := s.DB.GetPublishedExport(vSlug, "m4b")
-				needsAssociate := curPub == nil || curPub.DestPath == ""
-				if !needsAssociate {
-					if _, stErr := os.Stat(curPub.DestPath); stErr != nil {
-						needsAssociate = true
-					}
+			if existing, err := s.DB.GetBook(vSlug); err == nil && existing != nil && existing.AudioSource != "imported" {
+				// Only auto-reassociate published_exports inside an explicit publish-target root
+				// (or ExportM4BDir) so untrusted external M4Bs in non-publish roots can never hijack
+				// published_exports or be deleted during stale cleanup.
+				isPublishRoot := root != nil && root.PublishTarget
+				if !isPublishRoot && s.Lib != nil && s.Lib.PublishRootForPath(tr.Path) != "" {
+					isPublishRoot = true
 				}
-				if needsAssociate {
-					_ = s.DB.UpsertPublishedExport(db.PublishedExportRow{
-						BookSlug:        vSlug,
-						Format:          "m4b",
-						DestPath:        tr.Path,
-						FastFingerprint: tr.FastFingerprint,
-						Stale:           false,
-					})
+				if isPublishRoot {
+					// Re-associate published_exports ONLY if no live published_exports target currently
+					// exists on disk for this book (never clobber a newer path or clear stale=true!).
+					curPub, _ := s.DB.GetPublishedExport(vSlug, "m4b")
+					needsAssociate := curPub == nil || curPub.DestPath == ""
+					if !needsAssociate {
+						if _, stErr := os.Stat(curPub.DestPath); stErr != nil {
+							needsAssociate = true
+						}
+					}
+					if needsAssociate {
+						_ = s.DB.UpsertPublishedExport(db.PublishedExportRow{
+							BookSlug:        vSlug,
+							Format:          "m4b",
+							DestPath:        tr.Path,
+							FastFingerprint: tr.FastFingerprint,
+							Stale:           false,
+						})
+					}
 				}
 				return true
 			}
@@ -1071,7 +1080,7 @@ func (s *Service) indexAudioUnit(
 	// Filter out Varrovox-published M4Bs so scanning a :rw audiobook root never creates duplicate books!
 	filtered := make([]*ProbedTrack, 0, len(probed))
 	for _, tr := range probed {
-		if s.isVarrovoxPublishedM4B(tr) {
+		if s.isVarrovoxPublishedM4B(root, tr) {
 			summary.PublishedSkipped++
 			continue
 		}
@@ -1367,7 +1376,7 @@ func (s *Service) indexPairedUnit(
 	// never indexes Varrovox's own TTS M4B back onto the book as external audio!
 	filtered := make([]*ProbedTrack, 0, len(probed))
 	for _, tr := range probed {
-		if s.isVarrovoxPublishedM4B(tr) {
+		if s.isVarrovoxPublishedM4B(root, tr) {
 			summary.PublishedSkipped++
 			continue
 		}

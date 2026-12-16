@@ -109,3 +109,20 @@ func TestAmbientCloudLLMKeysRequireExplicitProviderOptIn(t *testing.T) {
 		t.Fatalf("expected explicit openai opt-in to load OPENAI_API_KEY, got provider=%q key=%q", cfg.LLMProvider, cfg.LLMAPIKey)
 	}
 }
+
+func TestParseProxyPrefixUnmapsIPv4MappedIPv6(t *testing.T) {
+	p, err := ParseProxyPrefix("::ffff:172.18.0.1")
+	if err != nil {
+		t.Fatalf("ParseProxyPrefix IPv4-mapped IPv6: %v", err)
+	}
+	if !p.Addr().Is4() || p.String() != "172.18.0.1/32" {
+		t.Fatalf("expected unmapped IPv4 prefix 172.18.0.1/32, got %s", p.String())
+	}
+	cidr, err := ParseProxyPrefix("::ffff:172.18.0.0/112")
+	if err != nil {
+		t.Fatalf("ParseProxyPrefix IPv4-mapped CIDR: %v", err)
+	}
+	if !cidr.Addr().Is4() || cidr.String() != "172.18.0.0/16" {
+		t.Fatalf("expected unmapped IPv4 CIDR 172.18.0.0/16, got %s", cidr.String())
+	}
+}

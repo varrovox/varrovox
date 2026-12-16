@@ -1795,6 +1795,7 @@ dependencies = [
     { name = "python-docx" },
     { name = "soundfile" },
     { name = "striprtf" },
+    { name = "torch" },
     { name = "transformers" },
 ]
 
@@ -1813,6 +1814,7 @@ requires-dist = [
     { name = "python-docx", specifier = ">=1.1" },
     { name = "soundfile" },
     { name = "striprtf", specifier = ">=0.0.29" },
+    { name = "torch" },
     { name = "transformers", specifier = ">=4.48" },
 ]
 

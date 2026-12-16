@@ -194,6 +194,40 @@ func (s *Server) authBySyncToken(token string) (auth.User, bool) {
 	return s.Auth.UserFromRow(row), true
 }
 
+const (
+	maxConvertWaitPerUser = 4
+	maxConvertWaitGlobal  = 32
+)
+
+func (s *Server) acquireConvertWaitSlot(userID string) bool {
+	uid := strings.ToLower(strings.TrimSpace(userID))
+	s.convertWaitMu.Lock()
+	defer s.convertWaitMu.Unlock()
+	if s.convertWaitByUser == nil {
+		s.convertWaitByUser = map[string]int{}
+	}
+	if s.convertWaitTotal >= maxConvertWaitGlobal || s.convertWaitByUser[uid] >= maxConvertWaitPerUser {
+		return false
+	}
+	s.convertWaitTotal++
+	s.convertWaitByUser[uid]++
+	return true
+}
+
+func (s *Server) releaseConvertWaitSlot(userID string) {
+	uid := strings.ToLower(strings.TrimSpace(userID))
+	s.convertWaitMu.Lock()
+	defer s.convertWaitMu.Unlock()
+	if s.convertWaitTotal > 0 {
+		s.convertWaitTotal--
+	}
+	if n := s.convertWaitByUser[uid]; n <= 1 {
+		delete(s.convertWaitByUser, uid)
+	} else {
+		s.convertWaitByUser[uid] = n - 1
+	}
+}
+
 func (s *Server) serveOriginalEPUB(w http.ResponseWriter, r *http.Request, slug string) {
 	epubPath, err := s.Lib.ResolveOriginalEPUB(slug)
 	if err != nil || epubPath == "" {
@@ -243,6 +277,13 @@ func (s *Server) serveOriginalEPUB(w http.ResponseWriter, r *http.Request, slug 
 			s.importMu.Unlock()
 
 			if jobID != "" && (err != nil || epubPath == "") {
+				if !s.acquireConvertWaitSlot(user.ID) {
+					w.Header().Set("Retry-After", "30")
+					writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("too many concurrent EPUB conversions in progress; retry shortly"))
+					return
+				}
+				defer s.releaseConvertWaitSlot(user.ID)
+
 				waitDeadline := time.NewTimer(2 * time.Minute)
 				defer waitDeadline.Stop()
 				fallback := time.NewTicker(1 * time.Second)

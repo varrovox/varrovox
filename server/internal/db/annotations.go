@@ -72,6 +72,13 @@ func (d *DB) SetProposalStatus(id, status string) error {
 	return err
 }
 
+func (d *DB) CountAnnotationsForUserBook(bookSlug, userID string) (int, error) {
+	userID = normUserID(userID)
+	var n int
+	err := d.sql.QueryRow(`SELECT COUNT(*) FROM annotations WHERE book_slug = ? AND user_id = ?`, bookSlug, userID).Scan(&n)
+	return n, err
+}
+
 func (d *DB) CreateAnnotation(a AnnotationRow) error {
 	a.UserID = normUserID(a.UserID)
 	now := nowUTC()

@@ -203,11 +203,11 @@ class TestLocalPrep(unittest.TestCase):
             book = _make_prep_book(
                 root,
                 "cleanup",
-                "[p001-s0001] From 1968 to ’72, returns hit 12.2%.3 People danced in and out.”1\n"
+                "[p001-s0001] From 1968 to ’72, average rainfall hit 12.2%.3 Observers checked the gauges.”1\n"
                 "[p001-s0002] Use version v2.1 or 3.14 for 1968 to ’72.\n"
-                "[p001-s0003] Test yourself here: https://www.calculator.net/rmd-calculator.html.\n"
+                "[p001-s0003] Check the tool here: https://www.tools.example.org/calc.html.\n"
                 "[p001-s0004] The curve rises (Fig. 3) when (1) you enter dates.\n"
-                "[p001-s0005] 1 Calculator A: https://dqydj.net/sp-500-return-calculator/.\n"
+                "[p001-s0005] 1 Reference A: https://stats.example.org/annual-return/.\n"
                 "[p001-s0006] Read more on their website at https://example.com/guide.\n"
                 "[p001-s0007] He wound the watch carefully around his wound.\n",
                 heteronyms=[{
@@ -251,11 +251,11 @@ class TestLocalPrep(unittest.TestCase):
             skips = {s["sentence_id"] for s in res["sentence_skips"]}
 
             # Glued footnote digits stripped without mangling years or decimals
-            self.assertEqual(edits["p001-s0001"], "From 1968 to ’72, returns hit 12.2%. People danced in and out.”")
+            self.assertEqual(edits["p001-s0001"], "From 1968 to ’72, average rainfall hit 12.2%. Observers checked the gauges.”")
             # Decimals and versions left untouched
             self.assertNotIn("p001-s0002", edits)
             # Inline URL shortened to domain; standalone URL line skipped while prose URL stays
-            self.assertEqual(edits["p001-s0003"], "Test yourself here: calculator.net.")
+            self.assertEqual(edits["p001-s0003"], "Check the tool here: tools.example.org.")
             self.assertEqual(edits["p001-s0004"], "The curve rises when (1) you enter dates.")
             self.assertIn("p001-s0005", skips)
             self.assertNotIn("p001-s0006", skips)
@@ -279,7 +279,7 @@ class TestLocalPrep(unittest.TestCase):
             (bdir / "script" / "01.md").write_text(
                 "[p001-s0001] Santa Claus invested ~4% in his 401(k) and lived near a lead pipe.\n"
                 "[p001-s0002] Louis Rukeyser hosted the show.\n"
-                "[p001-s0003] 1 https://www.bls.gov/data/inflation_calculator.htm.\n"
+                "[p001-s0003] 1 https://www.stats.example.org/data/index_table.htm.\n"
                 "[p001-s0004] Shown here: the S&P 500 chart from 1975 to 2025.\n"
                 "[p001-s0005] Figure 2: Annual return distribution.\n",
                 encoding="utf-8",
@@ -392,14 +392,14 @@ class TestLocalPrep(unittest.TestCase):
             {"title": "Timeline for Herodotus’ Histories", "file": "05-timeline.md"},
             {"title": "Book One", "file": "06-book1.md"},
             {"title": "Book Two", "file": "07-book2.md"},
-            {"title": "Appendix 1 A Note on Greek Clothing", "file": "08-app1.md"},
+            {"title": "Appendix 1 Notes on Chronology", "file": "08-app1.md"},
             {"title": "Explanatory Notes", "file": "09-notes.md"},
             {"title": "Books Five and Six", "file": "10-notes-part2.md"},  # sandwiched in backmatter
             {"title": "Textual Notes", "file": "11-textual.md"},
             {"title": "Glossary of Greek Terms", "file": "12-glossary.md"},
             {"title": "Maps", "file": "13-maps.md"},
             {"title": "Footnotes", "file": "14-footnotes.md"},
-            {"title": "* For enareis and other", "file": "15-star.md"},
+            {"title": "* Editorial remarks on variant readings", "file": "15-star.md"},
         ]
         excluded = detect_backmatter_chapters(chapters)
         self.assertNotIn("02-intro.md", excluded)

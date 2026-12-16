@@ -16,7 +16,8 @@ __pycache__/
 
 # Frontend dependencies & compiled bundle assets (built via `make build`)
 web/node_modules/
-server/internal/api/dist/assets/
+server/internal/api/dist/*
+!server/internal/api/dist/.gitkeep
 
 # Generated media artifacts
 *.wav
@@ -32,7 +33,13 @@ server/internal/api/dist/assets/
 .vscode/
 .idea/
 
-# Local machine, agent tooling & private deployment notes
+# Local machine, agent tooling, secrets & private deployment notes
+.env
+.env.*
+!.env.example
+*.token
+release-dist/
+modal/
 .claude/
 .cloudflare/
 .impeccable/

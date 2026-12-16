@@ -638,3 +638,26 @@ func TestCloudflareRedirectMapsToExitAuth(t *testing.T) {
 		t.Fatalf("expected ExitAuth (3) on Cloudflare 302 redirect, got %d (err=%s)", code, errOut)
 	}
 }
+
+func TestCLIBlocksHTTPSSchemeDowngradeAndSupportsVersionAndNoHome(t *testing.T) {
+	downgradeHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://books.example.com/api/meta", http.StatusFound)
+	})
+	hc := &http.Client{Transport: &inMemoryTransport{handler: downgradeHandler}}
+	code, _, errOut := runCLI(t, hc, filepath.Join(t.TempDir(), "none.toml"), "", "--url", "https://books.example.com", "--token", "vv_secret", "whoami")
+	if code == cli.ExitOK || !strings.Contains(errOut, "downgrade") {
+		t.Fatalf("expected https->http redirect downgrade blocked, got code=%d err=%q", code, errOut)
+	}
+
+	code, out, errOut := runCLI(t, nil, "", "", "--version")
+	if code != cli.ExitOK || !strings.HasPrefix(strings.TrimSpace(out), "vv ") {
+		t.Fatalf("expected vv --version output, got code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	cfg, err := cli.ResolveConfig("", cli.GlobalOpts{URL: "http://127.0.0.1:8080"}, os.Getenv)
+	if err != nil || cfg.URL != "http://127.0.0.1:8080" {
+		t.Fatalf("expected ResolveConfig to tolerate missing HOME with explicit --url, got cfg=%+v err=%v", cfg, err)
+	}
+}

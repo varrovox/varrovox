@@ -119,7 +119,7 @@ Additional column on `books`:
 ### Stage 1 — Per-Book Extraction (Go Scanner + Python Extract/Import)
 1. **Audio tags (`audio_probe.go` & `audiobook.py`):**
    - Extract `series` / `series_name` / `mvnm` / `movementname` / `grouping` and `series-part` / `series_index` / `mvin` / `movement` / `part`.
-2. **EPUB / Calibre OPF (`epub_meta.go` & `epub.py`):**
+2. **EPUB / Ebook & Calibre OPF (`epub_meta.go`, `ebook_meta.go` & `epub.py`):**
    - Extract `calibre:series` / `calibre:series_index` and EPUB3 `belongs-to-collection` / `group-position` in both Go external scans and Python managed extracts.
 3. **Title & Filename Pattern Parser (`organize_heuristics.go`):**
    - Recognizes:
@@ -132,7 +132,7 @@ Additional column on `books`:
    - Detects `"<Title> by <Author>"` when `artist` is generic/narrator/publisher.
 
 ### Stage 2 — Sibling-Folder Context Pass (`ApplyFolderHeuristics`)
-Runs after each root scan (and on-demand via `POST /api/libraries/scan { "reorganize": true }`) across all unlocked books grouped by their parent directory on disk:
+Runs after each root scan (and on-demand via `POST /api/libraries/reorganize`) across all unlocked books grouped by their parent directory on disk:
 
 1. **Numbered Series Folder Detection** (e.g. `Chronicles Series - Complete/01. Book One` … `12. Book Twelve`):
    - Trigger: ≥3 sibling books under one parent directory with numeric folder/filename prefixes (or ≥2 numbered siblings with distinct authors).

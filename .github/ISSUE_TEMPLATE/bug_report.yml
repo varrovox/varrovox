@@ -39,6 +39,14 @@ body:
         - Control CLI (`vv`)
     validations:
       required: true
+  - type: input
+    id: version
+    attributes:
+      label: Varrovox version
+      description: Output of `varrovox-server --version` / `vv --version` / `varrovox --version`, or Docker image tag / git commit.
+      placeholder: "e.g. v0.1.0, ghcr.io/varrovox/varrovox:latest, or main (abc1234)"
+    validations:
+      required: true
   - type: textarea
     id: environment
     attributes:

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/varrovox/varrovox/server/internal/model"
+	"github.com/varrovox/varrovox/server/internal/version"
 )
 
 type App struct {
@@ -64,6 +65,11 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	}
 	a.Global = g
 
+	if g.Version {
+		fmt.Fprintf(a.Out, "vv %s\n", version.Version)
+		return ExitOK
+	}
+
 	if len(rest) == 0 {
 		a.printRootHelp()
 		if g.Help {
@@ -91,6 +97,9 @@ func (a *App) dispatch(ctx context.Context, args []string) error {
 	cmd := args[0]
 	sub := args[1:]
 	switch cmd {
+	case "version":
+		fmt.Fprintf(a.Out, "vv %s\n", version.Version)
+		return nil
 	case "health":
 		return a.cmdHealth(ctx, sub)
 	case "whoami":

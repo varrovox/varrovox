@@ -167,7 +167,7 @@ func TestDiscoverPermissionsRequestsAndAutoFulfill(t *testing.T) {
 	// 1. Admin creates a restricted kid account (shelf = "kids") -> default can_discover = false
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, asUser("PUT", "/api/users", "admin@family.test",
-		`{"id":"kid@family.test","display_name":"Leo","role":"reader","allowed_tags":["kids"]}`))
+		`{"id":"kid@family.test","display_name":"Sam","role":"reader","allowed_tags":["kids"]}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create kid: %d %s", rec.Code, rec.Body.String())
 	}
@@ -192,14 +192,14 @@ func TestDiscoverPermissionsRequestsAndAutoFulfill(t *testing.T) {
 	// Admin explicitly enables discovery for kid -> now allowed!
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, asUser("PUT", "/api/users", "admin@family.test",
-		`{"id":"kid@family.test","display_name":"Leo","role":"reader","allowed_tags":["kids"],"can_discover":true}`))
+		`{"id":"kid@family.test","display_name":"Sam","role":"reader","allowed_tags":["kids"],"can_discover":true}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enable kid discover: %d %s", rec.Code, rec.Body.String())
 	}
 	// Updating display_name while omitting can_discover preserves the explicit override
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, asUser("PUT", "/api/users", "admin@family.test",
-		`{"id":"kid@family.test","display_name":"Leo K","role":"reader","allowed_tags":["kids"]}`))
+		`{"id":"kid@family.test","display_name":"Sam K","role":"reader","allowed_tags":["kids"]}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("update kid name: %d %s", rec.Code, rec.Body.String())
 	}

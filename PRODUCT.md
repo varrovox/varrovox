@@ -1,7 +1,5 @@
 # Product
 
-<!-- impeccable:product-schema 1 -->
-
 ## Platform
 
 web
@@ -59,11 +57,10 @@ A lean, files-first, self-hosted library ("Plex for digital books") that combine
 - **UI copy style:** Sentence case across headings, navigation, buttons, and labels.
 - **Aesthetic direction:** "Quiet shelf"—covers carry the colour and the chrome nearly disappears, in both light and dark modes following the system.
 
-## Evidence on Hand
+## References
 
 - **Codebase & specs:** `README.md`, `AGENTS.md`, `docs/roadmap.md`, `docs/milestone-1-spec.md`, `docs/milestone-2-spec.md`, `docs/milestone-3-spec.md`, `docs/external-libraries-spec.md`, `docs/library-organization-spec.md`, `docs/remote-worker-spec.md`, `docs/cli-api-tokens-spec.md`.
-- **Existing UI source & brand asset:** `web/src/styles/tokens.css`, `web/src/styles/base.css`, `web/src/components/BrandMark.svelte`, `web/src/App.svelte`, Quiet Shelf screens under `web/src/screens/` and `web/src/shell/`, and `web/src/components/EpubReader.svelte`.
-- **Absences not to fabricate:** No user analytics, no public testimonials, no pricing tiers, no commercial cloud launch dates, and no real reading-progress logs (any reading progress or now-playing state shown in prototypes must be labeled synthetic).
+- **UI source & brand assets:** `web/src/styles/tokens.css`, `web/src/styles/base.css`, `web/src/components/BrandMark.svelte`, `web/src/App.svelte`, Quiet Shelf screens under `web/src/screens/` and `web/src/shell/`, and `web/src/components/EpubReader.svelte`.
 
 ## Product Principles
 

@@ -21,6 +21,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 func coverCacheVersion(coverPath, updatedAt string) string {
@@ -401,6 +402,14 @@ func (s *Server) handleListAnnotations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"annotations": items})
 }
 
+const (
+	maxAnnotationQuoteRunes = 4000
+	maxAnnotationNoteRunes  = 4000
+	maxAnnotationIDRunes    = 512
+	maxAnnotationColorRunes = 32
+	maxAnnotationsPerBook   = 2000
+)
+
 func (s *Server) handleCreateAnnotation(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	user, ok := s.authorizeBook(w, r, slug)
@@ -423,12 +432,19 @@ func (s *Server) handleCreateAnnotation(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid annotation kind %q", req.Kind))
 		return
 	}
-	if strings.TrimSpace(req.SentenceID) == "" {
+	sentID := strings.TrimSpace(req.SentenceID)
+	if sentID == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("sentence_id is required"))
 		return
 	}
+	if !user.IsAdmin {
+		if cnt, cErr := s.DB.CountAnnotationsForUserBook(slug, user.ID); cErr == nil && cnt >= maxAnnotationsPerBook {
+			writeErr(w, http.StatusTooManyRequests, fmt.Errorf("annotation limit reached for this book"))
+			return
+		}
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	color := strings.TrimSpace(req.Color)
+	color := textnorm.TruncateRunes(strings.TrimSpace(req.Color), maxAnnotationColorRunes)
 	if color == "" {
 		color = "amber"
 	}
@@ -437,10 +453,10 @@ func (s *Server) handleCreateAnnotation(w http.ResponseWriter, r *http.Request) 
 		UserID:      user.ID,
 		BookSlug:    slug,
 		Kind:        req.Kind,
-		ChapterFile: req.ChapterFile,
-		SentenceID:  req.SentenceID,
-		QuoteText:   req.QuoteText,
-		Note:        req.Note,
+		ChapterFile: textnorm.TruncateRunes(strings.TrimSpace(req.ChapterFile), maxAnnotationIDRunes),
+		SentenceID:  textnorm.TruncateRunes(sentID, maxAnnotationIDRunes),
+		QuoteText:   textnorm.TruncateRunes(req.QuoteText, maxAnnotationQuoteRunes),
+		Note:        textnorm.TruncateRunes(req.Note, maxAnnotationNoteRunes),
 		Color:       color,
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -467,6 +483,14 @@ func (s *Server) handleUpdateAnnotation(w http.ResponseWriter, r *http.Request) 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if req.Note != nil {
+		trimmed := textnorm.TruncateRunes(*req.Note, maxAnnotationNoteRunes)
+		req.Note = &trimmed
+	}
+	if req.Color != nil {
+		trimmed := textnorm.TruncateRunes(strings.TrimSpace(*req.Color), maxAnnotationColorRunes)
+		req.Color = &trimmed
 	}
 	updated, err := s.DB.UpdateAnnotation(slug, id, user.ID, user.IsAdmin, req.Note, req.Color, req.Resolved)
 	if err != nil {

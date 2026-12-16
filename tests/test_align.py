@@ -88,14 +88,14 @@ def _make_test_epub(path: Path):
     ch1 = """<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Part One</title></head><body>
 <h1>PART ONE</h1>
-<h2>LONG KNIVES</h2>
+<h2>IRON HARBOR</h2>
 </body></html>"""
     ch2 = """<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title></head><body>
 <h1>ONE</h1>
-<p>‘We stood ready,’ said Marcus Valen, his wavering voice barely reaching the back of the chamber. ‘We stood ready the morning that Darius turned his fleet toward the harbor.’</p>
-<p>From the back of the chamber, deep in the under-decks of the admiral’s flagship, Callimachus watched someone who truly believed in the words he was speaking.</p>
-<p>As the chief chronicler of the 63rd Expedition on Delos III, he admired that certainty.</p>
+<p>‘We held the ridge,’ said Marcus Valen, his steady voice carrying to the rear of the council room. ‘We held the ridge the morning that Darius steered his fleet toward the bay.’</p>
+<p>From the rear of the council room, beside the bronze lamp of the harbor hall, Callimachus watched someone who truly believed in the words he was speaking.</p>
+<p>As the chief chronicler of the Third Aegean Survey on Delos III, he admired that certainty.</p>
 </body></html>"""
     ch3 = """<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Two</title></head><body>
@@ -146,8 +146,8 @@ class TestAudiobookProbingAndImport(unittest.TestCase):
                     duration_s=1.2,
                     tags={
                         "album": "Galaxy Test  (Unabridged)",
-                        "album_artist": "Ben Counter",
-                        "composer": "Toby Longworth",
+                        "album_artist": "Alex Author",
+                        "composer": "Jordan Narrator",
                         "title": f"Chapter {trk}",
                         "track": str(trk),
                         "date": "2017",
@@ -164,15 +164,15 @@ class TestAudiobookProbingAndImport(unittest.TestCase):
             probe = audiobook.probe_audiobook([src_dir])
             self.assertEqual([t.path.name for t in probe.tracks], ["Chapter 1.m4a", "Chapter 2.m4a", "Chapter 10.m4a"])
             self.assertEqual(probe.title, "Galaxy Test")
-            self.assertEqual(probe.author, "Ben Counter")
-            self.assertEqual(probe.narrator, "Toby Longworth")
+            self.assertEqual(probe.author, "Alex Author")
+            self.assertEqual(probe.narrator, "Jordan Narrator")
             self.assertEqual(probe.year, 2017)
 
             book_dir = audiobook.import_audio([src_dir], books_dir=books_dir)
             self.assertEqual(book_dir.name, "galaxy-test")
             b = book_mod.Book.load(str(book_dir))
             self.assertEqual(b.audio_source, "imported")
-            self.assertEqual(b.narrator, "Toby Longworth")
+            self.assertEqual(b.narrator, "Jordan Narrator")
             self.assertFalse(b.has_epub)
             self.assertEqual(len(b.chapters), 3)
             self.assertTrue((book_dir / "cover.png").exists())
@@ -191,34 +191,34 @@ class TestAudiobookProbingAndImport(unittest.TestCase):
             self.assertTrue(m4b_path.exists())
             reprobed = audiobook.probe_track(m4b_path)
             self.assertEqual(len(reprobed.chapters), 3)
-            self.assertEqual(reprobed.tags.get("composer"), "Toby Longworth")
+            self.assertEqual(reprobed.tags.get("composer"), "Jordan Narrator")
             self.assertNotIn("Kokoro", reprobed.tags.get("comment", ""))
 
     def test_probe_audiobook_rejects_audible_reels_and_mp3wrap_junk(self):
         phm_track = audiobook.AudioTrack(
-            path=Path("/media/Andy Weir/Project Hail Mary/Project Hail Mary.m4b"),
+            path=Path("/media/Alex Author/Orbital Rescue/Orbital Rescue.m4b"),
             duration_ms=1000,
             codec="aac",
             sample_rate=44100,
             channels=2,
             bit_rate=128000,
             tags={
-                "title": "Project Hail Mary",
-                "album": "https://m.media-amazon.com/images/I/C1IwwWbQscL.mp4 |adbl| A lone astronaut must save the earth.",
-                "artist": "Andy Weir",
-                "album_artist": "Andy Weir",
-                "composer": "Ray Porter",
-                "series": "The Empyrean",
+                "title": "Orbital Rescue",
+                "album": "https://m.media-amazon.com/images/I/ExampleClip01.mp4 |adbl| Synthetic promotional synopsis for orbital story.",
+                "artist": "Alex Author",
+                "album_artist": "Alex Author",
+                "composer": "Morgan Voice",
+                "series": "Skyward",
                 "part": "3",
             },
         )
         with mock.patch.object(audiobook, "discover_audio_files", return_value=[phm_track.path]), \
              mock.patch.object(audiobook, "probe_track", return_value=phm_track):
             probe = audiobook.probe_audiobook([phm_track.path])
-        self.assertEqual(probe.title, "Project Hail Mary")
-        self.assertEqual(probe.author, "Andy Weir")
-        self.assertEqual(probe.narrator, "Ray Porter")
-        self.assertEqual(probe.series, "The Empyrean")
+        self.assertEqual(probe.title, "Orbital Rescue")
+        self.assertEqual(probe.author, "Alex Author")
+        self.assertEqual(probe.narrator, "Morgan Voice")
+        self.assertEqual(probe.series, "Skyward")
         self.assertEqual(probe.series_index, 3.0)
 
         mp3wrap_track = audiobook.AudioTrack(
@@ -292,37 +292,37 @@ class TestAlignmentPipeline(unittest.TestCase):
             _make_m4a(
                 audio_file,
                 duration_s=20.0,
-                tags={"album": "Flames of Test", "album_artist": "Ben Tester", "composer": "Toby Longworth"},
+                tags={"album": "Flames of Test", "album_artist": "Alex Tester", "composer": "Jordan Narrator"},
             )
 
             spoken_sequence = [
-                # 0.2s - 2.0s: Audible intro (not in EPUB)
+                # 0.2s - 2.0s: Audiobook intro (not in EPUB)
                 ("this", 200, 400), ("is", 400, 550), ("audible", 550, 900),
-                ("read", 1100, 1300), ("by", 1300, 1450), ("toby", 1450, 1700), ("longworth", 1700, 2000),
-                # 3.0s - 4.2s: Part One / Long Knives (Dramatis Personae completely skipped!)
-                ("pat", 3000, 3250), ("one", 3250, 3500), ("long", 3600, 3850), ("nives", 3850, 4200),
+                ("read", 1100, 1300), ("by", 1300, 1450), ("jordan", 1450, 1700), ("narrator", 1700, 2000),
+                # 3.0s - 4.2s: Part One / Iron Harbor (Dramatis Personae completely skipped!)
+                ("pat", 3000, 3250), ("one", 3250, 3500), ("iron", 3600, 3850), ("harbor", 3850, 4200),
                 # 5.5s - 16.0s: Chapter One (with misspelled Valen/Darius/Callimachus + split "some one")
                 ("chapter", 5500, 5800), ("one", 5800, 6050),
-                ("we", 6200, 6300), ("stood", 6300, 6450), ("ready", 6450, 6650),
+                ("we", 6200, 6300), ("held", 6300, 6450), ("the", 6450, 6550), ("ridge", 6550, 6650),
                 ("said", 6650, 6800), ("marcus", 6800, 7050), ("valin", 7050, 7300),
-                ("his", 7300, 7450), ("wavering", 7450, 7700), ("voice", 7700, 7900),
-                ("barely", 7900, 8100), ("reaching", 8100, 8300), ("the", 8300, 8400),
-                ("back", 8400, 8550), ("of", 8550, 8650), ("the", 8650, 8750), ("chamber", 8750, 9000),
-                ("we", 9100, 9200), ("stood", 9200, 9320), ("ready", 9320, 9460), ("the", 9460, 9560),
-                ("morning", 9560, 9700), ("that", 9700, 9820), ("darias", 9820, 10020), ("turned", 10020, 10180),
+                ("his", 7300, 7450), ("steady", 7450, 7700), ("voice", 7700, 7900),
+                ("carrying", 7900, 8100), ("to", 8100, 8250), ("the", 8250, 8400),
+                ("rear", 8400, 8550), ("of", 8550, 8650), ("the", 8650, 8750), ("council", 8750, 8900), ("room", 8900, 9000),
+                ("we", 9100, 9200), ("held", 9200, 9320), ("the", 9320, 9400), ("ridge", 9400, 9460), ("the", 9460, 9560),
+                ("morning", 9560, 9700), ("that", 9700, 9820), ("darias", 9820, 10020), ("steered", 10020, 10180),
                 ("his", 10180, 10280), ("fleet", 10280, 10440), ("toward", 10440, 10560),
-                ("the", 10560, 10660), ("harbor", 10660, 10950),
-                ("from", 11050, 11180), ("the", 11180, 11260), ("back", 11260, 11380), ("of", 11380, 11440),
-                ("the", 11440, 11520), ("chamber", 11520, 11700), ("deep", 11700, 11820), ("in", 11820, 11880),
-                ("the", 11880, 11940), ("under", 11940, 12060), ("decks", 12060, 12180), ("of", 12180, 12240),
-                ("the", 12240, 12300), ("admirals", 12300, 12460), ("flagship", 12460, 12620),
+                ("the", 10560, 10660), ("bay", 10660, 10950),
+                ("from", 11050, 11180), ("the", 11180, 11260), ("rear", 11260, 11380), ("of", 11380, 11440),
+                ("the", 11440, 11520), ("council", 11520, 11610), ("room", 11610, 11700), ("beside", 11700, 11820), ("the", 11820, 11880),
+                ("bronze", 11880, 12020), ("lamp", 12020, 12180), ("of", 12180, 12240),
+                ("the", 12240, 12300), ("harbor", 12300, 12460), ("hall", 12460, 12620),
                 ("kalimakus", 12620, 12920), ("watched", 12920, 13040),
                 ("some", 13040, 13140), ("one", 13140, 13220), ("who", 13220, 13300), ("truly", 13300, 13420),
                 ("believed", 13420, 13560), ("in", 13560, 13620), ("the", 13620, 13680),
                 ("words", 13680, 13800), ("he", 13800, 13860), ("was", 13860, 13940), ("speaking", 13940, 14100),
                 ("as", 14200, 14280), ("the", 14280, 14340), ("chief", 14340, 14480), ("chronicler", 14480, 14640),
-                ("of", 14640, 14700), ("the", 14700, 14760), ("sixty", 14760, 14880), ("third", 14880, 15000),
-                ("expedition", 15000, 15180), ("on", 15180, 15240), ("deloss", 15240, 15400), ("three", 15400, 15540),
+                ("of", 14640, 14700), ("the", 14700, 14760), ("third", 14760, 14900), ("aegean", 14900, 15050),
+                ("survey", 15050, 15180), ("on", 15180, 15240), ("deloss", 15240, 15400), ("three", 15400, 15540),
                 ("he", 15540, 15600), ("admired", 15600, 15740), ("that", 15740, 15840), ("certainty", 15840, 16050),
                 # 16.8s - 19.6s: Chapter Two
                 ("chapter", 16800, 17000), ("two", 17000, 17150),
@@ -379,7 +379,7 @@ class TestAlignmentPipeline(unittest.TestCase):
             # Reload book.toml -> audio_source updated to "imported" & narrator populated
             b2 = book_mod.Book.load(bdir)
             self.assertEqual(b2.audio_source, "imported")
-            self.assertEqual(b2.narrator, "Toby Longworth")
+            self.assertEqual(b2.narrator, "Jordan Narrator")
 
             # Validate strictly monotonic segments inside alignment.json
             al = json.loads(b2.alignment_path.read_text(encoding="utf-8"))
@@ -409,7 +409,7 @@ class TestAlignmentPipeline(unittest.TestCase):
             _make_m4a(
                 src_audio,
                 duration_s=8.0,
-                tags={"album": "Flames of Test", "album_artist": "Ben Tester", "composer": "Toby Longworth"},
+                tags={"album": "Flames of Test", "album_artist": "Alex Tester", "composer": "Jordan Narrator"},
             )
 
             spoken = [
@@ -429,7 +429,7 @@ class TestAlignmentPipeline(unittest.TestCase):
             bdir = audiobook.import_audio([src_audio], books_dir=books_dir)
             b = book_mod.Book.load(bdir)
             self.assertFalse(b.has_epub)
-            self.assertEqual(b.narrator, "Toby Longworth")
+            self.assertEqual(b.narrator, "Jordan Narrator")
 
             # 2. Later attach EPUB & align against the existing book audio
             summary = align.pair_and_align(
@@ -442,7 +442,7 @@ class TestAlignmentPipeline(unittest.TestCase):
             b_up = book_mod.Book.load(bdir)
             self.assertTrue(b_up.has_epub)
             self.assertEqual(b_up.audio_source, "imported")
-            self.assertEqual(b_up.narrator, "Toby Longworth")
+            self.assertEqual(b_up.narrator, "Jordan Narrator")
 
             arts = pkg_mod.package(b_up, m4b=True, readaloud=True)
             assert_valid_readaloud_epub(self, Path(arts["readaloud"]), min_smil_files=1)

@@ -203,6 +203,13 @@ func (s *Server) canUserSeeEvent(u auth.User, ev events.Event) bool {
 		}
 		return false
 	}
+	if ev.Type == "library_updated" {
+		if d, ok := ev.Data.(map[string]any); ok {
+			if uid, _ := d["user_id"].(string); uid != "" {
+				return strings.EqualFold(uid, u.ID)
+			}
+		}
+	}
 	if u.IsAdmin {
 		return true
 	}

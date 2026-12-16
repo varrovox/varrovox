@@ -23,7 +23,7 @@ function expectedContentTypeForPath(pathname) {
 }
 
 function isSafeSameOriginResponse(res, expectedContentType, pathname) {
-  if (!res || !res.ok || res.type !== 'basic') return false;
+  if (!res || !res.ok || res.type !== 'basic' || res.redirected) return false;
   let resPath = pathname;
   try {
     const parsed = new URL(res.url);
@@ -130,6 +130,7 @@ self.addEventListener('fetch', (event) => {
   if (
     url.origin !== self.location.origin ||
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/cdn-cgi/') ||
     url.pathname.startsWith('/worker/') ||
     url.pathname === '/worker' ||
     url.pathname.startsWith('/opds') ||
@@ -165,7 +166,10 @@ self.addEventListener('fetch', (event) => {
         const cache = await caches.open(CACHE_NAME);
         try {
           const res = await fetch(req);
-          if (isSafeSameOriginResponse(res, 'text/html')) {
+          if (
+            (url.pathname === '/' || url.pathname === '/index.html') &&
+            isSafeSameOriginResponse(res, 'text/html', url.pathname)
+          ) {
             cache.put('/index.html', res.clone()).catch(() => {});
             cache.put('/', res.clone()).catch(() => {});
           }
@@ -180,7 +184,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. Static shell resources (manifest, icons): cache-first with background refresh.
+  // 3. Known precached static shell resources (manifest, icons): cache-first with background refresh.
+  // Any other same-origin path passes straight through to the network untouched.
+  if (!PRECACHE_URLS.includes(url.pathname)) {
+    return;
+  }
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE_NAME);

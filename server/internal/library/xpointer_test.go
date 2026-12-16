@@ -22,9 +22,9 @@ func buildTestBookWithXPointerFixtures(t *testing.T, withSegmentedXHTML bool) (*
 		}
 	}
 
-	origCh1 := `<html xmlns="http://www.w3.org/1999/xhtml"><body><div class="chapter"><a id="a1"/><h1>The Yips</h1><p><span>First paragraph of the chapter.</span></p><p><span><em>Second</em> paragraph! <small>GOOD PUTTERS</small> don’t four-putt very often.</span></p><p><span>It is.</span></p><a id="page_85"/><p><span>Players who develop the yips often wonder why it is happening. <a id="page_86"/>Later in the same paragraph we talk about breathing calmly.</span></p><p><span>· · ·</span></p><p><span>Putting is like that.</span></p><p><span>Putting is like that.</span></p></div></body></html>`
+	origCh1 := `<html xmlns="http://www.w3.org/1999/xhtml"><body><div class="chapter"><a id="a1"/><h1>The Drift</h1><p><span>First paragraph of the chapter.</span></p><p><span><em>Second</em> paragraph! <small>GOOD SAILORS</small> check the tide tables every morning.</span></p><p><span>It is.</span></p><a id="page_85"/><p><span>Crews who notice the drift often wonder why it is happening. <a id="page_86"/>Later in the same paragraph we talk about steering calmly.</span></p><p><span>· · ·</span></p><p><span>Sailing is like that.</span></p><p><span>Sailing is like that.</span></p></div></body></html>`
 
-	segCh1 := `<?xml version="1.0" encoding="utf-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><body><div class="chapter"><a id="a1"/><h1><span id="p001-s0001">The Yips</span></h1><p><span id="p001-s0002"><span>First paragraph of the chapter.</span></span></p><p><span id="p001-s0003"><span><em>Second</em> paragraph!</span></span><span> </span><span id="p001-s0004"><span><small>GOOD PUTTERS</small> don’t four-putt very often.</span></span></p><p><span id="p001-s0005"><span>It is.</span></span></p><a id="page_85"/><p><span id="p001-s0006"><span>Players who develop the yips often wonder why it is happening.</span></span><span> </span><a id="page_86"/><span id="p001-s0007"><span>Later in the same paragraph we talk about breathing calmly.</span></span></p><p><span id="p001-s0008"><span>· · ·</span></span></p><p><span id="p001-s0009"><span>Putting is like that.</span></span></p><p><span id="p001-s0010"><span>Putting is like that.</span></span></p></div></body></html>`
+	segCh1 := `<?xml version="1.0" encoding="utf-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><body><div class="chapter"><a id="a1"/><h1><span id="p001-s0001">The Drift</span></h1><p><span id="p001-s0002"><span>First paragraph of the chapter.</span></span></p><p><span id="p001-s0003"><span><em>Second</em> paragraph!</span></span><span> </span><span id="p001-s0004"><span><small>GOOD SAILORS</small> check the tide tables every morning.</span></span></p><p><span id="p001-s0005"><span>It is.</span></span></p><a id="page_85"/><p><span id="p001-s0006"><span>Crews who notice the drift often wonder why it is happening.</span></span><span> </span><a id="page_86"/><span id="p001-s0007"><span>Later in the same paragraph we talk about steering calmly.</span></span></p><p><span id="p001-s0008"><span>· · ·</span></span></p><p><span id="p001-s0009"><span>Sailing is like that.</span></span></p><p><span id="p001-s0010"><span>Sailing is like that.</span></span></p></div></body></html>`
 
 	epubPath := filepath.Join(bookDir, "original.epub")
 	f, err := os.Create(epubPath)
@@ -55,16 +55,16 @@ func buildTestBookWithXPointerFixtures(t *testing.T, withSegmentedXHTML bool) (*
 			{"index": 1, "id": "c1", "href": "OEBPS/ch1.html", "media_type": "application/xhtml+xml"}
 		],
 		"segments": [
-			{"id": "p001-s0001", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 0, "paragraph_index": 0, "kind": "heading", "text": "The Yips"},
+			{"id": "p001-s0001", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 0, "paragraph_index": 0, "kind": "heading", "text": "The Drift"},
 			{"id": "p001-s0002", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 1, "paragraph_index": 1, "kind": "para", "text": "First paragraph of the chapter."},
 			{"id": "p001-s0003", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 2, "paragraph_index": 2, "kind": "para", "text": "Second paragraph!"},
-			{"id": "p001-s0004", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 2, "paragraph_index": 2, "kind": "para", "text": "GOOD PUTTERS don’t four-putt very often."},
+			{"id": "p001-s0004", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 2, "paragraph_index": 2, "kind": "para", "text": "GOOD SAILORS check the tide tables every morning."},
 			{"id": "p001-s0005", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 3, "paragraph_index": 3, "kind": "para", "text": "It is."},
-			{"id": "p001-s0006", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 4, "paragraph_index": 4, "kind": "para", "text": "Players who develop the yips often wonder why it is happening."},
-			{"id": "p001-s0007", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 4, "paragraph_index": 4, "kind": "para", "text": "Later in the same paragraph we talk about breathing calmly."},
+			{"id": "p001-s0006", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 4, "paragraph_index": 4, "kind": "para", "text": "Crews who notice the drift often wonder why it is happening."},
+			{"id": "p001-s0007", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 4, "paragraph_index": 4, "kind": "para", "text": "Later in the same paragraph we talk about steering calmly."},
 			{"id": "p001-s0008", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 5, "paragraph_index": 5, "kind": "para", "text": "· · ·"},
-			{"id": "p001-s0009", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 6, "paragraph_index": 6, "kind": "para", "text": "Putting is like that."},
-			{"id": "p001-s0010", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 7, "paragraph_index": 7, "kind": "para", "text": "Putting is like that."}
+			{"id": "p001-s0009", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 6, "paragraph_index": 6, "kind": "para", "text": "Sailing is like that."},
+			{"id": "p001-s0010", "spine_index": 1, "spine_href": "OEBPS/ch1.html", "block_index": 7, "paragraph_index": 7, "kind": "para", "text": "Sailing is like that."}
 		]
 	}`
 	if err := os.WriteFile(filepath.Join(bookDir, "segments.json"), []byte(segJSON), 0o644); err != nil {
@@ -76,7 +76,7 @@ func buildTestBookWithXPointerFixtures(t *testing.T, withSegmentedXHTML bool) (*
 		Version: 1,
 		Chapters: []AlignmentChapter{
 			{
-				Index: 1, Title: "The Yips", File: "01-ch1.md", DurationMS: 100000,
+				Index: 1, Title: "The Drift", File: "01-ch1.md", DurationMS: 100000,
 				Segments: []AlignmentSegment{
 					{ID: strPtr("p001-s0001"), Kind: "heading", StartMS: 0, EndMS: 5000},
 					{ID: strPtr("p001-s0002"), Kind: "para", StartMS: 5000, EndMS: 20000},
@@ -95,7 +95,7 @@ func buildTestBookWithXPointerFixtures(t *testing.T, withSegmentedXHTML bool) (*
 	if err := os.WriteFile(filepath.Join(bookDir, "out", "alignment.json"), rawAlign, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bookDir, "book.toml"), []byte("title = \"Test\"\n[[chapters]]\ntitle = \"The Yips\"\nfile = \"01-ch1.md\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(bookDir, "book.toml"), []byte("title = \"Test\"\n[[chapters]]\ntitle = \"The Drift\"\nfile = \"01-ch1.md\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bookDir, "script", "01-ch1.md"), []byte("[p001-s0008] · · ·\n"), 0o644); err != nil {
@@ -106,7 +106,7 @@ func buildTestBookWithXPointerFixtures(t *testing.T, withSegmentedXHTML bool) (*
 	book := &db.BookRow{
 		Slug: slug,
 		ChaptersMeta: []db.BookChapterMeta{
-			{File: "01-ch1.md", Title: "The Yips", DurationMS: 100000},
+			{File: "01-ch1.md", Title: "The Drift", DurationMS: 100000},
 		},
 	}
 	return svc, slug, book
@@ -147,7 +147,7 @@ func TestKoSyncXPointerRoundTrip(t *testing.T) {
 				t.Fatalf("round-trip mid-paragraph XP = (%q, %q, %d, %v), want (01-ch1.md, p001-s0004, 30000, true)", ch, segID, posMS, ok)
 			}
 
-			// 3. Duplicate paragraphs ("Putting is like that.") resolve to distinct blocks (p[6] vs p[7])
+			// 3. Duplicate paragraphs ("Sailing is like that.") resolve to distinct blocks (p[6] vs p[7])
 			xpDup2 := svc.ProgressToKoSyncXPointer(slug, book, &db.ProgressRow{
 				BookSlug:    slug,
 				ChapterFile: "01-ch1.md",
@@ -162,10 +162,10 @@ func TestKoSyncXPointerRoundTrip(t *testing.T) {
 				t.Fatalf("duplicate paragraph reverse = (%q, %q, %d, %v), want p001-s0010 @ 90000", ch, segID, posMS, ok)
 			}
 
-			// 4. Paragraph containing earlier short sentences ("the yips", "it is") must NOT hijack to s0001 or s0005
+			// 4. Paragraph containing earlier short sentences ("the drift", "it is") must NOT hijack to s0001 or s0005
 			ch, segID, posMS, ok = svc.KoSyncXPointerToProgress(slug, "/body/DocFragment[2]/body/div/p[4]/span/text()[1].0")
 			if !ok || segID != "p001-s0006" || posMS != 50000 {
-				t.Fatalf("paragraph with 'the yips'/'it is' = (%q, %q, %d, %v), want p001-s0006 @ 50000", ch, segID, posMS, ok)
+				t.Fatalf("paragraph with 'the drift'/'it is' = (%q, %q, %d, %v), want p001-s0006 @ 50000", ch, segID, posMS, ok)
 			}
 
 			// 5. Mid-paragraph inline page anchor <a id="page_86"/> and text()[2].5 resolve to sentence 2 of p[4]

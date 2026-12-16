@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math"
 	"net/http"
@@ -47,12 +48,16 @@ type Server struct {
 	Discover     *discover.Service
 	Transcode    *library.TranscodeCache
 	Mux          *http.ServeMux
+	DistFS       fs.FS // optional override for embedded web assets (tests)
 
 	importMu          sync.Mutex
 	renderMu          sync.Mutex
 	sseMu             sync.Mutex
 	sseTotal          int
 	sseByUser         map[string]int
+	convertWaitMu     sync.Mutex
+	convertWaitTotal  int
+	convertWaitByUser map[string]int
 	uploadMu          sync.Mutex
 	uploadLocks       map[string]*sync.Mutex
 	inflightGutenberg map[int]bool
@@ -125,6 +130,7 @@ func New(cfg config.Config, database *db.DB, lib *library.Service, w worker.Conv
 		Transcode:         library.NewTranscodeCache(cfg.CacheDir, cfg.TranscodeCacheMaxGB),
 		Mux:               http.NewServeMux(),
 		sseByUser:         map[string]int{},
+		convertWaitByUser: map[string]int{},
 		uploadLocks:       map[string]*sync.Mutex{},
 		inflightGutenberg: map[int]bool{},
 		bgCtx:             bgCtx,
@@ -236,7 +242,7 @@ func (s *Server) Handler() http.Handler {
 			if user.TokenID != "" {
 				cleanPath := path.Clean(r.URL.Path)
 				isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
-				if user.TokenScope == "read" && !isReadMethod {
+				if user.TokenScope != "write" && !isReadMethod {
 					writeErr(w, http.StatusForbidden, fmt.Errorf("API token is read-only"))
 					return
 				}

@@ -1,12 +1,12 @@
 {
-  "name": "Varrovox — Synced Ebook & Audiobook Studio",
+  "name": "Varrovox — Synced ebook and audiobook studio",
   "short_name": "Varrovox",
   "description": "Self-hosted ebook and synced audiobook library with sentence-level Readaloud",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#101114",
-  "theme_color": "#101114",
+  "background_color": "#111214",
+  "theme_color": "#111214",
   "icons": [
     {
       "src": "/icon-192.png",

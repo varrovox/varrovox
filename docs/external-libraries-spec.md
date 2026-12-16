@@ -208,7 +208,7 @@ Designed specifically around messy, real-world self-hosted media layouts (Calibr
 ### 5.1 Walking & Filtering
 - Walk each enabled root with `filepath.WalkDir`.
 - Skip hidden files/dirs (`.*`, `__MACOSX`), `.varrovoxignore` matches (checked per directory, inherited downward), and root `exclude_globs` (e.g. `Podcasts*`, `Radio*`, `Comics*`).
-- Unsupported extensions (`.cbr`, `.cbz`, `.pdf`, `.mobi`, `.azw3`, `.avi`, `.gz`, `.sqlite`, `.zip`, `.txt`, `.m3u`, etc.) are silently counted for the scan summary (`skipped_by_ext`) rather than producing errors.
+- Unsupported extensions (`.cbr`, `.cbz`, `.pdf`, `.avi`, `.gz`, `.sqlite`, `.zip`, `.txt`, `.m3u`, etc.) are silently counted for the scan summary (`skipped_by_ext`) rather than producing errors (ebook formats `.epub`, `.mobi`, `.azw3`, `.kf8`, and `.fb2` are indexed).
 - Incremental skip: if a source's `(source_path, size_bytes, mtime_ns)` is unchanged in `book_sources` / `book_audio_tracks`, skip re-reading ZIPs and skip `ffprobe` completely.
 
 ### 5.2 EPUB Discovery & Calibre `metadata.opf` Enrichment
@@ -387,7 +387,7 @@ Resolution order for M4B publish destination:
 **Calibre rule:** Readaloud `.epub` exports NEVER write into an external ebook root (Calibre tracks files in `metadata.db`); they only write to `books/<slug>/out/readaloud/` and optional `VARROVOX_EXPORT_READALOUD_DIR`.
 
 ### 8.2 Provenance Metadata, Atomic Write & Non-Clobber Rules
-- `varrovox/package.py` stamps custom MP4 atoms via ffmpeg (`-movflags use_metadata_tags`):
+- `varrovox/package.py` injects custom iTunes freeform `----` MP4 atoms directly via `inject_itunes_freeform_tags` (avoiding ffmpeg `-movflags use_metadata_tags`, which switches the `meta` handler to `mdta` and breaks standard iTunes `mdir` tags/covers):
   - `varrovox_slug=<slug>`
   - `varrovox_source=<tts|aligned>`
   - `varrovox_version=1`

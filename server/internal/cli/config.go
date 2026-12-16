@@ -120,12 +120,22 @@ func ResolveConfig(configPath string, opts GlobalOpts, getenv func(string) strin
 		var err error
 		configPath, err = DefaultConfigPath()
 		if err != nil {
-			return ResolvedConfig{}, err
+			// Allow stateless container/CI invocations when an explicit URL is supplied via flag or env.
+			explicitURL := strings.TrimSpace(opts.URL) != "" || strings.TrimSpace(getenv("VARROVOX_URL")) != ""
+			if !explicitURL || strings.TrimSpace(opts.Profile) != "" {
+				return ResolvedConfig{}, err
+			}
 		}
 	}
-	cf, err := LoadConfigFile(configPath)
-	if err != nil {
-		return ResolvedConfig{}, err
+	var cf ConfigFile
+	if configPath != "" {
+		var err error
+		cf, err = LoadConfigFile(configPath)
+		if err != nil {
+			return ResolvedConfig{}, err
+		}
+	} else {
+		cf = ConfigFile{Profiles: map[string]Profile{}}
 	}
 
 	profileName := strings.TrimSpace(opts.Profile)

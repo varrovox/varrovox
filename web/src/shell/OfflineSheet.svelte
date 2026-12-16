@@ -49,6 +49,7 @@
 
   let removeTarget = $state<{ slug: string; title: string } | null>(null);
   let confirmRemoveOpen = $state(false);
+  let confirmClearAllOpen = $state(false);
   let lastRemovedIndex = 0;
   let sheetScopeEl = $state<HTMLDivElement | null>(null);
 
@@ -133,6 +134,12 @@
     await tick();
     focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="remove-saved"]', lastRemovedIndex);
   }
+
+  async function confirmClearAll() {
+    await offline.clearAllOfflineData();
+    covers.invalidate();
+    onNotify('Removed all offline data from this device');
+  }
 </script>
 
 <div class="off-sheet-scope" bind:this={sheetScopeEl}>
@@ -177,6 +184,17 @@
           onclick={() => void onSyncNow()}
         >
           {offline.syncing ? 'Syncing…' : 'Sync now'}
+        </Button>
+      </div>
+    {/if}
+
+    {#if savedList.length > 0 || downloadList.length > 0 || offline.pendingSyncCount > 0}
+      <div class="off-sync-row">
+        <p class="off-summary-sub">
+          Offline books are stored locally in this browser. Clear them on shared devices.
+        </p>
+        <Button variant="ghost" onclick={() => (confirmClearAllOpen = true)}>
+          Clear all offline data
         </Button>
       </div>
     {/if}
@@ -315,6 +333,19 @@
   oncancel={() => (removeTarget = null)}
   onerror={(err) => {
     const msg = err instanceof Error && err.message ? err.message : 'Could not remove offline copy';
+    onNotify(msg, true);
+  }}
+/>
+
+<ConfirmDialog
+  bind:open={confirmClearAllOpen}
+  title="Clear all offline data?"
+  message="This removes all saved books, cached metadata, and unsynced offline changes from this device."
+  confirmLabel="Clear all"
+  tone="danger"
+  onconfirm={confirmClearAll}
+  onerror={(err) => {
+    const msg = err instanceof Error && err.message ? err.message : 'Could not clear offline data';
     onNotify(msg, true);
   }}
 />

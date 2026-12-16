@@ -40,7 +40,12 @@ func (s *Service) httpClient() *http.Client {
 	if s.HTTPClient != nil {
 		return s.HTTPClient
 	}
-	return &http.Client{Timeout: 120 * time.Second}
+	return &http.Client{
+		Timeout: 120 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("redirects are not allowed for LLM API requests")
+		},
+	}
 }
 
 type localAvailabilityChecker interface {
@@ -431,7 +436,11 @@ func (s *Service) postLLMJSON(ctx context.Context, endpoint string, headers map[
 		return nil, fmt.Errorf("read %s response: %w", label, err)
 	}
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%s API %d: %s", label, resp.StatusCode, string(raw))
+		snippet := strings.TrimSpace(string(raw))
+		if len(snippet) > 512 {
+			snippet = snippet[:512] + "…"
+		}
+		return nil, fmt.Errorf("%s API %d: %s", label, resp.StatusCode, snippet)
 	}
 	return raw, nil
 }

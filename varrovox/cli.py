@@ -23,15 +23,23 @@
       render + package
   varrovox worker
       warm stdio JSON-RPC worker mode (used by varrovox-server)
-  varrovox agent --url URL --token TOKEN [--name NAME] [--ac-only] [--idle-timeout 300]
-      outbound pull-based remote render worker daemon
+  varrovox agent --url URL [--token-file PATH] [--name NAME] [--ac-only] [--idle-timeout 300]
+      outbound pull-based remote render worker daemon (reads VARROVOX_WORKER_TOKEN or --token-file)
 
 BOOK is a folder under books/ (e.g. the-histories) or a path.
 """
 import argparse
+import importlib.metadata
 import json
 import sys
 from pathlib import Path
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("varrovox")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.1.0"
 
 
 def main(argv=None):
@@ -40,6 +48,7 @@ def main(argv=None):
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("extract", help="extract an EPUB or convert AZW3/MOBI/FB2/DOCX/MD/TXT/HTML/RTF/PDF into a book")

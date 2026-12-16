@@ -38,12 +38,16 @@ func NewClient(cfg ResolvedConfig, baseHTTP *http.Client, stderr io.Writer, quie
 		return nil, &CLIError{Code: ExitUsage, Message: fmt.Sprintf("invalid server URL %q (expected http:// or https://)", cfg.URL)}
 	}
 	baseHost := strings.ToLower(u.Host)
+	baseScheme := strings.ToLower(u.Scheme)
 	hc := &http.Client{
 		// No global Timeout: SSE streams, audio synthesis previews, and multi-GB uploads
 		// use per-request contexts rather than a short hard timeout.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if strings.ToLower(req.URL.Host) != baseHost {
 				return errCrossHostRedirect
+			}
+			if baseScheme == "https" && !strings.EqualFold(req.URL.Scheme, "https") {
+				return errSchemeDowngradeRedirect
 			}
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
@@ -65,7 +69,10 @@ func NewClient(cfg ResolvedConfig, baseHTTP *http.Client, stderr io.Writer, quie
 	}, nil
 }
 
-var errCrossHostRedirect = errors.New("cross-host redirect blocked")
+var (
+	errCrossHostRedirect       = errors.New("cross-host redirect blocked")
+	errSchemeDowngradeRedirect = errors.New("https to http redirect downgrade blocked")
+)
 
 // ValidateRelativeAPIPath enforces that user-supplied paths for `vv api` stay strictly
 // on the configured Varrovox host so bearer and CF tokens can never be exfiltrated.

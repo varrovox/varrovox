@@ -400,7 +400,7 @@ class IPADictionary:
             return self._conn
         if not self.db_path.exists():
             return None
-        self._conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        self._conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True)
         return self._conn
 
     def lookup(self, word: str) -> dict[str, tuple[str, str]]:

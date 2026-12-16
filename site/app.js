@@ -40,6 +40,7 @@
   let rafId = 0;
   let isScrubbing = false;
   let seekGuard = null; // Holds target sentence during SEEK_PREROLL_MS silence lead-in
+  let pendingSeekSec = null; // Deferred seek for Safari/iOS when clicked before HAVE_METADATA
 
   const PLAY_SVG = '<polygon points="7 4.5 19 12 7 19.5 7 4.5" />';
   const PAUSE_SVG = '<path d="M9 5v14" /><path d="M15 5v14" />';
@@ -190,6 +191,21 @@
     }
   }
 
+  function applyPassageSeek(sec) {
+    if (!passageAudio) return;
+    if (passageAudio.readyState >= 1) {
+      pendingSeekSec = null;
+      passageAudio.currentTime = sec;
+      return;
+    }
+    pendingSeekSec = sec;
+    try {
+      passageAudio.load();
+    } catch {
+      // Ignore if load() is not needed
+    }
+  }
+
   function seekToSentence(idx, autoplay) {
     const clamped = Math.max(0, Math.min(TIMINGS.length - 1, idx));
     const sentenceStartMs = TIMINGS[clamped].startMs;
@@ -206,7 +222,7 @@
     setActiveSentence(clamped, true);
     updateProgressUI(sentenceStartMs, false);
     if (passageAudio) {
-      passageAudio.currentTime = targetMs / 1000;
+      applyPassageSeek(targetMs / 1000);
       if (autoplay) {
         startPlayback();
       }
@@ -234,6 +250,15 @@
       }
     });
     passageAudio.addEventListener('loadedmetadata', () => {
+      if (pendingSeekSec !== null) {
+        const target = pendingSeekSec;
+        pendingSeekSec = null;
+        try {
+          passageAudio.currentTime = target;
+        } catch {
+          // Ignore range errors if browser rejects early seek
+        }
+      }
       if (!isScrubbing) {
         updateProgressUI(passageAudio.currentTime * 1000, false);
       }
@@ -270,7 +295,7 @@
       isScrubbing = false;
       const ms = Number(scrubber.value) || 0;
       if (passageAudio) {
-        passageAudio.currentTime = ms / 1000;
+        applyPassageSeek(ms / 1000);
       }
       updateProgressUI(ms, false);
       setActiveSentence(indexForTime(ms), true);

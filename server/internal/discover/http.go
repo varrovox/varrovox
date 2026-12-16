@@ -144,7 +144,8 @@ func newSSRFHTTPClient(allowAnyPublicHost bool, maxIdle, maxIdlePerHost int) *ht
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		// Explicitly disable HTTP(S)_PROXY so DialContext always validates the actual destination IP.
+		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {

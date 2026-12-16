@@ -293,3 +293,40 @@ func TestWatcherConvertibleFormatsAndBookletGuard(t *testing.T) {
 		t.Fatalf("expected Doc Folder extract job")
 	}
 }
+
+func TestWatcherIgnoresSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	watchDir := filepath.Join(tmp, "watch")
+	outsideDir := filepath.Join(tmp, "secret")
+	_ = os.MkdirAll(watchDir, 0o755)
+	_ = os.MkdirAll(outsideDir, 0o755)
+
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	_ = os.WriteFile(secretFile, []byte("TOP SECRET ENV CONTENT"), 0o600)
+	if err := os.Symlink(secretFile, filepath.Join(watchDir, "leak.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	subDir := filepath.Join(watchDir, "Dropped Book")
+	_ = os.MkdirAll(subDir, 0o755)
+	_ = os.Symlink(secretFile, filepath.Join(subDir, "nested-leak.txt"))
+	_ = os.Symlink(outsideDir, filepath.Join(watchDir, "symlinked-dir"))
+
+	database, err := db.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	jm := jobs.NewManager(database, nil, nil, nil, events.NewHub())
+	defer jm.Close()
+
+	w := watch.NewWatcher(watchDir, database, jm)
+	w.ScanOnce()
+	w.ScanOnce()
+	list, err := database.ListJobs(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("expected watch folder to ignore all symlinks, but enqueued %d job(s): %+v", len(list), list)
+	}
+}

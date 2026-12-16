@@ -53,7 +53,7 @@ func TestSearchMetadataAndAudnexusEnrichment(t *testing.T) {
 						"narrators": [{"name": "Toby Longworth"}],
 						"series": [{"title": "The Horus Heresy", "sequence": "1"}],
 						"release_date": "2017-01-01",
-						"product_images": {"1000": "https://m.media-amazon.com/images/I/91JlbNDrXYL._SL1000_.jpg"},
+						"product_images": {"1000": "https://m.media-amazon.com/images/I/ExampleCover01._SL1000_.jpg"},
 						"merchandising_summary": "Short blurb.",
 						"category_ladders": [{"ladder": [{"name": "Sci-Fi"}, {"name": "Science Fiction"}]}],
 						"runtime_length_min": 734
@@ -65,7 +65,7 @@ func TestSearchMetadataAndAudnexusEnrichment(t *testing.T) {
 					"title": "Horus Rising",
 					"copyright": 2006,
 					"isbn": "9781782514602",
-					"image": "https://m.media-amazon.com/images/I/91JlbNDrXYL.jpg",
+					"image": "https://m.media-amazon.com/images/I/ExampleCover01.jpg",
 					"summary": "<p>It is the 31st millennium.</p><p>Warmaster Horus rises.</p>",
 					"seriesPrimary": {"name": "The Horus Heresy", "position": "1"}
 				}`), nil

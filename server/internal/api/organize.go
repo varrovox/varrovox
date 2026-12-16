@@ -129,7 +129,7 @@ func (s *Server) buildOrgSnapshot(user auth.User) (*orgSnapshot, error) {
 	for _, c := range colsList {
 		collectionBySlug[c.Slug] = c
 	}
-	colItems, err := s.DB.ListAllCollectionItems()
+	colItems, err := s.DB.ListCollectionItemsForUser(user.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -809,6 +809,19 @@ func (s *Server) filterVisibleSeriesIDs(user auth.User, ids []string) []string {
 	return out
 }
 
+const maxPrivateCollectionsPerUser = 200
+
+func (s *Server) publishCollectionUpdated(ownerUserID string) {
+	if s.Hub == nil {
+		return
+	}
+	if ownerUserID != "" {
+		s.Hub.Publish("library_updated", map[string]any{"slug": "*", "user_id": ownerUserID})
+		return
+	}
+	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
+}
+
 func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
 	var req struct {
@@ -827,6 +840,12 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 	ownerID := user.ID
 	if user.IsAdmin && (req.Shared == nil || *req.Shared) {
 		ownerID = ""
+	}
+	if ownerID != "" && !user.IsAdmin {
+		if cnt, cErr := s.DB.CountPrivateCollectionsForUser(ownerID); cErr == nil && cnt >= maxPrivateCollectionsPerUser {
+			writeErr(w, http.StatusTooManyRequests, fmt.Errorf("private collection limit reached"))
+			return
+		}
 	}
 	col, err := s.DB.CreateCollection(req.Name, req.Description, req.Kind, req.CollapseOnShelf, ownerID, false)
 	if err != nil {
@@ -852,7 +871,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
+	s.publishCollectionUpdated(col.OwnerUserID)
 	writeJSON(w, http.StatusCreated, col)
 }
 
@@ -903,7 +922,11 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
+	if cur.OwnerUserID == "" || updated.OwnerUserID == "" {
+		s.publishCollectionUpdated("")
+	} else {
+		s.publishCollectionUpdated(updated.OwnerUserID)
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -923,7 +946,7 @@ func (s *Server) handleDeleteCollection(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
+	s.publishCollectionUpdated(cur.OwnerUserID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -987,7 +1010,7 @@ func (s *Server) handleModifyCollectionItems(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
-	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
+	s.publishCollectionUpdated(cur.OwnerUserID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1173,7 +1196,8 @@ func (s *Server) applyBulkBookGenreUpdate(slug, nextGenre string) error {
 }
 
 func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
+	user, ok := s.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -1289,8 +1313,12 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 		} else if strings.TrimSpace(req.CollectionName) != "" {
 			col, err = s.DB.CreateCollection(strings.TrimSpace(req.CollectionName), "", "manual", false, "", false)
 		}
-		if err != nil || col == nil {
+		if err != nil || col == nil || !s.canViewCollectionMeta(user, col) {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("collection not found or invalid"))
+			return
+		}
+		if !s.canEditCollection(user, col) {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("not permitted to modify this collection"))
 			return
 		}
 		if err := s.DB.AddCollectionItems(col.ID, req.Slugs, nil); err != nil {
@@ -1302,8 +1330,12 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 
 	case "remove_collection":
 		col, err := s.DB.GetCollectionBySlug(strings.TrimSpace(req.CollectionSlug))
-		if err != nil || col == nil {
+		if err != nil || col == nil || !s.canViewCollectionMeta(user, col) {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("collection not found"))
+			return
+		}
+		if !s.canEditCollection(user, col) {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("not permitted to modify this collection"))
 			return
 		}
 		if err := s.DB.RemoveCollectionItems(col.ID, req.Slugs, nil); err != nil {

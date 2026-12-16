@@ -226,6 +226,11 @@ func (s *Server) handleUploadBookCover(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid multipart upload: %w", err))
 			return
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		file, _, err := r.FormFile("file")
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("missing file field"))

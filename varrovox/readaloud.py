@@ -541,7 +541,10 @@ def _write_readaloud_archive(
     if nav_zip_path:
         skip_from_orig.add(nav_zip_path)
 
+    from .segment import sanitize_svg
     from .xmlutil import MAX_ZIP_ENTRIES, inside_container
+
+    skip_from_orig = {posixpath.normpath(p) for p in skip_from_orig}
 
     try:
         with zipfile.ZipFile(tmp_out, "w") as dst_zip:
@@ -555,21 +558,30 @@ def _write_readaloud_archive(
             copy_budget = [512 * 1024 * 1024]
             seen_names: set[str] = set()
             for info in infos:
-                if info.filename in skip_from_orig or info.is_dir() or info.filename in seen_names:
+                raw_name = info.filename
+                if info.is_dir() or "\\" in raw_name or "\x00" in raw_name or raw_name.startswith("/"):
                     continue
-                if not inside_container(posixpath.normpath(info.filename)):
+                norm = posixpath.normpath(raw_name)
+                if not inside_container(norm) or norm in skip_from_orig or norm in seen_names:
                     continue
-                seen_names.add(info.filename)
+                seen_names.add(norm)
                 data = safe_zip_read(src_zip, info, budget=copy_budget)
-                lower_name = info.filename.lower()
-                if lower_name.endswith((".xhtml", ".html", ".htm", ".svg")):
+                lower_name = norm.lower()
+                if lower_name.endswith(".svg"):
+                    try:
+                        data = sanitize_svg(data)
+                    except (ValueError, etree.LxmlError):
+                        # Fail closed: never copy raw unsanitized SVG bytes into exported EPUB3.
+                        continue
+                elif lower_name.endswith((".xhtml", ".html", ".htm")):
                     try:
                         sanitized_root = parse_xhtml(data)
                         data = etree.tostring(sanitized_root, xml_declaration=True, encoding="utf-8")
-                    except (ValueError, etree.XMLSyntaxError):
-                        pass
+                    except (ValueError, etree.LxmlError):
+                        # Fail closed: never copy raw unsanitized HTML/XHTML bytes into exported EPUB3.
+                        continue
                 comp = zipfile.ZIP_STORED if info.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
-                dst_zip.writestr(info.filename, data, compress_type=comp)
+                dst_zip.writestr(norm, data, compress_type=comp)
 
             dst_zip.writestr(opf_path, opf_bytes, compress_type=zipfile.ZIP_DEFLATED)
             dst_zip.writestr(css_zip_path, OVERLAY_CSS.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)

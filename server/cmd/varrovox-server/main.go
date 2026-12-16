@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -23,6 +25,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/prep"
 	"github.com/varrovox/varrovox/server/internal/scanner"
+	"github.com/varrovox/varrovox/server/internal/version"
 	"github.com/varrovox/varrovox/server/internal/watch"
 	"github.com/varrovox/varrovox/server/internal/worker"
 )
@@ -39,14 +42,49 @@ func isLoopbackAddr(addr string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
+func runHealthcheck(addr string) int {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || port == "" {
+		port = "8080"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	url := "http://" + net.JoinHostPort(host, port) + "/api/health"
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck failed (%s): %v\n", url, err)
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthcheck failed (%s): HTTP %d\n", url, resp.StatusCode)
+		return 1
+	}
+	return 0
+}
+
 func main() {
 	cfg := config.Load()
+	var showVersion bool
+	var healthcheck bool
+	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
+	flag.BoolVar(&healthcheck, "healthcheck", false, "Probe local /api/health endpoint and exit")
 	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address")
 	flag.StringVar(&cfg.BooksDir, "books", cfg.BooksDir, "Books directory")
 	flag.StringVar(&cfg.LexiconsDir, "lexicons", cfg.LexiconsDir, "Shared lexicons directory")
 	flag.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database path")
 	flag.StringVar(&cfg.WatchDir, "watch", cfg.WatchDir, "Optional inbound EPUB watch folder")
 	flag.Parse()
+
+	if showVersion {
+		fmt.Printf("varrovox-server %s\n", version.Version)
+		return
+	}
+	if healthcheck {
+		os.Exit(runHealthcheck(cfg.Addr))
+	}
 
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("invalid configuration: %v", err)

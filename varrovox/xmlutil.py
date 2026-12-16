@@ -172,6 +172,9 @@ def read_epub_package(
     budget: list[int] | None = None,
 ) -> tuple[str, str, etree._Element, str, dict[str, dict], list[str], list[str]]:
     """Parse `META-INF/container.xml` and the OPF package using a hardened XML parser."""
+    infos = zf.infolist()
+    if len(infos) > MAX_ZIP_ENTRIES:
+        raise ValueError(f"EPUB exceeds maximum entry count ({len(infos)} > {MAX_ZIP_ENTRIES})")
     parser = safe_xml_parser()
     container = etree.fromstring(
         safe_zip_read(zf, "META-INF/container.xml", max_bytes=1024 * 1024, budget=budget),

@@ -40,7 +40,7 @@ Or individually:
 Please read [AGENTS.md](AGENTS.md) before changing sensitive areas. Key invariants that must not be broken:
 1. **CSP is the EPUB script barrier:** `script-src` in `server/internal/api/server.go` must stay `'self'` (no `'unsafe-inline'`, `blob:`, or `data:`), and `web/index.html` must never contain inline `<script>` tags.
 2. **Untrusted EPUB & media inputs:** Keep path-containment checks (`inside_container`, `fsutil.ValidateSlug`, `EvalSymlinks`), Pillow/magic-byte raster cover validation, ZIP decompression caps, and FFmpeg `-protocol_whitelist file`.
-3. **Service Worker pass-through:** `web/public/sw.js` must pass `/api/*`, `/worker/*`, `/opds/*`, `/kosync/*`, `/kobo/*`, and non-GET requests straight through untouched.
+3. **Service Worker pass-through:** `web/public/sw.js` must pass `/api/*`, `/worker/*`, `/opds/*`, `/kosync/*`, `/kobo/*`, `/cdn-cgi/*`, and non-GET requests straight through untouched.
 4. **Intel Arc Small BAR driver pin:** Do not unpin `libze-intel-gpu1` / `intel-opencl-icd` in `Dockerfile` (`local-worker-xpu`) without testing `torch.xpu.is_available()` on a 256 MB Small-BAR host.
 5. **DRM-free & copyright hygiene:** Never include DRM-removal instructions/tools or copyrighted book excerpts in tests, lexicons, or docs (use original sentences or public-domain classics).
 

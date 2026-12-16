@@ -1,4 +1,6 @@
 PYTHON ?= .venv/bin/python
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+GO_LDFLAGS ?= -X github.com/varrovox/varrovox/server/internal/version.Version=$(VERSION)
 
 .PHONY: help build build-web build-server build-cli install-cli run dev-server dev-web test test-web test-go test-py test-py-e2e build-site deploy-site clean
 
@@ -25,11 +27,11 @@ build-server:
 		exit 1; \
 	fi
 	mkdir -p bin
-	cd server && go build -o ../bin/varrovox-server ./cmd/varrovox-server
+	cd server && go build -ldflags="$(GO_LDFLAGS)" -o ../bin/varrovox-server ./cmd/varrovox-server
 
 build-cli:
 	mkdir -p bin
-	cd server && go build -o ../bin/vv ./cmd/vv
+	cd server && go build -ldflags="$(GO_LDFLAGS)" -o ../bin/vv ./cmd/vv
 
 install-cli: build-cli
 	mkdir -p $(HOME)/.local/bin
@@ -78,10 +80,11 @@ build-site:
 	mkdir -p .cloudflare/output/v1/workers/default/bundle
 	cp -R site .cloudflare/output/v1/workers/default/assets
 	cp site-worker.mjs .cloudflare/output/v1/workers/default/bundle/index.mjs
-	node -e 'import fs from "node:fs"; import cfg from "./cloudflare.config.ts"; const w = cfg.worker; fs.writeFileSync(".cloudflare/output/v1/config.json", JSON.stringify({ producer: { name: w.name, version: "1.0.0" }, buildContext: { isPreview: false } }) + "\n"); const out = { name: w.name, compatibilityDate: w.compatibilityDate, env: w.env, assets: w.assets, domains: w.domains, manifest: { type: "complete", mainModule: "index.mjs", modules: { "index.mjs": { type: "esm" } } } }; fs.writeFileSync(".cloudflare/output/v1/workers/default/worker.config.json", JSON.stringify(out) + "\n");'
+	node -e 'import fs from "node:fs"; import cfg from "./cloudflare.config.ts"; const w = cfg.worker; fs.writeFileSync(".cloudflare/output/v1/config.json", JSON.stringify({ producer: { name: w.name, version: "1.0.0" }, buildContext: { isPreview: false } }) + "\n"); const out = { name: w.name, compatibilityDate: w.compatibilityDate, env: w.env, assets: w.assets, domains: w.domains, ...(w.observability ? { observability: w.observability } : {}), manifest: { type: "complete", mainModule: "index.mjs", modules: { "index.mjs": { type: "esm" } } } }; fs.writeFileSync(".cloudflare/output/v1/workers/default/worker.config.json", JSON.stringify(out) + "\n");'
 
 deploy-site: build-site
 	cf deploy --prebuilt
 
 clean:
-	rm -rf bin/ server/internal/api/dist/assets/
+	rm -rf bin/
+	find server/internal/api/dist -mindepth 1 ! -name .gitkeep -exec rm -rf {} +

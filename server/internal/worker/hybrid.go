@@ -87,7 +87,7 @@ func pickLocalAssistIndex(queue []int, sizes map[int]int64, remoteSlots int) int
 		}
 		totalBytes += sz
 	}
-	// Remote worker (e.g. Apple M4 Pro ~30x RT) is typically ~5-6x faster than local fallback (~5.6x RT).
+	// Remote worker (e.g. Apple M4 Pro ~65x RT) is typically much faster than local fallback (~5-6x RT).
 	divisor := int64(6 * max(remoteSlots, 1))
 	maxLocalBytes := totalBytes / divisor
 	if maxLocalBytes <= 0 {

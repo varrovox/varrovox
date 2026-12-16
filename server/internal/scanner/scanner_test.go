@@ -329,6 +329,10 @@ func TestScanAudiobookHeuristicsAndProvenanceLoopFilter(t *testing.T) {
 	if sum.PublishedSkipped != 1 {
 		t.Fatalf("PublishedSkipped = %d, want 1", sum.PublishedSkipped)
 	}
+	// Non-publish root must NOT auto-reassociate published_exports from an untrusted M4B tag.
+	if pub, _ := database.GetPublishedExport("existing-tts-book", "m4b"); pub != nil {
+		t.Fatalf("non-publish root must not hijack published_exports: %+v", pub)
+	}
 
 	// Verify multi-disc collapse produced 2 tracks on 1 book
 	pirateTracks, _ := database.ListBookAudioTracks("how-to-be-a-pirate")

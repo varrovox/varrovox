@@ -52,6 +52,7 @@ const (
 )
 
 func (s *Server) authOPDS(w http.ResponseWriter, r *http.Request) (auth.User, string, bool) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	token := strings.TrimSpace(r.PathValue("token"))
 	if token == "" {
 		_, pass, ok := r.BasicAuth()

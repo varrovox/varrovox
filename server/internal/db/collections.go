@@ -68,8 +68,27 @@ func (d *DB) GetCollectionBySlug(slug string) (*CollectionRow, error) {
 	return c, err
 }
 
+func (d *DB) CountPrivateCollectionsForUser(userID string) (int, error) {
+	userID = normUserID(userID)
+	var n int
+	err := d.sql.QueryRow(`SELECT COUNT(*) FROM collections WHERE owner_user_id = ?`, userID).Scan(&n)
+	return n, err
+}
+
+func privateCollectionSlugBase(name, id string) string {
+	base := textnorm.OrgSlug(name)
+	suffix := strings.TrimPrefix(id, "col-")
+	if len(suffix) > 6 {
+		suffix = suffix[:6]
+	}
+	if suffix != "" {
+		return base + "-" + suffix
+	}
+	return base
+}
+
 func (d *DB) CreateCollection(name, description, kind string, collapseOnShelf bool, ownerUserID string, autoCreated bool) (*CollectionRow, error) {
-	name = textnorm.CleanWhitespace(name)
+	name = textnorm.TruncateRunes(textnorm.CleanWhitespace(name), 200)
 	if name == "" {
 		return nil, fmt.Errorf("collection name is required")
 	}
@@ -84,9 +103,16 @@ func (d *DB) CreateCollection(name, description, kind string, collapseOnShelf bo
 	defer tx.Rollback()
 
 	now := nowUTC()
+	colID := "col-" + uuid.NewString()[:12]
+	slugBase := textnorm.OrgSlug(name)
+	if ownerUserID != "" {
+		// Append an opaque suffix on private collections so slug allocation never acts as a
+		// cross-user existence oracle for another user's private collection name.
+		slugBase = privateCollectionSlugBase(name, colID)
+	}
 	c := CollectionRow{
-		ID:              "col-" + uuid.NewString()[:12],
-		Slug:            allocUniqueSlugTx(tx, "collections", textnorm.OrgSlug(name), ""),
+		ID:              colID,
+		Slug:            allocUniqueSlugTx(tx, "collections", slugBase, ""),
 		Name:            name,
 		SortName:        textnorm.SeriesSortName(name),
 		Description:     textnorm.TruncateRunes(strings.TrimSpace(description), 4000),
@@ -136,14 +162,25 @@ func (d *DB) UpdateCollection(slug string, name, description, kind, coverPath *s
 		return nil, err
 	}
 
+	if ownerUserID != nil {
+		if *ownerUserID == "" {
+			cur.OwnerUserID = ""
+		} else {
+			cur.OwnerUserID = normUserID(*ownerUserID)
+		}
+	}
 	if name != nil {
-		v := textnorm.CleanWhitespace(*name)
+		v := textnorm.TruncateRunes(textnorm.CleanWhitespace(*name), 200)
 		if v == "" {
 			return nil, fmt.Errorf("collection name cannot be empty")
 		}
 		cur.Name = v
 		cur.SortName = textnorm.SeriesSortName(v)
-		cur.Slug = allocUniqueSlugTx(tx, "collections", textnorm.OrgSlug(v), cur.ID)
+		slugBase := textnorm.OrgSlug(v)
+		if cur.OwnerUserID != "" {
+			slugBase = privateCollectionSlugBase(v, cur.ID)
+		}
+		cur.Slug = allocUniqueSlugTx(tx, "collections", slugBase, cur.ID)
 	}
 	if description != nil {
 		cur.Description = textnorm.TruncateRunes(strings.TrimSpace(*description), 4000)
@@ -156,13 +193,6 @@ func (d *DB) UpdateCollection(slug string, name, description, kind, coverPath *s
 	}
 	if collapseOnShelf != nil {
 		cur.CollapseOnShelf = *collapseOnShelf
-	}
-	if ownerUserID != nil {
-		if *ownerUserID == "" {
-			cur.OwnerUserID = ""
-		} else {
-			cur.OwnerUserID = normUserID(*ownerUserID)
-		}
 	}
 	cur.AutoCreated = false
 	cur.UpdatedAt = nowUTC()
@@ -273,6 +303,33 @@ func (d *DB) ListAllCollectionItems() ([]CollectionItemRow, error) {
 		FROM collection_items
 		ORDER BY collection_id ASC, position ASC, added_at ASC
 	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CollectionItemRow{}
+	for rows.Next() {
+		var it CollectionItemRow
+		if err := rows.Scan(&it.CollectionID, &it.ItemType, &it.ItemID, &it.Position, &it.AddedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (d *DB) ListCollectionItemsForUser(userID string) ([]CollectionItemRow, error) {
+	userID = normUserID(userID)
+	rows, err := d.sql.Query(`
+		SELECT ci.collection_id, ci.item_type, ci.item_id, ci.position, ci.added_at
+		FROM collection_items ci
+		INNER JOIN collections c ON c.id = ci.collection_id
+		WHERE c.owner_user_id = '' OR c.owner_user_id = ?
+		ORDER BY ci.collection_id ASC, ci.position ASC, ci.added_at ASC
+	`, userID)
 	if err != nil {
 		return nil, err
 	}

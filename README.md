@@ -23,7 +23,7 @@ Varrovox unifies DRM-free ebooks, human-narrated audiobooks, and locally synthes
 - **Drop-In External Libraries (Zero Copy):** Mount existing **Plex**, **Audiobookshelf**, or **Calibre** media folders read-only (`:ro`) for fast in-place indexing, zero-copy HTTP Range 206 streaming, automatic cross-library ebook↔audiobook matching, and safe opt-in provenance-tagged `.m4b` publishing.
 - **Human Audiobook Forced Alignment:** Pair existing DRM-free audiobooks (`.m4b`, `.m4a`, `.mp3`, `.opus`, `.flac`) with matching EPUBs via streaming CTC forced alignment—producing the exact same sentence-level `alignment.json` contract used by TTS books.
 - **Kokoro-82M Synthesis & Narration Studio:** Fast local TTS with `pred_dur` synthesis-time alignment (auto-selecting Apple Silicon **MLX** ~65× RT → **CUDA** → **Intel Arc XPU** → **MPS** → **CPU**), deterministic G2P pre-flight scanning, shared & per-book TOML lexicons, local non-LLM Auto-Prep (WikiPron + Wikipedia/Wiktionary IPA + ModernBERT heteronym disambiguation + optional neural G2P), and optional BYO-key LLM Auto-Prep.
-- **Multi-Format & Public-Domain Ingest:** Upload `.epub`, `.azw3`, `.mobi`, `.fb2`, `.docx`, `.md`, `.txt`, `.html`, `.rtf`, or layout-aware `.pdf` (converted to EPUB3), auto-import via watch folder, or 1-click import from **Project Gutenberg**.
+- **Multi-Format & Public-Domain Ingest:** Upload `.epub`, `.azw3`, `.kf8`, `.mobi`, `.fb2`, `.docx`, `.md`, `.txt`, `.html`, `.rtf`, or layout-aware `.pdf` (converted to EPUB3), auto-import via watch folder, or 1-click import from **Project Gutenberg**.
 - **Eject Anywhere & E-Reader Sync:** Original files stay immutable and book state lives in plain files on disk. Export standard `.m4b`, per-chapter `.mp3`, or **Readaloud EPUB3 (Media Overlays / SMIL)** for Thorium and Storyteller; built-in **OPDS**, **KOReader KoSync**, and **selective Kobo Sync**.
 - **Family Multi-User & Automation:** Cloudflare Access RS256 JWT or reverse-proxy header auth, admin vs. reader roles, private per-user progress/annotations, tag-based access shelves (`kids`, `family`), household book requests, and the **`vv` control CLI** backed by scoped Personal API Tokens (`vv_...`).
 
@@ -39,8 +39,10 @@ docker compose up --build
 ```
 
 - **Default (`local-worker`):** All-in-one Go server + on-demand Python Kokoro/alignment worker (CPU). The Python worker spawns on demand, stays warm across Studio previews (~200 ms), and auto-exits after `VARROVOX_WORKER_IDLE` (default `5m`).
+- **Prebuilt GHCR images:** To pull published multi-arch images (`ghcr.io/varrovox/varrovox:latest`, `:lean`, or `:xpu`) instead of building locally, uncomment `image:` and comment out `build:` in [docker-compose.yml](docker-compose.yml), then run `docker compose up -d`.
 - **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build varrovox-lean` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, and e-reader sync on already-prepared libraries—pass the `varrovox-lean` service name so Compose doesn't also launch `varrovox` on port 8080, and use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging, optionally paired with a remote `varrovox agent` for faster chapter rendering).
-- **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` and pass both `/dev/dri:/dev/dri` and the host's `render`/`video` group IDs so the non-root container user can open `/dev/dri/renderD128` (e.g., `--device /dev/dri:/dev/dri --group-add $(stat -c '%g' /dev/dri/renderD128) --group-add $(stat -c '%g' /dev/dri/card0)` or `group_add:` in Compose; includes Small-BAR-safe Intel Level Zero driver pins).
+- **Intel Arc GPU (`local-worker-xpu`):** Build [Dockerfile](Dockerfile) target `local-worker-xpu` (or pull `ghcr.io/varrovox/varrovox:xpu`) and pass both `/dev/dri:/dev/dri` and the host's `render`/`video` group IDs so the non-root container user can open `/dev/dri/renderD128` (e.g., `--device /dev/dri:/dev/dri --group-add $(stat -c '%g' /dev/dri/renderD128) --group-add $(stat -c '%g' /dev/dri/card0)` or `group_add:` in Compose; includes Small-BAR-safe Intel Level Zero driver pins).
+- **NVIDIA CUDA / Apple Silicon:** The default Docker image is CPU-only; for CUDA or Apple Silicon MLX acceleration, run from source (`.venv`) or attach a remote `varrovox agent` running on the GPU/Mac host.
 
 To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio duplication, uncomment the external library volumes/vars in [docker-compose.yml](docker-compose.yml):
 
@@ -200,11 +202,11 @@ uv run varrovox build some-book --only 1,4 --readaloud       # quick partial ren
 ### Pronunciation Fixes
 
 - **Every occurrence:** Add an entry to `lexicons/<topic>.toml` (shared) or `books/<slug>/lexicon.toml`:
-  - `ipa = { b = "ˈnɪkləs", a = "ˈnɪkləs" }` (or `ipa = "..."`) — compiled automatically to Misaki phonemes with `restress()` and strict `KModel.vocab` validation.
+  - `ipa = { b = "mɪlˈtaɪədiːz", a = "mɪlˈtaɪədiːz" }` (or `ipa = "..."`) — compiled automatically to Misaki phonemes with `restress()` and strict `KModel.vocab` validation.
   - `ph = "..."` or `ph = { b = "...", a = "..." }` — direct Misaki phonemes.
   - `say = "..."` / `respell = "..."` — replacement text / human-readable respelling.
-  - Possessives (`Geiberger’s`, `Xerxes’`) are handled automatically.
-- **Single occurrence** (heteronyms like *read*, *wound*, or put-sense *putting*): inline override in `script/*.md`, e.g. `[read](/ɹˈiːd/)`. Inline overrides take precedence over lexicons.
+  - Possessives (`Miltiades’`, `Xerxes’`, `Herodotus’s`) are handled automatically.
+- **Single occurrence** (heteronyms like *read*, *wound*, or *lead*): inline override in `script/*.md`, e.g. `[read](/ɹˈiːd/)`. Inline overrides take precedence over lexicons.
 
 ---
 
@@ -230,6 +232,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for setup, cri
 
 Copyright (C) 2026 Varrovox contributors.
 
-Varrovox is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
+Varrovox is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`). See [LICENSE](LICENSE) for the full license text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party software, model, and container runtime notices.
 
-Built with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), [Misaki](https://github.com/hexgrad/misaki), [espeak-ng](https://github.com/espeak-ng/espeak-ng), [FFmpeg](https://ffmpeg.org), [PyTorch](https://pytorch.org), [Hugging Face Transformers](https://github.com/huggingface/transformers) (`wav2vec2-base-960h`, `ModernBERT-base-zeroshot-v2.0`), [foliate-js](https://github.com/johnfactotum/foliate-js), [Svelte 5](https://svelte.dev), and [modernc.org/sqlite](https://gitlab.com/cznic/sqlite). Local Auto-Prep and discovery optionally retrieve data from [WikiPron](https://github.com/CUNY-CL/wikipron), [ipa-dict](https://github.com/open-dict-data/ipa-dict), [Wikipedia](https://www.wikipedia.org) & [Wiktionary](https://www.wiktionary.org) ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), [Project Gutenberg](https://www.gutenberg.org), and [Open Library](https://openlibrary.org).
+Built with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), [Misaki](https://github.com/hexgrad/misaki), [espeak-ng](https://github.com/espeak-ng/espeak-ng), [FFmpeg](https://ffmpeg.org), [PyTorch](https://pytorch.org), [Hugging Face Transformers](https://github.com/huggingface/transformers) (`wav2vec2-base-960h`, `ModernBERT-base-zeroshot-v2.0`, optional [CharsiuG2P](https://huggingface.co/charsiu/g2p_multilingual_byT5_tiny_16_layers_100) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), [foliate-js](https://github.com/johnfactotum/foliate-js), [Svelte 5](https://svelte.dev), and [modernc.org/sqlite](https://gitlab.com/cznic/sqlite). Local Auto-Prep and discovery optionally retrieve data from [WikiPron](https://github.com/CUNY-CL/wikipron), [ipa-dict](https://github.com/open-dict-data/ipa-dict), [Wikipedia](https://www.wikipedia.org) & [Wiktionary](https://www.wiktionary.org) ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), [Project Gutenberg](https://www.gutenberg.org), and [Open Library](https://openlibrary.org).

@@ -103,41 +103,41 @@ def _decode_bytes(raw: bytes) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
-def parse_xhtml(raw: bytes) -> etree._Element:
-    """Parse EPUB HTML/XHTML into a well-formed lxml Element in XHTML namespace."""
-    text = _decode_bytes(raw)
-    text = LEADING_GARBAGE_BEFORE_XML.sub("", text)
-    text = ENTITY_RE.sub(_replace_html_entity, text)
-    # Strip DOCTYPE (including optional internal DTD subset `[...]`) so lxml doesn't try to load external DTDs
-    text_no_decl = re.sub(r"^\s*<\?xml[^?]*\?>\s*", "", text, flags=re.I)
-    text_no_dt = re.sub(r"<!DOCTYPE\s+[^[>]*(?:\[[^\]]*\])?\s*>\s*", "", text_no_decl, count=1, flags=re.I | re.S)
+_SVG_NS = "http://www.w3.org/2000/svg"
+_STRIP_TAGS = frozenset({
+    "script", "iframe", "frame", "frameset", "object", "embed", "applet",
+    "base", "form", "input", "button", "textarea", "select",
+    "set", "animate", "animatetransform", "animatemotion", "handler", "foreignobject",
+})
+_STRIP_ATTRS = frozenset({"srcset", "ping", "background", "action", "formaction"})
 
-    parser = safe_xml_parser(recover=False, remove_comments=False)
-    try:
-        root = etree.fromstring(text_no_dt.encode("utf-8"), parser=parser)
-    except etree.XMLSyntaxError:
-        # Malformed EPUB2 HTML fallback: parse with HTML parser and convert to XHTML tree
-        hdoc = lxml_html.fromstring(text_no_dt)
-        root = _html_to_xhtml(hdoc)
 
-    # Ensure root and unnamespaced HTML descendants are in XHTML_NS
-    if isinstance(root.tag, str) and not root.tag.startswith("{"):
-        _apply_xhtml_ns(root)
+def _empty_xhtml_root() -> etree._Element:
+    safe_root = etree.Element(f"{{{XHTML_NS}}}html", nsmap={None: XHTML_NS})
+    etree.SubElement(safe_root, f"{{{XHTML_NS}}}body")
+    return safe_root
 
-    # Defense-in-depth: strip active/form/framing/SVG-SMIL elements, inline event handlers,
-    # and non-allowlisted URI schemes from untrusted EPUB XHTML (alongside strict CSP).
+
+def _sanitize_relative_only_uri(raw_val: str) -> str:
+    """Allow only fragment or container-relative URIs (no external http(s)://, mailto:, data:, or javascript:)."""
+    from .xmlutil import clean_xml_text
+
+    val = clean_xml_text(raw_val).strip()
+    if not val:
+        return ""
+    compact = re.sub(r"[\x00-\x20]+", "", val).lower()
+    if not compact:
+        return ""
+    if compact.startswith("#"):
+        return val
+    first_sep = min((i for i in (compact.find("/"), compact.find("?"), compact.find("#")) if i >= 0), default=len(compact))
+    if ":" not in compact[:first_sep] and not compact.startswith(("//", "\\")):
+        return val
+    return ""
+
+
+def _sanitize_xml_tree(root: etree._Element, *, allow_external_links: bool) -> etree._Element:
     from .epub_build import sanitize_uri
-
-    _STRIP_TAGS = {
-        "script", "iframe", "frame", "frameset", "object", "embed", "applet",
-        "base", "form", "input", "button", "textarea", "select",
-        "set", "animate", "animatetransform", "animatemotion", "handler", "foreignobject",
-    }
-    _STRIP_ATTRS = {"srcset", "ping", "background", "action", "formaction"}
-    if localname(root) in _STRIP_TAGS:
-        safe_root = etree.Element(f"{{{XHTML_NS}}}html", nsmap={None: XHTML_NS})
-        etree.SubElement(safe_root, f"{{{XHTML_NS}}}body")
-        return safe_root
 
     to_remove = []
     for n in root.iter():
@@ -161,13 +161,20 @@ def parse_xhtml(raw: bytes) -> etree._Element:
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
+        el_tag = localname(el)
         for attr_name in list(el.attrib):
             attr_local = attr_name.rsplit("}", 1)[-1].lower()
             if attr_local.startswith("on") or attr_local in _STRIP_ATTRS:
                 del el.attrib[attr_name]
                 continue
             if attr_local == "href":
-                safe = sanitize_uri("href", el.attrib.get(attr_name) or "")
+                raw_href = el.attrib.get(attr_name) or ""
+                if allow_external_links and el_tag in ("a", "area"):
+                    safe = sanitize_uri("href", raw_href)
+                elif el_tag in ("image", "feimage"):
+                    safe = sanitize_uri("src", raw_href)
+                else:
+                    safe = _sanitize_relative_only_uri(raw_href)
                 if safe:
                     el.attrib[attr_name] = safe
                 else:
@@ -181,27 +188,96 @@ def parse_xhtml(raw: bytes) -> etree._Element:
     return root
 
 
+def sanitize_svg(raw: bytes) -> bytes:
+    """Parse and sanitize an SVG asset while preserving the SVG namespace."""
+    from .xmlutil import clean_xml_text
+
+    text = clean_xml_text(_decode_bytes(raw))
+    text = LEADING_GARBAGE_BEFORE_XML.sub("", text)
+    text_no_decl = re.sub(r"^\s*<\?xml[^?]*\?>\s*", "", text, flags=re.I)
+    text_no_dt = re.sub(r"<!DOCTYPE\s+[^[>]*(?:\[[^\]]*\])?\s*>\s*", "", text_no_decl, count=1, flags=re.I | re.S).strip()
+    if not text_no_dt:
+        raise ValueError("empty SVG document")
+    parser = safe_xml_parser(recover=False, remove_comments=False)
+    root = etree.fromstring(text_no_dt.encode("utf-8"), parser=parser)
+    if localname(root) != "svg":
+        raise ValueError(f"unexpected SVG root tag: {root.tag!r}")
+    if isinstance(root.tag, str) and not root.tag.startswith("{"):
+        for n in root.iter():
+            if isinstance(n.tag, str) and not n.tag.startswith("{"):
+                n.tag = f"{{{_SVG_NS}}}{n.tag}"
+    _sanitize_xml_tree(root, allow_external_links=False)
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8")
+
+
+def parse_xhtml(raw: bytes) -> etree._Element:
+    """Parse EPUB HTML/XHTML into a well-formed lxml Element in XHTML namespace."""
+    from .xmlutil import clean_xml_text
+
+    text = clean_xml_text(_decode_bytes(raw))
+    text = LEADING_GARBAGE_BEFORE_XML.sub("", text)
+    text = ENTITY_RE.sub(_replace_html_entity, text)
+    # Strip DOCTYPE (including optional internal DTD subset `[...]`) so lxml doesn't try to load external DTDs
+    text_no_decl = re.sub(r"^\s*<\?xml[^?]*\?>\s*", "", text, flags=re.I)
+    text_no_dt = re.sub(r"<!DOCTYPE\s+[^[>]*(?:\[[^\]]*\])?\s*>\s*", "", text_no_decl, count=1, flags=re.I | re.S)
+    if not text_no_dt.strip():
+        return _empty_xhtml_root()
+
+    parser = safe_xml_parser(recover=False, remove_comments=False)
+    try:
+        root = etree.fromstring(text_no_dt.encode("utf-8"), parser=parser)
+    except (etree.XMLSyntaxError, etree.ParserError):
+        # Malformed EPUB2 HTML fallback: parse with HTML parser and convert to XHTML tree
+        try:
+            hdoc = lxml_html.fromstring(text_no_dt)
+        except (etree.ParserError, etree.XMLSyntaxError, ValueError):
+            return _empty_xhtml_root()
+        root = _html_to_xhtml(hdoc)
+
+    # Ensure root and unnamespaced HTML descendants are in XHTML_NS
+    if isinstance(root.tag, str) and not root.tag.startswith("{"):
+        _apply_xhtml_ns(root)
+
+    if localname(root) in _STRIP_TAGS:
+        return _empty_xhtml_root()
+
+    return _sanitize_xml_tree(root, allow_external_links=True)
+
+
 def _html_to_xhtml(node: etree._Element) -> etree._Element:
+    from .xmlutil import clean_xml_text
+
     nsmap = {None: XHTML_NS}
     def convert(el: etree._Element, is_root: bool = False) -> etree._Element:
         if not isinstance(el.tag, str):
             return copy.deepcopy(el)
-        tag = el.tag.rsplit("}", 1)[-1].lower()
+        tag = clean_xml_text(el.tag.rsplit("}", 1)[-1].lower())
+        if not tag or not re.match(r"^[a-z_][a-z0-9_.-]*$", tag):
+            tag = "span"
         new_el = etree.Element(f"{{{XHTML_NS}}}{tag}", nsmap=nsmap if is_root else None)
         for k, v in el.attrib.items():
             if not isinstance(k, str) or k == "xmlns" or k.startswith("xmlns:"):
                 continue
+            clean_v = clean_xml_text(str(v))
             if ":" in k and not k.startswith("{"):
                 if k.startswith("epub:"):
-                    new_el.set(f"{{{EPUB_NS}}}{k[5:]}", v)
+                    attr_name = clean_xml_text(k[5:])
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", attr_name):
+                        new_el.set(f"{{{EPUB_NS}}}{attr_name}", clean_v)
                 elif k.startswith("xml:"):
-                    new_el.set(f"{{http://www.w3.org/XML/1998/namespace}}{k[4:]}", v)
+                    attr_name = clean_xml_text(k[4:])
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", attr_name):
+                        new_el.set(f"{{http://www.w3.org/XML/1998/namespace}}{attr_name}", clean_v)
                 continue
-            new_el.set(k, v)
-        new_el.text = el.text
+            clean_k = clean_xml_text(k)
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", clean_k):
+                new_el.set(clean_k, clean_v)
+        if el.text is not None:
+            new_el.text = clean_xml_text(el.text)
         for child in el:
             c = convert(child)
-            c.tail = child.tail
+            if child.tail is not None:
+                c.tail = clean_xml_text(child.tail)
             new_el.append(c)
         return new_el
 

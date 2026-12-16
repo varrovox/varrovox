@@ -408,3 +408,13 @@ export async function idbPutMetaCache(key: MetaCacheEntry['key'], value: ServerM
   tx.objectStore('meta_cache').put(entry);
   await txDone(tx);
 }
+
+export async function idbClearCurrentUserDatabase(): Promise<void> {
+  const db = await openDB();
+  const tx = db.transaction(['books', 'blobs', 'sync_queue', 'meta_cache'], 'readwrite');
+  tx.objectStore('books').clear();
+  tx.objectStore('blobs').clear();
+  tx.objectStore('sync_queue').clear();
+  tx.objectStore('meta_cache').clear();
+  await txDone(tx);
+}

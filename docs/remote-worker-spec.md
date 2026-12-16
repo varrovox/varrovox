@@ -36,7 +36,7 @@ Existing codebase seams that make this clean and small:
 ### Out of Scope for v1 (Enabled Cleanly by This Design)
 - Remote `align` / `prep` delegation (can reuse the exact same lease protocol later).
 - Additional TTS engines — enabled cleanly via the `capabilities` field and routing policy when added.
-- Ephemeral cloud GPU worker orchestration — any GPU container can simply run `varrovox agent --url ... --token ...`.
+- Ephemeral cloud GPU worker orchestration — any GPU container can simply run `VARROVOX_WORKER_TOKEN=... varrovox agent --url ...` (or `--token-file`).
 
 ---
 
@@ -192,7 +192,7 @@ Immediately releases the lease and unblocks `HybridWorker.Render` to fall back t
 
 ### Python Agent (`varrovox/`)
 - `varrovox/agent.py`: Pull-worker loop using stdlib `urllib` (with cross-origin redirect blocking), safe tar unpack, `ModelPool` + `render_chapter()` + `encode_pcm_to_m4a()`, progress heartbeat thread with cancel check, `caffeinate -i` context manager on macOS, `--ac-only` power check, idle model unload.
-- `varrovox/cli.py`: Add `varrovox agent --url <URL> --token <TOKEN> [--name ...] [--ac-only] [--idle-timeout 300]`.
+- `varrovox/cli.py`: Add `varrovox agent --url <URL> [--token-file <PATH> | env VARROVOX_WORKER_TOKEN] [--name ...] [--ac-only] [--idle-timeout 300]`.
 - `tests/test_agent.py`: Unit tests for safe tar extraction (tar-slip rejection), heartbeat/cancel handling, AC power parsing, and mock end-to-end claim → render → upload flow.
 - `contrib/com.varrovox.agent.plist`: macOS `launchd` user-agent template.
 
@@ -208,4 +208,4 @@ Follow `AGENTS.md` build & test commands:
 2. `.venv/bin/python -m unittest tests.test_agent tests.test_roman tests.test_milestone1.TestPhonemesAndLexicon tests.test_milestone1.TestSegmentation tests.test_milestone1.TestScriptParsingAndLegacyCompat tests.test_milestone1.TestUntrustedEpubPaths -v`
 3. `cd server && go test -race ./...` (including `hardening_test.go` and `remote_test.go` / `worker_remote_test.go`)
 4. `make build`
-5. **Live end-to-end smoke test:** Start `varrovox-server` locally with `VARROVOX_WORKER_TOKEN=devtoken`, run `varrovox agent --url http://127.0.0.1:8080 --token devtoken`, trigger a 1-chapter render via Web UI, verify live SSE progress + M4A + `alignment.json` + playback + `varrovox package <slug>`, then kill the agent mid-chapter and verify automatic fallback to `LocalWorker`.
+5. **Live end-to-end smoke test:** Start `varrovox-server` locally with `VARROVOX_WORKER_TOKEN=devtoken`, run `VARROVOX_WORKER_TOKEN=devtoken varrovox agent --url http://127.0.0.1:8080`, trigger a 1-chapter render via Web UI, verify live SSE progress + M4A + `alignment.json` + playback + `varrovox package <slug>`, then kill the agent mid-chapter and verify automatic fallback to `LocalWorker`.

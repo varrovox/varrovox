@@ -28,6 +28,7 @@ const (
 )
 
 var uploadSessionIDRe = regexp.MustCompile(`^sess-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var claimedSessionDirRe = regexp.MustCompile(`^claimed-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func uploadSessionLastMod(dir string) time.Time {
 	var newest time.Time
@@ -56,7 +57,7 @@ func pruneStaleUploadSessions(uploadsRoot string, maxAge time.Duration) int {
 	cutoff := time.Now().Add(-maxAge)
 	active := 0
 	for _, e := range entries {
-		if !e.IsDir() || !uploadSessionIDRe.MatchString(e.Name()) {
+		if !e.IsDir() || (!uploadSessionIDRe.MatchString(e.Name()) && !claimedSessionDirRe.MatchString(e.Name())) {
 			continue
 		}
 		dir := filepath.Join(uploadsRoot, e.Name())
@@ -65,7 +66,9 @@ func pruneStaleUploadSessions(uploadsRoot string, maxAge time.Duration) int {
 			_ = os.RemoveAll(dir)
 			continue
 		}
-		active++
+		if uploadSessionIDRe.MatchString(e.Name()) {
+			active++
+		}
 	}
 	return active
 }
@@ -173,6 +176,38 @@ func (s *Server) uploadSessionLock(id string) *sync.Mutex {
 	return mu
 }
 
+func (s *Server) deleteUploadSessionLock(id string) {
+	s.uploadMu.Lock()
+	delete(s.uploadLocks, id)
+	s.uploadMu.Unlock()
+}
+
+// claimUploadSession atomically transfers an upload session directory to a unique claimed-* path
+// so concurrent finalization calls cannot enqueue duplicate jobs racing on cleanup_dir.
+func (s *Server) claimUploadSession(id string) (string, error) {
+	dir, err := s.uploadSessionDir(id)
+	if err != nil {
+		return "", err
+	}
+	if st, sErr := os.Stat(dir); sErr != nil || !st.IsDir() {
+		return "", os.ErrNotExist
+	}
+	sessMu := s.uploadSessionLock(id)
+	sessMu.Lock()
+	defer func() {
+		sessMu.Unlock()
+		s.deleteUploadSessionLock(id)
+	}()
+	if st, sErr := os.Stat(dir); sErr != nil || !st.IsDir() {
+		return "", os.ErrNotExist
+	}
+	claimedDir := filepath.Join(filepath.Dir(dir), "claimed-"+strings.TrimPrefix(id, "sess-"))
+	if err := os.Rename(dir, claimedDir); err != nil {
+		return "", err
+	}
+	return claimedDir, nil
+}
+
 func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -181,6 +216,11 @@ func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	dir, err := s.uploadSessionDir(id)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	// Check existence before allocating a per-session lock entry so probes cannot grow uploadLocks.
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("upload session not found"))
 		return
 	}
 
@@ -347,18 +387,29 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+		if existing, err := s.DB.GetBook(req.Slug); err == nil && existing != nil && existing.Origin == "external" {
+			writeErr(w, http.StatusConflict, fmt.Errorf("slug %q belongs to an external library book; choose another slug", req.Slug))
+			return
+		}
 	}
-	dir, err := s.uploadSessionDir(strings.TrimSpace(req.UploadID))
-	if err != nil {
+	uploadID := strings.TrimSpace(req.UploadID)
+	if _, err := s.uploadSessionDir(uploadID); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	epubs, audios, err := scanUploadSession(dir)
+	dir, err := s.claimUploadSession(uploadID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("upload session not found"))
 		return
 	}
+	epubs, audios, err := scanUploadSession(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		writeErr(w, http.StatusNotFound, fmt.Errorf("upload session not found"))
+		return
+	}
 	if len(epubs) == 0 && len(audios) == 0 {
+		_ = os.RemoveAll(dir)
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("no supported EPUB or audio files found in upload session"))
 		return
 	}
@@ -378,6 +429,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		}
 		job, err := s.Jobs.Enqueue(req.Slug, model.JobKindAlign, params)
 		if err != nil {
+			_ = os.RemoveAll(dir)
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -400,6 +452,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		}
 		job, err := s.Jobs.Enqueue(req.Slug, model.JobKindImportAudio, params)
 		if err != nil {
+			_ = os.RemoveAll(dir)
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -418,6 +471,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.Jobs.Enqueue(req.Slug, model.JobKindExtract, params)
 	if err != nil {
+		_ = os.RemoveAll(dir)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -622,11 +676,22 @@ func (s *Server) enqueueAlignLocked(slug string, req alignRequest) (*db.JobRow, 
 		params["use_cache"] = *req.UseCache
 	}
 
-	if strings.TrimSpace(req.UploadID) != "" {
-		dir, err := s.uploadSessionDir(strings.TrimSpace(req.UploadID))
-		if err != nil {
+	var claimedDir string
+	defer func() {
+		if claimedDir != "" {
+			_ = os.RemoveAll(claimedDir)
+		}
+	}()
+
+	if uploadID := strings.TrimSpace(req.UploadID); uploadID != "" {
+		if _, err := s.uploadSessionDir(uploadID); err != nil {
 			return nil, http.StatusBadRequest, err
 		}
+		dir, err := s.claimUploadSession(uploadID)
+		if err != nil {
+			return nil, http.StatusNotFound, fmt.Errorf("upload session not found")
+		}
+		claimedDir = dir
 		epubs, audios, err := scanUploadSession(dir)
 		if err != nil {
 			return nil, http.StatusNotFound, fmt.Errorf("upload session not found")
@@ -712,6 +777,7 @@ func (s *Server) enqueueAlignLocked(slug string, req alignRequest) (*db.JobRow, 
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
+	claimedDir = ""
 	return job, http.StatusAccepted, nil
 }
 

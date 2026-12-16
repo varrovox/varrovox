@@ -801,4 +801,60 @@ func TestPreLaunchSecurityPass2(t *testing.T) {
 			t.Fatalf("%s: untrusted private IP spoofed X-Forwarded-Host: %s", target, rr.Body.String())
 		}
 	}
+
+	// 7. OPDS cover/download token-in-URL routes must also carry Cache-Control: private, no-store.
+	for _, opdsPath := range []string{
+		"/opds/" + tok + "/books/family-book/download",
+		"/opds/" + tok + "/books/family-book/cover",
+	} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest("GET", opdsPath, nil))
+		if cc := rr.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+			t.Fatalf("%s: expected Cache-Control no-store, got %q (code=%d)", opdsPath, cc, rr.Code)
+		}
+	}
+
+	// 8. Admin bulk organize cannot mutate another user's private collection.
+	bulkRec := doAs("admin@example.com", "POST", "/api/books/bulk",
+		`{"slugs":["family-book"],"action":"add_collection","collection_slug":"`+createdCol.Slug+`"}`)
+	if bulkRec.Code != http.StatusBadRequest && bulkRec.Code != http.StatusForbidden {
+		t.Fatalf("expected admin bulk add_collection on another user's private collection to fail, got %d %s", bulkRec.Code, bulkRec.Body.String())
+	}
+
+	// 9. Private collection slugs include an opaque suffix so identical names across users never reveal existence.
+	cRec2 := doAs("other@example.com", "POST", "/api/collections", `{"name":"Reader Private"}`)
+	if cRec2.Code != http.StatusCreated {
+		t.Fatalf("other user create same-named private collection: %d %s", cRec2.Code, cRec2.Body.String())
+	}
+	var createdCol2 db.CollectionRow
+	_ = json.Unmarshal(cRec2.Body.Bytes(), &createdCol2)
+	if createdCol2.Slug == "reader-private-2" || createdCol.Slug == "reader-private" {
+		t.Fatalf("expected opaque suffixed private collection slugs, got %q and %q", createdCol.Slug, createdCol2.Slug)
+	}
+
+	// 10. Kobo PUT state caps ReadingStates batch size (<= 100).
+	states := make([]string, 101)
+	for i := range states {
+		states[i] = `{"EntitlementId":"x","CurrentBookmark":{"ProgressPercent":10}}`
+	}
+	koboReq := httptest.NewRequest("PUT", "/kobo/"+tok+"/v1/library/family-book/state",
+		strings.NewReader(`{"ReadingStates":[`+strings.Join(states, ",")+`]}`))
+	koboRec := httptest.NewRecorder()
+	h.ServeHTTP(koboRec, koboReq)
+	if koboRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >100 Kobo ReadingStates, got %d %s", koboRec.Code, koboRec.Body.String())
+	}
+
+	// 11. Annotation fields are bounded in length.
+	longNote := strings.Repeat("a", 5000)
+	annRec := doAs("reader@example.com", "POST", "/api/books/family-book/annotations",
+		`{"kind":"highlight","sentence_id":"p001-s0001","quote_text":"`+longNote+`","note":"`+longNote+`"}`)
+	if annRec.Code != http.StatusCreated {
+		t.Fatalf("create bounded annotation: %d %s", annRec.Code, annRec.Body.String())
+	}
+	var savedAnn db.AnnotationRow
+	_ = json.Unmarshal(annRec.Body.Bytes(), &savedAnn)
+	if len(savedAnn.QuoteText) > 4000 || len(savedAnn.Note) > 4000 {
+		t.Fatalf("expected annotation fields truncated to <=4000, got quote=%d note=%d", len(savedAnn.QuoteText), len(savedAnn.Note))
+	}
 }

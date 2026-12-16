@@ -12,5 +12,9 @@ export default {
       runWorkerFirst: ["/assets/*.mp3"],
     },
     domains: ["varrovox.com"],
+    observability: {
+      enabled: true,
+      traces: { enabled: true },
+    },
   },
 };
