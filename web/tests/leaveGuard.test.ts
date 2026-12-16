@@ -134,17 +134,21 @@ describe('LeaveGuardController', () => {
       pushBackLayer,
       getLayerId: getCurrentBackLayerId,
     });
-    return { browser, guard };
+    let promptOpen = false;
+    guard.onPromptChange((open) => {
+      promptOpen = open;
+    });
+    return { browser, guard, isPromptOpen: () => promptOpen };
   }
 
   it('allows leaving immediately when clean and attaches no beforeunload or back layer', () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     let ran = false;
     guard.requestLeave(() => {
       ran = true;
     });
     assert.equal(ran, true);
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(getCurrentBackLayerId(), 0);
     assert.equal(browser.fireBeforeUnload().listenerCount, 0);
   });
@@ -171,7 +175,7 @@ describe('LeaveGuardController', () => {
   });
 
   it('guards in-app navigation: Keep editing keeps history and draft intact; Leave runs action in one step', async () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
     const sentinelId = getCurrentBackLayerId();
@@ -182,13 +186,13 @@ describe('LeaveGuardController', () => {
     guard.requestLeave(() => {
       navigated = true;
     });
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
     assert.equal(navigated, false);
 
     // Keep editing
     guard.cancelPrompt();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(navigated, false);
     assert.equal(guard.isDirty(), true);
     assert.equal(browser.getIndex(), beforeIdx);
@@ -198,12 +202,12 @@ describe('LeaveGuardController', () => {
     guard.requestLeave(() => {
       navigated = true;
     });
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
     guard.prepareConfirmLeave();
     guard.finishConfirmLeave();
     await browser.drain();
 
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(navigated, true);
     assert.equal(guard.isDirty(), false);
     assert.equal(getCurrentBackLayerId(), 0);
@@ -212,7 +216,7 @@ describe('LeaveGuardController', () => {
   });
 
   it('guards browser Back: Keep editing re-arms sentinel with unchanged history; Leave steps back once', async () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     const id = guard.createId('series');
     guard.setDirty(id, true);
     const lenWithSentinel = browser.entries.length;
@@ -220,13 +224,13 @@ describe('LeaveGuardController', () => {
     // Browser Back pops sentinel and opens prompt
     browser.fakeWindow.history.back();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo/manage');
 
     // Keep editing -> re-arms sentinel, still on manage page, history length unchanged
     guard.cancelPrompt();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(guard.isDirty(), true);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo/manage');
     assert.equal(browser.entries.length, lenWithSentinel);
@@ -235,11 +239,11 @@ describe('LeaveGuardController', () => {
     // Browser Back again -> open prompt -> press Browser Back ON prompt (acts as Keep editing)
     browser.fakeWindow.history.back();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
 
     browser.fakeWindow.history.back();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(guard.isDirty(), true);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo/manage');
     assert.ok(getCurrentBackLayerId() > 0);
@@ -247,26 +251,26 @@ describe('LeaveGuardController', () => {
     // Browser Back a third time -> Leave -> steps back to Entry 1 (/books/foo) in one step
     browser.fakeWindow.history.back();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
 
     guard.prepareConfirmLeave();
     guard.finishConfirmLeave();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(browser.getIndex(), 0);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo');
     assert.equal(getCurrentBackLayerId(), 0);
   });
 
   it('does not prompt when a draft goes clean and dirty again before the sentinel has popped', async () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
     guard.setDirty(id, false);
     guard.setDirty(id, true);
     await browser.drain();
 
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(guard.isDirty(), true);
     assert.ok(getCurrentBackLayerId() > 0);
     assert.equal(browser.getIndex(), 2);
@@ -274,19 +278,19 @@ describe('LeaveGuardController', () => {
   });
 
   it('closes the prompt when the draft is gone while it is open', async () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
     let ran = false;
     guard.requestLeave(() => {
       ran = true;
     });
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
 
     guard.unregister(id);
     await browser.drain();
 
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(ran, false);
     assert.equal(getCurrentBackLayerId(), 0);
     assert.equal(browser.getIndex(), 1);
@@ -294,7 +298,7 @@ describe('LeaveGuardController', () => {
   });
 
   it('closes only an open dialog on Back while keeping the dirty page guarded', async () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     const id = guard.createId('audio');
     guard.setDirty(id, true);
 
@@ -307,7 +311,7 @@ describe('LeaveGuardController', () => {
     browser.fakeWindow.history.back();
     await browser.drain();
     assert.equal(dialogOpen, false);
-    assert.equal(guard.isPromptOpen(), false);
+    assert.equal(isPromptOpen(), false);
     assert.equal(guard.isDirty(), true);
     assert.ok(getCurrentBackLayerId() > 0);
     releaseDialog();
@@ -315,11 +319,11 @@ describe('LeaveGuardController', () => {
     // Second Back triggers leave guard
     browser.fakeWindow.history.back();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
   });
 
   it('unwinds a stacked AudioChapters choosing layer cleanly when leaving on browser Back', async () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     let choosing = true;
     let releaseChoosing: (() => void) | null = pushBackLayer(() => {
       choosing = false;
@@ -335,7 +339,7 @@ describe('LeaveGuardController', () => {
     // Back pops leave sentinel -> opens prompt
     browser.fakeWindow.history.back();
     await browser.drain();
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
     assert.equal(choosing, true);
 
     // Confirm Leave -> discards choosing (orphans L_choose), skips it, lands on /books/foo
@@ -350,7 +354,7 @@ describe('LeaveGuardController', () => {
   });
 
   it('handles ManageSheet handoff to Leave prompt without self-closing', async () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
 
@@ -366,7 +370,7 @@ describe('LeaveGuardController', () => {
     releaseManage();
     await browser.drain();
 
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
     assert.equal(wentToShelf, false);
 
     // Confirm Leave -> skips orphaned ManageSheet + sentinel, lands on base entry and runs action
@@ -380,7 +384,7 @@ describe('LeaveGuardController', () => {
   });
 
   it('keeps guard armed when one of two drafts clears or a Save fails, and clears on delete exit', async () => {
-    const { browser, guard } = setup();
+    const { browser, guard, isPromptOpen } = setup();
     const audioId = guard.createId('audio');
     const chaptersId = guard.createId('chapters');
 
@@ -400,7 +404,7 @@ describe('LeaveGuardController', () => {
     guard.requestLeave(() => {
       left = true;
     });
-    assert.equal(guard.isPromptOpen(), true);
+    assert.equal(isPromptOpen(), true);
     guard.cancelPrompt();
     await browser.drain();
     assert.equal(left, false);

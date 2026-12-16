@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  HIGHLIGHT_LEAD_MS,
-  SEEK_PREROLL_MS,
   findSegmentAtTime,
   formatRemainingClock,
   parseRouteHash,
@@ -82,7 +80,7 @@ test('parseRouteHash parses shelf, organization, book, studio, read, and listen 
     file: '02-ch2.md',
     mode: 'player',
   });
-  assert.deepEqual(parseRouteHash('#/manage/library'), {
+  assert.deepEqual(parseRouteHash('#/unknown/path'), {
     name: 'shelf',
     tab: 'library',
   });
@@ -118,7 +116,6 @@ test('parseRouteHash handles malformed URI percent-encoding without throwing', (
 });
 
 test('seekStartMSForSeg applies preroll and clamps for very short preceding sentences', () => {
-  assert.equal(SEEK_PREROLL_MS, 180);
   const ch = makeChapter([0, 1000, 1150, 3000]);
 
   // First segment at 0 stays at 0
@@ -135,7 +132,6 @@ test('seekStartMSForSeg applies preroll and clamps for very short preceding sent
 });
 
 test('findSegmentAtTime matches linear scan across hint, sequential, backward, and 1000-segment seeks', () => {
-  assert.equal(HIGHLIGHT_LEAD_MS, 60);
   const starts: number[] = [];
   for (let i = 0; i < 1000; i++) {
     starts.push(500 + i * 1200);
@@ -155,8 +151,8 @@ test('findSegmentAtTime matches linear scan across hint, sequential, backward, a
     hint = hit.index;
   }
 
-  // Highlight lead shifts boundary earlier by HIGHLIGHT_LEAD_MS
-  const justBeforeNext = starts[10] - HIGHLIGHT_LEAD_MS;
+  // Highlight lead shifts boundary earlier by 60ms
+  const justBeforeNext = starts[10] - 60;
   assert.equal(findSegmentAtTime(ch, justBeforeNext, 9)?.index, 10);
   assert.equal(findSegmentAtTime(ch, justBeforeNext - 1, 9)?.index, 9);
 

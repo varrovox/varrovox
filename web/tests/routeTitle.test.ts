@@ -1,7 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  APP_TITLE,
   formatPageTitle,
   resolveKnownEntityTitle,
   routeEntityKey,
@@ -11,7 +10,7 @@ import { displayBookTitle } from '../src/lib/shelf.ts';
 
 describe('routeTitle helpers', () => {
   it('formats top-level shelf routes cleanly', () => {
-    assert.equal(formatPageTitle({ name: 'shelf', tab: 'library' }), APP_TITLE);
+    assert.equal(formatPageTitle({ name: 'shelf', tab: 'library' }), 'Varrovox');
     assert.equal(formatPageTitle({ name: 'shelf', tab: 'series' }), 'Series · Varrovox');
     assert.equal(formatPageTitle({ name: 'shelf', tab: 'authors' }), 'Authors · Varrovox');
     assert.equal(formatPageTitle({ name: 'shelf', tab: 'collections' }), 'Collections · Varrovox');

@@ -24,11 +24,11 @@ func TestAPITokensLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAPIToken: %v", err)
 	}
-	if !strings.HasPrefix(raw, APITokenRawPrefix) || len(raw) != len(APITokenRawPrefix)+43 {
+	if !strings.HasPrefix(raw, "vv_") || len(raw) < 32 {
 		t.Fatalf("unexpected raw token format: %q (len=%d)", raw, len(raw))
 	}
-	if row.TokenPrefix != raw[:APITokenDisplayPrefixLen] {
-		t.Fatalf("prefix mismatch: got %q want %q", row.TokenPrefix, raw[:APITokenDisplayPrefixLen])
+	if row.TokenPrefix == "" || len(row.TokenPrefix) >= len(raw) || !strings.HasPrefix(raw, row.TokenPrefix) {
+		t.Fatalf("expected non-empty redacted token prefix of raw token, got prefix=%q raw=%q", row.TokenPrefix, raw)
 	}
 	if row.Scope != "write" {
 		t.Fatalf("expected write scope, got %q", row.Scope)

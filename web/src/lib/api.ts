@@ -102,10 +102,6 @@ export function isAudioOnlyBook(b?: { has_epub?: boolean; is_legacy?: boolean; a
   return Boolean(b && b.has_epub === false && !b.is_legacy && b.audio_source === 'imported');
 }
 
-export function isFinishedBook(b?: { progress?: { finished_at?: string } | null } | null): boolean {
-  return Boolean(b?.progress?.finished_at);
-}
-
 export interface PauseConfig {
   heading: number;
   subheading: number;
@@ -412,7 +408,7 @@ export interface MetadataStats {
   missing_any: number;
 }
 
-export function bookCoverVersion(updatedAt?: string, coverPath?: string): string {
+function bookCoverVersion(updatedAt?: string, coverPath?: string): string {
   const updated = (updatedAt || '').trim();
   const norm = (coverPath || '').trim().replace(/\\/g, '/');
   const slashIdx = norm.lastIndexOf('/');

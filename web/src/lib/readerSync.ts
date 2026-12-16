@@ -5,8 +5,8 @@ import type { AlignmentChapter, AlignmentSegment } from './api';
 // decoders add ~80-120ms of seek ramp when jumping mid-playback.
 // Imported human audiobooks use exact CTC onset boundaries with shorter inter-sentence
 // pauses, so a tighter pre-roll avoids catching the trailing syllable of the prior sentence.
-export const SEEK_PREROLL_MS = 180;
-export const IMPORTED_SEEK_PREROLL_MS = 65;
+const SEEK_PREROLL_MS = 180;
+const IMPORTED_SEEK_PREROLL_MS = 65;
 export const HIGHLIGHT_LEAD_MS = 60;
 
 export type ShelfTab = 'library' | 'series' | 'authors' | 'collections';

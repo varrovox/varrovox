@@ -37,9 +37,6 @@ import {
   formatBulkProposalResult,
   formatLexiconReplacement,
   formatOccurrencesCount,
-  isBackmatterChapter,
-  isUrlToken,
-  lookupProposalSentenceText,
   recordLexiconChangeForRegen,
   recordScriptChangeForRegen,
   removeLexiconEntryFromDoc,
@@ -108,9 +105,6 @@ const SAMPLE_SCAN: ScanReport = {
 
 describe('studio scan filters, counts, and windows', () => {
   it('filters unknown words by query and hideUrls toggle', () => {
-    assert.equal(isUrlToken('https://example.com'), true);
-    assert.equal(isUrlToken('www.test.org'), true);
-    assert.equal(isUrlToken('Lindon'), false);
     assert.equal(countUrlUnknowns(SAMPLE_SCAN), 2);
     assert.equal(filterUnknownWords(SAMPLE_SCAN, '', false).length, 3);
     assert.equal(filterUnknownWords(SAMPLE_SCAN, '', true).length, 1);
@@ -439,11 +433,17 @@ describe('proposal Before sentence lookup from chapter scripts', () => {
       created_at: '',
     };
 
+    const failedScriptProp: ProposalRow = {
+      ...editProp,
+      id: 'f1',
+      payload_json: JSON.stringify({ chapter_file: '02-failed.md', sentence_id: 'p001-s0001', new_text: 'Revised.' }),
+    };
+
     const byChapter = { '01-ch1.md': script, '02-failed.md': null };
     assert.equal(summarizeProposal(editProp, byChapter).beforeText, 'Current spoken one.');
     assert.equal(summarizeProposal(skipProp, byChapter).beforeText, 'Caption text.');
     assert.equal(summarizeProposal(missingProp, byChapter).beforeText, '');
-    assert.equal(lookupProposalSentenceText('02-failed.md', 'p001-s0001', byChapter), '');
+    assert.equal(summarizeProposal(failedScriptProp, byChapter).beforeText, '');
     assert.equal(summarizeProposal(editProp).beforeText, '');
     // Once accepted, the script holds the new wording: it is no longer the "before".
     const accepted: ProposalRow = { ...editProp, status: 'accepted' };
@@ -487,11 +487,6 @@ describe('studio chapter scoping and frequency triage', () => {
   ];
 
   it('detects front/back matter chapters while keeping narrative chapters', () => {
-    assert.equal(isBackmatterChapter('Select Bibliography'), true);
-    assert.equal(isBackmatterChapter('Explanatory Notes'), true);
-    assert.equal(isBackmatterChapter('Introduction'), false);
-    assert.equal(isBackmatterChapter('Translator’s Note'), false);
-
     const bm = detectBackmatterChapters(CHAPTERS);
     assert.equal(bm.has('01-title.md'), true);
     assert.equal(bm.has('04-bib.md'), true);

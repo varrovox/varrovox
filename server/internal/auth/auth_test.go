@@ -26,6 +26,27 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func jwksClientForKey(kid string, pub *rsa.PublicKey) *http.Client {
+	eBytes := big.NewInt(int64(pub.E)).Bytes()
+	jwksBody, _ := json.Marshal(map[string]any{
+		"keys": []map[string]string{{
+			"kid": kid,
+			"kty": "RSA",
+			"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
+			"e":   base64.RawURLEncoding.EncodeToString(eBytes),
+		}},
+	})
+	return &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(jwksBody)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+}
+
 func signTestJWT(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]any) string {
 	t.Helper()
 	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": kid, "typ": "JWT"})
@@ -51,24 +72,7 @@ func TestCFJWTVerifier_JWKSAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	eBytes := big.NewInt(int64(priv.PublicKey.E)).Bytes()
-	jwksBody, _ := json.Marshal(map[string]any{
-		"keys": []map[string]string{{
-			"kid": "k1",
-			"kty": "RSA",
-			"n":   base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes()),
-			"e":   base64.RawURLEncoding.EncodeToString(eBytes),
-		}},
-	})
-	client := &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(bytes.NewReader(jwksBody)),
-				Header:     make(http.Header),
-			}, nil
-		}),
-	}
+	client := jwksClientForKey("k1", &priv.PublicKey)
 
 	verifier := NewCFJWTVerifier("family.cloudflareaccess.com", "aud-123", client)
 
@@ -150,7 +154,7 @@ func TestAuthenticator_CloudflareCookieAndBootstrapAdmin(t *testing.T) {
 		DefaultReaderTags:  []string{"kids"},
 	}
 	a := NewAuthenticator(cfg, database)
-	a.CFVerifier.SetStaticKeys(map[string]*rsa.PublicKey{"k1": &priv.PublicKey})
+	a.CFVerifier.HTTPClient = jwksClientForKey("k1", &priv.PublicKey)
 
 	now := time.Now().Unix()
 

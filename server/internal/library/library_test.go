@@ -136,6 +136,8 @@ func TestScriptPatchCompoundIDsNewlinesAndInPlaceRestore(t *testing.T) {
 }
 
 func TestWavDurationOddChunkAndSegmentedEPUBCacheInvalidation(t *testing.T) {
+	svc, bdir := setupLib(t)
+
 	// Build a WAV with a 17-byte (odd) fmt chunk + 1-byte pad + 48000-byte data chunk (1s at 48000 B/s)
 	var buf bytes.Buffer
 	buf.WriteString("RIFF")
@@ -151,14 +153,18 @@ func TestWavDurationOddChunkAndSegmentedEPUBCacheInvalidation(t *testing.T) {
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(48000))
 	buf.Write(make([]byte, 48000))
 
-	wavPath := filepath.Join(t.TempDir(), "odd.wav")
+	wavPath := filepath.Join(bdir, "out", "wav", "01.wav")
+	_ = os.MkdirAll(filepath.Dir(wavPath), 0o755)
 	_ = os.WriteFile(wavPath, buf.Bytes(), 0o644)
-	if got := wavDurationMS(wavPath); got != 1000 {
-		t.Fatalf("expected 1000ms with odd fmt chunk padding, got %d", got)
+	detail, err := svc.GetBookDetail("demo")
+	if err != nil {
+		t.Fatalf("GetBookDetail: %v", err)
+	}
+	if len(detail.Chapters) != 1 || detail.Chapters[0].DurationMS != 1000 {
+		t.Fatalf("expected chapter 1 duration 1000ms with odd fmt chunk padding, got %+v", detail.Chapters)
 	}
 
 	// EnsureSegmentedEPUB must rebuild when xhtml/* file mtime advances
-	svc, bdir := setupLib(t)
 	var epubBuf bytes.Buffer
 	zw := zip.NewWriter(&epubBuf)
 	mw, _ := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store})
@@ -185,10 +191,15 @@ func TestWavDurationOddChunkAndSegmentedEPUBCacheInvalidation(t *testing.T) {
 	if err != nil || out1 != out2 {
 		t.Fatalf("rebuild segmented epub: %v", err)
 	}
-	zr, _ := zip.OpenReader(out2)
+	zr, err := zip.OpenReader(out2)
+	if err != nil {
+		t.Fatalf("open segmented epub: %v", err)
+	}
 	defer zr.Close()
+	found := false
 	for _, f := range zr.File {
 		if f.Name == "OEBPS/ch1.xhtml" {
+			found = true
 			rc, _ := f.Open()
 			var b bytes.Buffer
 			_, _ = b.ReadFrom(rc)
@@ -197,6 +208,9 @@ func TestWavDurationOddChunkAndSegmentedEPUBCacheInvalidation(t *testing.T) {
 				t.Fatalf("stale segmented.epub served after xhtml edit: %q", b.String())
 			}
 		}
+	}
+	if !found {
+		t.Fatal("expected OEBPS/ch1.xhtml in rebuilt segmented.epub")
 	}
 }
 

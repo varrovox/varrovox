@@ -48,7 +48,6 @@ test('key-change abort mid-drag emits exactly one cancel and ignores subsequent 
   assert.deepEqual(effectTypes(t.effects), [{ type: 'cancel', restoreSec: 0 }]);
   assert.equal(s.sessionOpen, false);
   assert.equal(s.dragging, false);
-  assert.equal(s.scrubAborted, true);
 
   // Straggling input while still held is ignored and DOM stays synced
   t = scrubInput(s, 905, 3);
@@ -60,12 +59,10 @@ test('key-change abort mid-drag emits exactly one cancel and ignores subsequent 
   t = scrubPointerUp(s, 7);
   s = t.state;
   assert.deepEqual(effectTypes(t.effects), []);
-  assert.equal(s.scrubAborted, false);
 
   t = scrubChange(s, 900);
   s = t.state;
   assert.deepEqual(effectTypes(t.effects), []);
-  assert.equal(s.ignoreNextChange, false);
 });
 
 test('pointercancel emits exactly one cancel and suppresses stale follow-up change', () => {
@@ -93,12 +90,10 @@ test('dragged away and back to start value, then Home or End still commits clean
   let t = scrubPointerUp(s, 3);
   s = t.state;
   assert.deepEqual(effectTypes(t.effects), [{ type: 'commit', sec: 60 }]);
-  assert.equal(s.ignoreNextChange, true);
 
-  // Even BEFORE the ignore-change timer fires, pressing End clears ignoreNextChange
+  // Even BEFORE the ignore-change timer fires, pressing End allows the next change to commit
   t = scrubKeyDown(s, null);
   s = t.state;
-  assert.equal(s.ignoreNextChange, false);
 
   t = scrubInput(s, 600, 60);
   s = t.state;
@@ -109,14 +104,12 @@ test('dragged away and back to start value, then Home or End still commits clean
   assert.deepEqual(effectTypes(t.effects), [{ type: 'commit', sec: 600 }]);
   assert.equal(s.sessionOpen, false);
 
-  // Also check timeout clearing ignoreNextChange independently
+  // Also check timeout clearing suppression independently
   s = scrubPointerDown(s, 4, 600).state;
   s = scrubInput(s, 300, 600).state;
   s = scrubInput(s, 600, 600).state;
   s = scrubPointerUp(s, 4).state;
-  assert.equal(s.ignoreNextChange, true);
   s = scrubIgnoreChangeTimeout(s);
-  assert.equal(s.ignoreNextChange, false);
   t = scrubChange(s, 0);
   assert.deepEqual(effectTypes(t.effects), [{ type: 'commit', sec: 0 }]);
 });

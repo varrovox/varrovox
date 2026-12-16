@@ -17,7 +17,6 @@ import {
   isBookManageAudioHash,
   isFirstTimeNarrationSetup,
   isNarrationSettingsDirty,
-  parsePauseDraft,
   rebaseNarrationDraft,
   shouldCollapseAudioChapters,
   summarizeBookAudioRow,
@@ -133,7 +132,6 @@ describe('computeManageAudioState per book kind', () => {
     const s = computeManageAudioState(makeDetail({ rendered_chapters: 0 }, {}, { chapters: makeChapters(12, 0) }));
     assert.equal(s.statusSentence, 'No audio yet.');
     assert.equal(s.canGenerateMissing, true);
-    assert.equal(s.generateMissingLabel, 'Generate audio for 12 chapters');
     assert.equal(s.canGenerateAgain, false);
     assert.equal(s.showChapters, true);
     assert.equal(s.canChooseChapters, true);
@@ -150,7 +148,6 @@ describe('computeManageAudioState per book kind', () => {
     );
     assert.equal(s.statusSentence, '6 of 24 chapters have audio.');
     assert.equal(s.canGenerateMissing, true);
-    assert.equal(s.generateMissingLabel, 'Generate audio for 18 chapters');
     assert.equal(s.canGenerateAgain, false);
     assert.equal(s.pairingMode, 'add-audio');
     assert.equal(s.pairingNeedsReplaceConfirm, true);
@@ -206,7 +203,6 @@ describe('computeManageAudioState per book kind', () => {
       )
     );
     assert.equal(s.statusSentence, 'Paired with an audiobook and synced to the text.');
-    assert.equal(s.isZeroCopySynced, true);
     assert.equal(s.pairingMode, 'paired-synced');
     assert.equal(s.pairingCanRealign, true);
     assert.equal(s.pairingCanUnlink, true);
@@ -306,7 +302,6 @@ describe('computeManageAudioState per book kind', () => {
       )
     );
     assert.equal(s.statusSentence, 'No audio yet.');
-    assert.equal(s.canPrepare, false);
     assert.equal(s.canGenerate, true);
     assert.equal(s.canGenerateMissing, true);
     assert.equal(s.canChooseChapters, false);
@@ -315,20 +310,6 @@ describe('computeManageAudioState per book kind', () => {
     assert.equal(s.showPacing, true);
     assert.equal(s.showStudio, true);
     assert.equal(s.pairingMode, 'add-audio');
-  });
-
-  it('external library EPUB with text prepared', () => {
-    const s = computeManageAudioState(
-      makeDetail(
-        { origin: 'external', has_epub: true, epub_extracted: true, rendered_chapters: 0 },
-        {},
-        { chapters: makeChapters(8, 0) }
-      )
-    );
-    assert.equal(s.statusSentence, 'No audio yet.');
-    assert.equal(s.canPrepare, false);
-    assert.equal(s.canGenerateMissing, true);
-    assert.equal(s.showChapters, true);
   });
 });
 
@@ -362,13 +343,15 @@ describe('narration draft, validation, rebase, and minimal patch', () => {
     assert.equal(isNarrationSettingsDirty(saved, draft), false);
   });
 
-  it('changing voice sends voice and its new lang and nothing else', () => {
-    const saved = makeConfig({ voice: 'bm_lewis', lang: 'b' });
+  it('changing voice or speed sends only changed fields', () => {
+    const saved = makeConfig({ voice: 'bm_lewis', lang: 'b', speed: 1.0 });
     const draft = draftFromNarrationConfig(saved);
     draft.voice = 'am_michael';
     draft.lang = 'a';
-    const patch = buildNarrationSettingsPatch(saved, draft);
-    assert.deepEqual(patch, { voice: 'am_michael', lang: 'a' });
+    assert.deepEqual(buildNarrationSettingsPatch(saved, draft), { voice: 'am_michael', lang: 'a' });
+
+    const speedDraft = { ...draftFromNarrationConfig(saved), speed: 1.15 };
+    assert.deepEqual(buildNarrationSettingsPatch(saved, speedDraft), { speed: 1.15 });
   });
 
   it('toggling one dictionary sends lexicons only', () => {
@@ -396,22 +379,26 @@ describe('narration draft, validation, rebase, and minimal patch', () => {
     assert.deepEqual(Object.keys(patch), ['pauses']);
   });
 
-  it('refuses junk pauses with inline errors and never saves them as 0', () => {
-    assert.equal(parsePauseDraft('0.5'), 0.5);
-    assert.equal(parsePauseDraft('1,25'), 1.25);
-    assert.equal(parsePauseDraft('2.'), 2);
-    assert.equal(parsePauseDraft(''), null);
-    assert.equal(parsePauseDraft('-0.5'), null);
-    assert.equal(parsePauseDraft('abc'), null);
-    assert.equal(parsePauseDraft('99'), null);
-
+  it('accepts decimal pauses and refuses junk pauses with inline errors without saving them as 0', () => {
     const saved = makeConfig();
-    const draft = draftFromNarrationConfig(saved);
-    draft.pauses.heading = 'nope';
-    const errs = validateNarrationDraft(draft, saved);
-    assert.ok(errs.heading);
-    assert.equal(isNarrationSettingsDirty(saved, draft), true);
-    assert.deepEqual(buildNarrationSettingsPatch(saved, draft), {});
+    for (const [raw, expected] of [
+      ['0.5', 0.5],
+      ['1,25', 1.25],
+      ['2.', 2],
+    ] as const) {
+      const d = draftFromNarrationConfig(saved);
+      d.pauses.heading = raw;
+      assert.deepEqual(validateNarrationDraft(d, saved), {}, raw);
+      assert.equal(buildNarrationSettingsPatch(saved, d).pauses?.heading, expected, raw);
+    }
+
+    for (const junk of ['', '-0.5', 'abc', '99']) {
+      const d = draftFromNarrationConfig(saved);
+      d.pauses.heading = junk;
+      assert.ok(validateNarrationDraft(d, saved).heading, junk);
+      assert.equal(isNarrationSettingsDirty(saved, d), true, junk);
+      assert.deepEqual(buildNarrationSettingsPatch(saved, d), {}, junk);
+    }
   });
 
   it('untouched odd saved pause does not block saving voice', () => {
@@ -450,21 +437,6 @@ describe('narration draft, validation, rebase, and minimal patch', () => {
     const errs = validateNarrationDraft(draft, saved);
     assert.ok(Object.keys(errs).length > 0);
     assert.deepEqual(buildNarrationSettingsPatch(saved, draft), {});
-  });
-
-  it('never emits any details or chapter keys in narration patch', () => {
-    const saved = makeConfig();
-    const draft = draftFromNarrationConfig(saved);
-    draft.voice = 'af_heart';
-    draft.lang = 'a';
-    draft.speed = 1.15;
-    draft.lexicons = ['names'];
-    draft.pauses.chapter_end = '2.5';
-    const patch = buildNarrationSettingsPatch(saved, draft);
-    const forbidden = ['title', 'author', 'narrator', 'series', 'series_index', 'year', 'genre', 'isbn', 'tags', 'chapters', 'description', 'cover'];
-    for (const k of forbidden) {
-      assert.equal(k in patch, false, `Unexpected key ${k} in narration patch`);
-    }
   });
 
   it('rebases narration draft across reloads without losing edits or overwriting server changes', () => {

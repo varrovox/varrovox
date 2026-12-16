@@ -131,15 +131,32 @@ func TestBuildEPUBManifestDecodesUTF16BootstrapXML(t *testing.T) {
 	}
 }
 
-func TestDecodeInlineEPUBTextSkipsInvalidUTF8AndPreservesNonXMLWhitespace(t *testing.T) {
-	if _, ok := decodeInlineEPUBText([]byte{0xFF, 0x80, 0x81}); ok {
-		t.Fatal("expected invalid non-UTF-8 bytes to be rejected from inlining")
+func TestBuildEPUBManifestOmitsInvalidUTF8FromInline(t *testing.T) {
+	containerXML := `<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`
+	opf := `<?xml version="1.0" encoding="utf-8"?>
+<package version="2.0" xmlns="http://www.idpf.org/2007/opf">
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+  </manifest>
+</package>`
+
+	svc, slug := writeTestSegmentedEPUBBook(t, map[string][]byte{
+		"META-INF/container.xml": []byte(containerXML),
+		"OEBPS/book.opf":         []byte(opf),
+		"OEBPS/toc.ncx":          {0xFF, 0x80, 0x81},
+	})
+
+	manifest, err := svc.BuildEPUBManifest(slug)
+	if err != nil {
+		t.Fatalf("BuildEPUBManifest: %v", err)
 	}
-	got, ok := decodeInlineEPUBText([]byte("\xef\xbb\xbf  .titlepage { color: red; }"))
-	if !ok {
-		t.Fatal("expected UTF-8 BOM CSS to decode")
+	if _, ok := manifest.Inline["OEBPS/toc.ncx"]; ok {
+		t.Fatal("expected invalid non-UTF-8 toc.ncx to be omitted from manifest.Inline")
 	}
-	if got != "  .titlepage { color: red; }" {
-		t.Fatalf("unexpected non-XML output: %q", got)
+	if sz, ok := manifest.Sizes["OEBPS/toc.ncx"]; !ok || sz != 3 {
+		t.Fatalf("expected invalid UTF-8 toc.ncx to remain listed in manifest.Sizes, got size=%d ok=%v", sz, ok)
 	}
 }

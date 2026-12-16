@@ -12,7 +12,7 @@ function isCacheableCoverUrl(src?: string | null): src is string {
 /**
  * True when this cover URL has already finished loading in the current browser session.
  */
-export function isCoverLoaded(src?: string | null): boolean {
+function isCoverLoaded(src?: string | null): boolean {
   if (!isCacheableCoverUrl(src)) return false;
   return loadedCoverUrls.get(src) === true;
 }
@@ -32,13 +32,6 @@ export function markCoverLoaded(src?: string | null): void {
 export function evictLoadedCover(src?: string | null): void {
   if (!src) return;
   loadedCoverUrls.delete(src);
-}
-
-/**
- * Clear all tracked loaded cover URLs (primarily for tests).
- */
-export function clearLoadedCovers(): void {
-  loadedCoverUrls.clear();
 }
 
 /**

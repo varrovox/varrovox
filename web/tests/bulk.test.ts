@@ -25,7 +25,6 @@ import {
   formatChosenBarLabel,
   NEW_COLLECTION_OPTION,
   orderedChosenSlugs,
-  parseBulkStartIndex,
   pruneSelectionToBooks,
   selectAllShowing,
   toggleSlugSelection,
@@ -150,21 +149,21 @@ describe('bulk selection set and shelf ordering', () => {
 });
 
 describe('bulk request body builders and strict start-at parsing', () => {
-  it('parses start_index strictly', () => {
-    assert.equal(parseBulkStartIndex(''), 1);
-    assert.equal(parseBulkStartIndex('1'), 1);
-    assert.equal(parseBulkStartIndex(' 2.5 '), 2.5);
-    assert.equal(parseBulkStartIndex('2,5'), 2.5);
-    assert.equal(parseBulkStartIndex('0'), null);
-    assert.equal(parseBulkStartIndex('-1'), null);
-    assert.equal(parseBulkStartIndex('2x'), null);
-    assert.equal(parseBulkStartIndex('1.2.3'), null);
-  });
-
   it('builds set_series body and refuses blank name or invalid start_index', () => {
     assert.equal(buildBulkSetSeriesBody(['a'], '   ', true, '1').ok, false);
-    assert.equal(buildBulkSetSeriesBody(['a'], 'Cradle', true, '0').ok, false);
-    assert.equal(buildBulkSetSeriesBody(['a'], 'Cradle', true, '2x').ok, false);
+    for (const bad of ['0', '-1', '2x', '1.2.3']) {
+      assert.equal(buildBulkSetSeriesBody(['a'], 'Cradle', true, bad).ok, false, bad);
+    }
+
+    // Blank start_index defaults to 1; comma decimals parse as decimal.
+    assert.deepEqual(buildBulkSetSeriesBody(['a'], 'Cradle', true, ''), {
+      ok: true,
+      body: { slugs: ['a'], action: 'set_series', series_name: 'Cradle', auto_number: true, start_index: 1 },
+    });
+    assert.deepEqual(buildBulkSetSeriesBody(['a'], 'Cradle', true, ' 2,5 '), {
+      ok: true,
+      body: { slugs: ['a'], action: 'set_series', series_name: 'Cradle', auto_number: true, start_index: 2.5 },
+    });
 
     // When numbering is off, invalid start text is ignored and start_index defaults to 1.
     const noNum = buildBulkSetSeriesBody(['a', 'b'], 'Cradle', false, 'bad');

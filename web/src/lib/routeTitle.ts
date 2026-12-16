@@ -1,7 +1,7 @@
 import type { AuthorSummary, BookSummary, CollectionSummary, SeriesSummary } from './api';
 import type { AppRoute } from './readerSync';
 
-export const APP_TITLE = 'Varrovox';
+const APP_TITLE = 'Varrovox';
 
 export interface RouteTitleContext {
   isBookManageAudio?: boolean;

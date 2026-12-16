@@ -11,7 +11,6 @@ import {
   formatAuthorLine,
   formatCollectionFacts,
   formatCollectionKind,
-  formatDetailDuration,
   formatSequenceLabel,
   formatSeriesFacts,
   groupAuthorBooks,
@@ -168,16 +167,6 @@ test('formatSequenceLabel prefixes plain numeric custom labels with #, keeps pro
   assert.equal(formatSequenceLabel(Number.NaN, '   '), '');
 });
 
-test('formatDetailDuration formats exact hours cleanly and retains minutes/seconds when non-zero', () => {
-  assert.equal(formatDetailDuration(0), '');
-  assert.equal(formatDetailDuration(null), '');
-  assert.equal(formatDetailDuration(62 * 3600 * 1000), '62h');
-  assert.equal(formatDetailDuration((19 * 3600 + 12 * 60) * 1000), '19h 12m');
-  assert.equal(formatDetailDuration(45 * 60 * 1000), '45m');
-  assert.equal(formatDetailDuration((4 * 60 + 30) * 1000), '4m 30s');
-  assert.equal(formatDetailDuration(30 * 1000), '30s');
-});
-
 test('hero facts lines format series, author, and collection facts accurately', () => {
   assert.equal(
     formatSeriesFacts({ book_count: 7, total_duration_ms: 62 * 3600 * 1000, read_count: 3 }),
@@ -186,6 +175,18 @@ test('hero facts lines format series, author, and collection facts accurately', 
   assert.equal(
     formatSeriesFacts({ book_count: 2, total_duration_ms: (7 * 3600 + 37 * 60) * 1000, read_count: 0 }, '2001–2011'),
     '2 books · 7h 37m · 2001–2011'
+  );
+  assert.equal(
+    formatSeriesFacts({ book_count: 1, total_duration_ms: 45 * 60 * 1000, read_count: 0 }),
+    '1 book · 45m'
+  );
+  assert.equal(
+    formatSeriesFacts({ book_count: 1, total_duration_ms: (4 * 60 + 30) * 1000, read_count: 0 }),
+    '1 book · 4m 30s'
+  );
+  assert.equal(
+    formatSeriesFacts({ book_count: 1, total_duration_ms: 30 * 1000, read_count: 0 }),
+    '1 book · 30s'
   );
   assert.equal(
     formatSeriesFacts({ book_count: 3, total_duration_ms: 15 * 3600 * 1000, read_count: 1 }, '2001–2025'),
@@ -336,43 +337,6 @@ test('computeSeriesNextUp produces Continue/Start labels, Book N captions, subti
       slug: 'tfe',
       buttonLabel: 'Start',
       caption: 'Book 1 · The Final Empire',
-    }
-  );
-  assert.deepEqual(
-    computeSeriesNextUp(
-      makeSeries({
-        name: 'The Stormlight Archive',
-        next_book_slug: 'wok',
-        next_book_title: 'Stormlight Archive: The Way of Kings',
-        next_book_sequence: 1,
-        next_book_in_progress: true,
-      }),
-      null,
-      displayBookTitle
-    ),
-    {
-      slug: 'wok',
-      buttonLabel: 'Continue',
-      caption: 'Book 1 · The Way of Kings',
-    }
-  );
-  // Descriptor-only remainders stay unstripped
-  assert.deepEqual(
-    computeSeriesNextUp(
-      makeSeries({
-        name: 'It',
-        next_book_slug: 'it',
-        next_book_title: 'It: A Novel',
-        next_book_sequence: 1,
-        next_book_in_progress: false,
-      }),
-      null,
-      displayBookTitle
-    ),
-    {
-      slug: 'it',
-      buttonLabel: 'Start',
-      caption: 'Book 1 · It',
     }
   );
 

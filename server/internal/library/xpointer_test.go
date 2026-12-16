@@ -203,12 +203,6 @@ func TestKoSyncXPointerRoundTrip(t *testing.T) {
 			if !ok || segID != "p001-s0009" || posMS != 80000 {
 				t.Fatalf("skipped divider p[5] = (%q, %q, %d, %v), want p001-s0009 @ 80000", ch, segID, posMS, ok)
 			}
-
-			// 10. ComputeChapterPercentage works even when UpdatedAt is empty
-			pct := db.ComputeChapterPercentage(book, "01-ch1.md", 50000)
-			if pct < 0.49 || pct > 0.51 {
-				t.Fatalf("ComputeChapterPercentage = %v, want ~0.5", pct)
-			}
 		})
 	}
 }

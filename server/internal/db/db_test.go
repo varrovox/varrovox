@@ -82,13 +82,17 @@ func TestProgressNanoPrecisionAndFutureClamp(t *testing.T) {
 
 func TestDeleteBookDataAndDeleteUserCascade(t *testing.T) {
 	d := openTestDB(t)
-	_, err := d.EnsureUser("bob@example.com", "Bob", "reader", []string{"kids"}, false)
+	u1, err := d.EnsureUser("bob@example.com", "Bob", "reader", []string{"kids"}, false)
 	if err != nil {
 		t.Fatalf("ensure user: %v", err)
 	}
-	// Second EnsureUser within 5m should hit lastSeen throttle cleanly
-	if _, err := d.EnsureUser("bob@example.com", "Bob", "reader", []string{"kids"}, false); err != nil {
+	// Second EnsureUser within 5m should throttle last_seen_at writes
+	u2, err := d.EnsureUser("bob@example.com", "Bob", "reader", []string{"kids"}, false)
+	if err != nil {
 		t.Fatalf("ensure user repeat: %v", err)
+	}
+	if u2.LastSeenAt != u1.LastSeenAt {
+		t.Fatalf("expected repeat EnsureUser within 5m to keep LastSeenAt=%q, got %q", u1.LastSeenAt, u2.LastSeenAt)
 	}
 
 	if err := d.UpsertBook(BookRow{Slug: "book-a", Title: "Book A", Voice: "bm_lewis", Lang: "b", Speed: 1.0}); err != nil {
@@ -107,6 +111,9 @@ func TestDeleteBookDataAndDeleteUserCascade(t *testing.T) {
 	}
 	if p, _ := d.GetProgress("bob@example.com", "book-a"); p != nil {
 		t.Fatalf("expected progress deleted")
+	}
+	if anns, _ := d.ListAnnotations("book-a", "bob@example.com", true); len(anns) != 0 {
+		t.Fatalf("expected annotations deleted for deleted book, got %d", len(anns))
 	}
 	if seen, _ := d.IsWatchSeen("deadbeef"); seen {
 		t.Fatalf("expected watch_seen cleaned for deleted book")
@@ -127,5 +134,23 @@ func TestDeleteBookDataAndDeleteUserCascade(t *testing.T) {
 	anns, _ := d.ListAnnotations("book-b", "bob@example.com", false)
 	if len(anns) != 0 {
 		t.Fatalf("expected user annotations cleaned on DeleteUser, got %d", len(anns))
+	}
+}
+
+func TestComputeChapterPercentage(t *testing.T) {
+	book := &BookRow{
+		ChaptersMeta: []BookChapterMeta{
+			{File: "01-ch1.md", DurationMS: 100000},
+			{File: "02-ch2.md", DurationMS: 100000},
+		},
+	}
+	if pct := ComputeChapterPercentage(book, "01-ch1.md", 50000); pct < 0.24 || pct > 0.26 {
+		t.Fatalf("expected ch1 midpoint ~0.25, got %v", pct)
+	}
+	if pct := ComputeChapterPercentage(book, "02-ch2.md", 50000); pct < 0.74 || pct > 0.76 {
+		t.Fatalf("expected ch2 midpoint ~0.75, got %v", pct)
+	}
+	if pct := ComputeChapterPercentage(book, "02-ch2.md", 500000); pct != 1.0 {
+		t.Fatalf("expected over-end position clamped to 1.0, got %v", pct)
 	}
 }

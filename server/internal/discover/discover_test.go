@@ -193,7 +193,7 @@ func TestParseAndSyncGutenbergCatalogAndSearchMerge(t *testing.T) {
 
 	// 3. Search merges Gutenberg #1342 onto Open Library OL66554W and hides library book "Demo Book"
 	libBooks := []db.BookRow{{Slug: "demo-book", Title: "Demo Book", Author: "Author", ISBN: "9780000000001"}}
-	res, err := svc.Search(context.Background(), "Pride", libBooks, "alice@example.com", false)
+	res, err := svc.SearchWithSource(context.Background(), "Pride", "all", libBooks, "alice@example.com", false)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -267,7 +267,7 @@ func TestParseAndSyncGutenbergCatalogAndSearchMerge(t *testing.T) {
 
 	// 5. Graceful degradation when Open Library fails: still returns Gutenberg hits & handles FTS punctuation safely
 	olFail.Store(true)
-	resDegraded, err := svc.Search(context.Background(), `Frankenstein: -OR "Modern"`, libBooks, "alice@example.com", false)
+	resDegraded, err := svc.SearchWithSource(context.Background(), `Frankenstein: -OR "Modern"`, "all", libBooks, "alice@example.com", false)
 	if err != nil {
 		t.Fatalf("degraded Search failed: %v", err)
 	}
@@ -412,10 +412,10 @@ func TestStreamErrorSeriesSeparationAndDiacritics(t *testing.T) {
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("parse titled CSV: len=%d err=%v", len(entries), err)
 	}
-	if entries[0].Author != "Leo Tolstoy" || entries[0].NormKey != "war and peace|tolstoy" {
+	if entries[0].Author != "Leo Tolstoy" || entries[0].NormKey != db.NormalizeBookMatchKey("War and Peace", "Leo Tolstoy") {
 		t.Fatalf("unexpected Tolstoy parse: %+v", entries[0])
 	}
-	if entries[1].Author != "Marcus Aurelius" || entries[1].NormKey != "meditations|aurelius" {
+	if entries[1].Author != "Marcus Aurelius" || entries[1].NormKey != db.NormalizeBookMatchKey("Meditations", "Marcus Aurelius") {
 		t.Fatalf("unexpected Marcus Aurelius parse: %+v", entries[1])
 	}
 }

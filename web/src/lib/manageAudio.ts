@@ -75,15 +75,12 @@ export interface ManageAudioState {
   needsExtract: boolean;
   hasExternalAudio: boolean;
   isReadyToSync: boolean;
-  isZeroCopySynced: boolean;
   totalChapters: number;
   renderedChapters: number;
   unrenderedCount: number;
   statusSentence: string;
-  canPrepare: boolean;
   canGenerate: boolean;
   canGenerateMissing: boolean;
-  generateMissingLabel: string;
   canGenerateAgain: boolean;
   canSyncFromStatus: boolean;
   showChapters: boolean;
@@ -141,7 +138,7 @@ function normalizeLexicons(list?: readonly string[]): string[] {
  * the server as all zeros, and the narration worker then uses its own defaults for each one, so
  * all zeros means "not set" and reads as the defaults here too.
  */
-export function effectivePauses(cfg: Pick<BookConfig, 'pauses'>): PauseConfig {
+function effectivePauses(cfg: Pick<BookConfig, 'pauses'>): PauseConfig {
   const p = cfg.pauses;
   const unset = !p || PAUSE_FIELDS.every(({ key }) => !p[key]);
   const src = unset ? DEFAULT_PAUSES : p;
@@ -158,7 +155,7 @@ function pauseNum(pauses: Partial<PauseConfig> | undefined, key: PauseKey): numb
   return DEFAULT_PAUSES[key];
 }
 
-export function formatPauseValue(n: number): string {
+function formatPauseValue(n: number): string {
   if (!Number.isFinite(n) || n < 0) return '0';
   return String(Number(n.toFixed(2)));
 }
@@ -206,7 +203,6 @@ export function computeManageAudioState(detail: BookDetail): ManageAudioState {
   const needsExtract = Boolean(sum.has_epub && sum.epub_extracted === false);
   const hasExternalAudio = Boolean(sum.has_external_audio || (detail.external_audio_tracks || 0) > 0);
   const isReadyToSync = Boolean(hasEPUB && hasExternalAudio && !sum.has_alignment);
-  const isZeroCopySynced = Boolean(hasEPUB && detail.zero_copy_aligned && sum.has_alignment);
 
   const totalChapters = chapters.length;
   const renderedChapters = sum.rendered_chapters || 0;
@@ -234,14 +230,8 @@ export function computeManageAudioState(detail: BookDetail): ManageAudioState {
         : `All ${totalChapters} chapters have audio.`;
   }
 
-  const canPrepare = false;
   const canGenerate = Boolean(!isImported && hasEPUB && (needsExtract || totalChapters > 0));
   const canGenerateMissing = canGenerate && (needsExtract || unrenderedCount > 0);
-  const generateMissingLabel = needsExtract
-    ? 'Generate audio'
-    : unrenderedCount === 1
-      ? 'Generate audio for 1 chapter'
-      : `Generate audio for ${unrenderedCount} chapters`;
   const canGenerateAgain = canGenerate && !needsExtract && unrenderedCount === 0;
   const canSyncFromStatus = isReadyToSync;
 
@@ -263,15 +253,12 @@ export function computeManageAudioState(detail: BookDetail): ManageAudioState {
     needsExtract,
     hasExternalAudio,
     isReadyToSync,
-    isZeroCopySynced,
     totalChapters,
     renderedChapters,
     unrenderedCount,
     statusSentence,
-    canPrepare,
     canGenerate,
     canGenerateMissing,
-    generateMissingLabel,
     canGenerateAgain,
     canSyncFromStatus,
     showChapters: totalChapters > 0,
@@ -392,7 +379,7 @@ export function isFirstTimeNarrationSetup(
   return Boolean(!activeJob && state.canGenerate && state.renderedChapters === 0);
 }
 
-export const CHAPTER_UNIFORM_COLLAPSE_MIN = 7;
+const CHAPTER_UNIFORM_COLLAPSE_MIN = 7;
 
 /**
  * Collapse the chapter list by default when a book is long (>40 chapters) OR when
@@ -435,7 +422,7 @@ export function findActiveAudioJob(jobs: readonly JobRow[], slug: string): JobRo
  * Parse a pause input string strictly (non-negative seconds up to 30, max 2 decimal places).
  * Empty, negative, or non-numeric strings return null so junk is refused instead of saved as 0.
  */
-export function parsePauseDraft(raw: string): number | null {
+function parsePauseDraft(raw: string): number | null {
   const s = (raw || '').trim();
   if (!s) return null;
   if (!/^\d{1,2}([.,]\d{0,2})?$/.test(s)) return null;

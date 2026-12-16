@@ -484,13 +484,7 @@ func (s *Server) enrichMetadataJob(ctx context.Context, params map[string]any, u
 		return res, nil
 	}
 
-	rateDelay := s.MetadataEnrichDelay
-	if rateDelay == 0 {
-		rateDelay = defaultEnrichRateDelay
-	}
-	if rateDelay < 0 {
-		rateDelay = 0
-	}
+	rateDelay := defaultEnrichRateDelay
 
 	updateProgress(1, fmt.Sprintf("Checking metadata for %d book(s)", total))
 	dirtySinceBroadcast := 0

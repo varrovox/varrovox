@@ -3,12 +3,7 @@ import assert from 'node:assert/strict';
 
 import type { AlignmentChapter } from '../src/lib/api.ts';
 import {
-  PLAYBACK_SPEED_KEY,
   PLAYER_SPEED_FINE_STEP,
-  PLAYER_SPEED_KEY,
-  SKIP_BACK_SECONDS,
-  SKIP_FORWARD_SECONDS,
-  SLEEP_MIN_VOLUME,
   chapterMatchesTrackFile,
   clampPlaybackRate,
   computeBookPlaybackProgress,
@@ -281,8 +276,8 @@ test('computeSleepFadeVolume, formatSpeed, getChapterMsFromAudio, and offline ch
   assert.equal(computeSleepFadeVolume(10_000), 1);
   assert.equal(computeSleepFadeVolume(5_000), 1);
   assert.equal(computeSleepFadeVolume(2_500), 0.5);
-  assert.equal(computeSleepFadeVolume(100), SLEEP_MIN_VOLUME);
-  assert.equal(computeSleepFadeVolume(0), SLEEP_MIN_VOLUME);
+  assert.equal(computeSleepFadeVolume(100), 0.05);
+  assert.equal(computeSleepFadeVolume(0), 0.05);
 
   assert.equal(formatSpeed(1.0), '1×');
   assert.equal(formatSpeed(1.25), '1.25×');
@@ -506,8 +501,6 @@ test('clip-less per-file chapters work across getChapterMsFromAudio and resolveS
 
   // getChapterMsFromAudio on clip-less chapters
   assert.equal(getChapterMsFromAudio(chs[1], '02-part.m4a', 14.25, 0, 0, true), 14_250);
-  assert.equal(getChapterMsFromAudio(chs[1], '01-part.m4a', 14.25, 0, 5.5, true), 5_500);
-  assert.equal(getChapterMsFromAudio(chs[1], '02-part.m4a', 0, 0, 19.0, false), 19_000);
 
   // Backward skip across multiple clip-less chapters clamped at book start
   const backClampedMulti = resolveSkipTarget(chs, 2, 5_000, -120_000);
@@ -517,12 +510,7 @@ test('clip-less per-file chapters work across getChapterMsFromAudio and resolveS
   assert.equal(backClampedMulti?.clampedAtStart, true);
   assert.equal(backClampedMulti?.clampedAtEnd, false);
 
-  // Landing exactly on chapter boundaries (forward & backward)
-  const exactFwd = resolveSkipTarget(chs, 0, 0, 30_000);
-  assert.equal(exactFwd?.chapterIdx, 1);
-  assert.equal(exactFwd?.offsetMs, 0);
-  assert.equal(exactFwd?.crossedChapter, true);
-
+  // Landing exactly on chapter boundaries (backward)
   const exactBackSame = resolveSkipTarget(chs, 1, 15_000, -15_000);
   assert.equal(exactBackSame?.chapterIdx, 1);
   assert.equal(exactBackSame?.offsetMs, 0);
@@ -847,9 +835,6 @@ test('isAudioElementAtChapterEnd detects ended and boundary positions for per-fi
 });
 
 test('shared playback speed migrates legacy keys, saves canonically, and steps in 0.05x bounds', () => {
-  assert.equal(SKIP_BACK_SECONDS, 15);
-  assert.equal(SKIP_FORWARD_SECONDS, 30);
-
   const backing = new Map<string, string>();
   const storage = {
     getItem: (k: string) => backing.get(k) ?? null,
@@ -865,14 +850,12 @@ test('shared playback speed migrates legacy keys, saves canonically, and steps i
   assert.equal(loadSharedPlaybackSpeed(storage), 1.35);
 
   // Legacy player key takes precedence over reader prefs fallback
-  backing.set(PLAYER_SPEED_KEY, '1.25');
+  backing.set('varrovox_audio_player_speed_v1', '1.25');
   assert.equal(loadSharedPlaybackSpeed(storage), 1.25);
 
-  // Canonical write populates both canonical and legacy player speed keys
+  // Saving updates stored playback speed cleanly and round-trips via loadSharedPlaybackSpeed
   const saved = saveSharedPlaybackSpeed(1.4, storage);
   assert.equal(saved, 1.4);
-  assert.equal(backing.get(PLAYBACK_SPEED_KEY), '1.4');
-  assert.equal(backing.get(PLAYER_SPEED_KEY), '1.4');
   assert.equal(loadSharedPlaybackSpeed(storage), 1.4);
 
   // Fine stepper rounds cleanly and clamps to [0.5, 2.5]

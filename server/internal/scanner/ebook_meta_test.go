@@ -327,13 +327,38 @@ func TestFB2Windows1251InfGuardISBNAndAdversarialMOBI(t *testing.T) {
 		t.Fatalf("adversarial MOBI should parse safely without panic, got meta=%+v err=%v", m, err)
 	}
 
-	// 3. DRM-locked .azw3 sibling must NOT shadow DRM-free .mobi sibling during dedup
-	drmAZW3 := filepath.Join(tmp, "Pair.azw3")
-	freeMOBI := filepath.Join(tmp, "Pair.mobi")
+	// 3. DRM-locked .azw3 sibling must NOT shadow DRM-free .mobi sibling during scan
+	pairRoot := filepath.Join(tmp, "pair-root")
+	pairDir := filepath.Join(pairRoot, "Author", "Pair")
+	if err := os.MkdirAll(pairDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	drmAZW3 := filepath.Join(pairDir, "Pair.azw3")
+	freeMOBI := filepath.Join(pairDir, "Pair.mobi")
 	_ = os.WriteFile(drmAZW3, makeTestMOBI("Pair", "Author", "", 2, nil), 0o644)
 	_ = os.WriteFile(freeMOBI, makeTestMOBI("Pair", "Author", "", 0, nil), 0o644)
-	deduped := deduplicateFolderEbooks([]epubUnit{{path: drmAZW3}, {path: freeMOBI}}, true)
-	if len(deduped) != 1 || deduped[0].path != freeMOBI {
-		t.Fatalf("expected DRM-free .mobi to beat DRM-locked .azw3, got %+v", deduped)
+
+	pairDB, err := db.Open(filepath.Join(tmp, "pair.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pairDB.Close()
+	pairBooksDir := filepath.Join(tmp, "pair-books")
+	pairCacheDir := filepath.Join(tmp, "pair-cache")
+	pairSvc := NewService(pairDB, pairBooksDir, pairCacheDir, nil, 0)
+	if err := pairSvc.SeedEnvRoots([]string{pairRoot}, nil, nil, false, false); err != nil {
+		t.Fatal(err)
+	}
+	pairRoots, _ := pairDB.ListLibraryRoots()
+	pairSum, err := pairSvc.ScanRoot(context.Background(), pairRoots[0].ID)
+	if err != nil {
+		t.Fatalf("ScanRoot(pair): %v", err)
+	}
+	if pairSum.EPUBsIndexed != 1 {
+		t.Fatalf("expected DRM-free .mobi to be indexed despite DRM-locked .azw3 sibling, got %+v", pairSum)
+	}
+	pairLib := &library.Service{BooksDir: pairBooksDir, CacheDir: pairCacheDir, DB: pairDB}
+	if srcPath, err := pairLib.ResolveSourceEbook("pair"); err != nil || !strings.HasSuffix(srcPath, "Pair.mobi") {
+		t.Fatalf("expected resolved source Pair.mobi, got %q err=%v", srcPath, err)
 	}
 }

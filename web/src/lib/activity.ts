@@ -1,6 +1,6 @@
 import type { BookSummary, JobRow, SeriesSummary } from './api';
 
-export interface ActivityJobParams {
+interface ActivityJobParams {
   hasParams: boolean;
   sourceTitle: string;
   seriesSlug: string;
@@ -36,7 +36,7 @@ export interface JobTitleContext {
  * Extract the routing/display fields from a job's `params_json`.
  * Non-admin `/api/jobs` responses strip `params_json` to avoid leaking filesystem paths.
  */
-export function parseActivityJobParams(job: Pick<JobRow, 'params_json'>): ActivityJobParams {
+function parseActivityJobParams(job: Pick<JobRow, 'params_json'>): ActivityJobParams {
   if (!job.params_json) {
     return { hasParams: false, sourceTitle: '', seriesSlug: '', slugs: [] };
   }
@@ -230,7 +230,7 @@ export function findUnresolvedFailedJobs(jobs: readonly JobRow[]): JobRow[] {
  * Collapse back-to-back successful runs of the same job kind on the same book
  * into a single grouped row while keeping failures and cancellations distinct.
  */
-export function groupFinishedJobs(finished: readonly JobRow[]): ActivityJobGroup[] {
+function groupFinishedJobs(finished: readonly JobRow[]): ActivityJobGroup[] {
   const out: ActivityJobGroup[] = [];
   for (const job of finished) {
     const last = out[out.length - 1];

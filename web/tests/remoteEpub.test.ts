@@ -1,22 +1,33 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  buildEPUBEntryUrl,
-  createRemoteEPUBLoader,
-  normalizeEPUBText,
-  type EPUBManifest,
-} from '../src/lib/remoteEpub.ts';
+import { createRemoteEPUBLoader, type EPUBManifest } from '../src/lib/remoteEpub.ts';
 
-test('buildEPUBEntryUrl encodes slug, entry path, and version', () => {
-  assert.equal(
-    buildEPUBEntryUrl('yearning-for-the-living-god', 'OPS/chap 17.xml', 'abc-123'),
-    '/api/books/yearning-for-the-living-god/epub/file?path=OPS%2Fchap+17.xml&v=abc-123'
+test('createRemoteEPUBLoader encodes slug, entry path, and optional version in request URLs', async () => {
+  const urls: string[] = [];
+  const fakeFetch: typeof fetch = async (input) => {
+    urls.push(String(input));
+    return new Response('<html/>', { status: 200 });
+  };
+
+  const versioned = createRemoteEPUBLoader(
+    'yearning for god',
+    { version: 'abc-123', sizes: { 'OPS/chap 17.xml': 7 }, inline: {} },
+    { fetchFn: fakeFetch }
   );
-  assert.equal(
-    buildEPUBEntryUrl('demo', 'OPS/ch1.xhtml', ''),
-    '/api/books/demo/epub/file?path=OPS%2Fch1.xhtml'
+  await versioned.loadText('OPS/chap 17.xml');
+
+  const unversioned = createRemoteEPUBLoader(
+    'demo',
+    { version: '', sizes: { 'OPS/ch1.xhtml': 7 }, inline: {} },
+    { fetchFn: fakeFetch }
   );
+  await unversioned.loadText('OPS/ch1.xhtml');
+
+  assert.deepEqual(urls, [
+    '/api/books/yearning%20for%20god/epub/file?path=OPS%2Fchap+17.xml&v=abc-123',
+    '/api/books/demo/epub/file?path=OPS%2Fch1.xhtml',
+  ]);
 });
 
 test('createRemoteEPUBLoader serves inline XML and absent files with zero fetches', async () => {
@@ -102,11 +113,7 @@ test('createRemoteEPUBLoader fetches chapters & images lazily, caches text, and 
   await assert.rejects(() => loader.loadText('OPS/broken.xml'), /HTTP 500/);
 });
 
-test('normalizeEPUBText and createRemoteEPUBLoader strip BOM and pre-prolog whitespace for WebKit XML', async () => {
-  assert.equal(normalizeEPUBText('\uFEFF<?xml version="1.0"?><package/>'), '<?xml version="1.0"?><package/>');
-  assert.equal(normalizeEPUBText('\uFEFF \r\n<?xml version="1.0"?><ncx/>'), '<?xml version="1.0"?><ncx/>');
-  assert.equal(normalizeEPUBText('\uFEFF  .titlepage { display: block; }'), '  .titlepage { display: block; }');
-
+test('createRemoteEPUBLoader strips BOM and pre-prolog whitespace for WebKit XML while keeping non-XML indentation', async () => {
   const fakeFetch: typeof fetch = async () =>
     new Response('  \n<?xml version="1.0"?><html/>', { status: 200 });
 
@@ -116,10 +123,12 @@ test('normalizeEPUBText and createRemoteEPUBLoader strip BOM and pre-prolog whit
       'OEBPS/9781434000316.opf': 64,
       'OEBPS/toc.ncx': 48,
       'OEBPS/ch1.xhtml': 32,
+      'OEBPS/styles.css': 32,
     },
     inline: {
       'OEBPS/9781434000316.opf': '\uFEFF<?xml version="1.0" encoding="UTF-8"?><package/>',
       'OEBPS/toc.ncx': '\uFEFF\uFEFF\r\n<?xml version="1.0"?><ncx/>',
+      'OEBPS/styles.css': '\uFEFF  .titlepage { display: block; }',
     },
   };
 
@@ -130,6 +139,7 @@ test('normalizeEPUBText and createRemoteEPUBLoader strip BOM and pre-prolog whit
   );
   assert.equal(await loader.loadText('OEBPS/toc.ncx'), '<?xml version="1.0"?><ncx/>');
   assert.equal(await loader.loadText('OEBPS/ch1.xhtml'), '<?xml version="1.0"?><html/>');
+  assert.equal(await loader.loadText('OEBPS/styles.css'), '  .titlepage { display: block; }');
 
   const opfBlob = await loader.loadBlob('OEBPS/9781434000316.opf');
   assert.ok(opfBlob);

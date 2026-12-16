@@ -11,9 +11,11 @@ import unittest
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
+from varrovox import agent as agent_mod
 from varrovox.agent import (
     AgentClient,
     BundleSecurityError,
@@ -157,9 +159,17 @@ class TestMacOSErgonomics(unittest.TestCase):
             "Now drawing from 'Battery Power'\n"
             " -InternalBattery-0 (id=12345)\t84%; discharging; 6:12 remaining present: true\n"
         )
-        self.assertTrue(is_on_ac_power(ac_out))
-        self.assertFalse(is_on_ac_power(batt_out))
-        self.assertTrue(is_on_ac_power(""))
+        with mock.patch.object(agent_mod.sys, "platform", "darwin"):
+            with mock.patch.object(agent_mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=ac_out)):
+                self.assertTrue(is_on_ac_power())
+            with mock.patch.object(agent_mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=batt_out)):
+                self.assertFalse(is_on_ac_power())
+            with mock.patch.object(agent_mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="")):
+                self.assertTrue(is_on_ac_power())
+            with mock.patch.object(agent_mod.subprocess, "run", return_value=mock.Mock(returncode=1, stdout=batt_out)):
+                self.assertTrue(is_on_ac_power())
+        with mock.patch.object(agent_mod.sys, "platform", "linux"):
+            self.assertTrue(is_on_ac_power())
 
     def test_detect_capabilities(self):
         self.assertEqual(detect_capabilities("mlx"), ["kokoro-mlx", "render"])
@@ -179,7 +189,20 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
             headers = {k.lower(): v for k, v in req.header_items()}
             self.assertEqual(headers.get("authorization"), "Bearer secret-tok")
             self.assertEqual(headers.get("x-worker-id"), "mac-m4-pro")
-            body = req.data or b""
+            raw_data = req.data
+            if raw_data is None:
+                body = b""
+            elif hasattr(raw_data, "read"):
+                chunks = []
+                while True:
+                    blk = raw_data.read(4096)
+                    if not blk:
+                        break
+                    chunks.append(blk)
+                body = b"".join(chunks)
+                self.assertEqual(int(headers["content-length"]), len(body))
+            else:
+                body = raw_data
             recorded.append((req.get_method(), path, headers, body))
 
             if path == "/worker/claim":
@@ -211,8 +234,7 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
             ]
             return audio, segments
 
-        def fake_encode(wav_path: Path, m4a_path: Path) -> int:
-            self.assertTrue(wav_path.exists())
+        def fake_encode(_audio, m4a_path: Path) -> int:
             m4a_path.write_bytes(b"FAKE-M4A-DATA")
             return 1020
 
@@ -228,16 +250,16 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
             "lease_ttl_sec": 60,
             "bundle_url": "/worker/leases/lease-123/bundle",
         }
-        ok = process_lease(
-            client,
-            pool,
-            lease,
-            use_caffeinate=False,
-            render_fn=fake_render,
-            encode_fn=fake_encode,
-            progress_interval=0.1,
-            keepalive_interval=0.5,
-        )
+        with mock.patch.object(agent_mod, "encode_pcm_to_m4a", side_effect=fake_encode):
+            ok = process_lease(
+                client,
+                pool,
+                lease,
+                use_caffeinate=False,
+                render_fn=fake_render,
+                progress_interval=0.1,
+                keepalive_interval=0.5,
+            )
         self.assertTrue(ok)
         self.assertTrue(pool.synced)
         # Verify BOTH bundled shared lexicon ("nicklaus") and book lexicon ("varrovox") were loaded!
@@ -301,7 +323,7 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
                 time.sleep(0.05)
             return np.zeros(100, dtype=np.float32), []
 
-        def fake_encode(wav_path: Path, m4a_path: Path) -> int:
+        def fake_encode(_audio, _m4a_path: Path) -> int:
             nonlocal encoded
             encoded = True
             return 100
@@ -317,16 +339,16 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
             "lease_ttl_sec": 60,
             "bundle_url": "/worker/leases/lease-cancel/bundle",
         }
-        ok = process_lease(
-            client,
-            _FakePool(),
-            lease,
-            use_caffeinate=False,
-            render_fn=slow_render,
-            encode_fn=fake_encode,
-            progress_interval=0.1,
-            keepalive_interval=0.1,
-        )
+        with mock.patch.object(agent_mod, "encode_pcm_to_m4a", side_effect=fake_encode):
+            ok = process_lease(
+                client,
+                _FakePool(),
+                lease,
+                use_caffeinate=False,
+                render_fn=slow_render,
+                progress_interval=0.1,
+                keepalive_interval=0.1,
+            )
         self.assertFalse(ok)
         self.assertFalse(encoded)
         self.assertFalse(uploaded)
@@ -470,12 +492,9 @@ class TestHybridM4BPackaging(unittest.TestCase):
             self.assertTrue(m4b_path.exists())
             self.assertGreater(m4b_path.stat().st_size, 1000)
 
-    def test_encode_pcm_to_m4a_and_multipart_file_stream(self):
+    def test_encode_pcm_to_m4a(self):
         import shutil
-        from email.parser import BytesParser
-        from email.policy import default as email_policy
 
-        from varrovox.agent import _MultipartFileStream
         from varrovox.render import encode_pcm_to_m4a
 
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
@@ -488,24 +507,6 @@ class TestHybridM4BPackaging(unittest.TestCase):
             self.assertTrue(m4a.exists())
             self.assertGreater(m4a.stat().st_size, 1000)
             self.assertAlmostEqual(dur_ms, 1000, delta=60)
-
-            meta = {"file": "01-ch1.md", "index": 1, "stem": "01-ch1", "duration_ms": dur_ms, "segments": []}
-            with _MultipartFileStream(meta, m4a) as stream:
-                chunks = []
-                while True:
-                    blk = stream.read(4096)
-                    if not blk:
-                        break
-                    chunks.append(blk)
-                body = b"".join(chunks)
-                self.assertEqual(len(body), stream.content_length)
-                ctype = stream.content_type
-
-            raw_msg = f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode() + body
-            msg = BytesParser(policy=email_policy).parsebytes(raw_msg)
-            parts = {part.get_param("name", header="content-disposition"): part for part in msg.iter_parts()}
-            self.assertEqual(parts["audio"].get_payload(decode=True), m4a.read_bytes())
-            self.assertEqual(json.loads(parts["meta"].get_payload(decode=True).decode())["duration_ms"], dur_ms)
 
 
 if __name__ == "__main__":

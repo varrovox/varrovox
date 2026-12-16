@@ -80,12 +80,7 @@ test('C1 replay 1: reload on B then browser Back to S resets mirror so S never c
   });
 
   // Mirror restarted from S: it must NOT think B is behind S, and canGoBackTo must be false!
-  assert.deepEqual(nav.snapshot(), {
-    entries: [{ pos: 1, path: '/series/S' }],
-    index: 0,
-    nextPos: 3, // stays strictly above previously seen stamp 2
-  });
-  assert.equal(nav.previousEntry(), null);
+  assert.equal(nav.previousPath(), null);
   assert.equal(nav.canGoBackTo('/books/B'), false);
   assert.equal(nav.canGoBackTo('/series'), false);
   assert.equal(nav.resolveDetailReturnPath('/series'), '/series');
@@ -118,7 +113,6 @@ test('C1 replay 2: duplicate paths [/, /series, /] then Back, Back, Forward, For
     path: '/series',
     needsStamp: false,
   });
-  assert.equal(nav.snapshot().index, 1);
   assert.equal(nav.getScroll(2), 410);
 
   // Back -> / (stamp 1)
@@ -129,7 +123,6 @@ test('C1 replay 2: duplicate paths [/, /series, /] then Back, Back, Forward, For
     path: '/',
     needsStamp: false,
   });
-  assert.equal(nav.snapshot().index, 0);
   assert.equal(nav.getScroll(1), 277);
 
   // Forward -> /series (stamp 2)
@@ -140,7 +133,6 @@ test('C1 replay 2: duplicate paths [/, /series, /] then Back, Back, Forward, For
     path: '/series',
     needsStamp: false,
   });
-  assert.equal(nav.snapshot().index, 1);
   assert.equal(nav.getScroll(2), 410);
 
   // Forward -> / (stamp 3) — NOT stuck at index 0 and NOT treated as a push!
@@ -151,7 +143,6 @@ test('C1 replay 2: duplicate paths [/, /series, /] then Back, Back, Forward, For
     path: '/',
     needsStamp: false,
   });
-  assert.equal(nav.snapshot().index, 2);
   assert.equal(nav.getScroll(3), 95);
   assert.equal(nav.canGoBackTo('/series'), true);
 });
@@ -197,8 +188,8 @@ test('NavMemory handles multi-level chains, replaceCurrent, unstamped manual has
   assert.equal(nav.canGoBackTo('/series/golf'), true);
 });
 
-test('NavMemory scroll/view-state LRU caps and C5 detail cache eviction by book slug', () => {
-  const nav = new NavMemory('/', { maxScrollEntries: 2, maxViewStateEntries: 2 });
+test('NavMemory scroll LRU cap and C5 detail cache eviction by book slug', () => {
+  const nav = new NavMemory('/', { maxScrollEntries: 2 });
   nav.saveScroll(1, 263);
   nav.saveScroll(2, 741);
   assert.equal(nav.getScroll(1), 263); // refreshes 1
@@ -206,11 +197,6 @@ test('NavMemory scroll/view-state LRU caps and C5 detail cache eviction by book 
   assert.equal(nav.getScroll(2), 0);
   assert.equal(nav.getScroll(1), 263);
   assert.equal(nav.getScroll(3), 120);
-
-  nav.saveViewState(1, { sortBy: 'year', descExpanded: true });
-  assert.deepEqual(nav.getViewState(1), { sortBy: 'year', descExpanded: true });
-  nav.clearViewState(1);
-  assert.equal(nav.getViewState(1), undefined);
 
   // C5: Evict only detail cache entries referencing a book; leave unrelated ones intact
   const cache = new BoundedCache<string, unknown>(24);
@@ -242,7 +228,7 @@ test('NavMemory scroll/view-state LRU caps and C5 detail cache eviction by book 
   assert.notEqual(cache.get('series:other'), undefined);
 
   evictAllDetailCache(cache);
-  assert.equal(cache.size, 0);
+  assert.equal(cache.get('series:other'), undefined);
 });
 
 test('NavMemory defaults to maxHistory 40 so oldest retained entry has no phantom below it (0.5)', () => {

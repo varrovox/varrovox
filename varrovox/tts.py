@@ -535,9 +535,6 @@ class Kokoro:
         self.hits = self.misses = 0
         self._infer_count = 0
 
-    def flush_cache_writes(self):
-        flush_tts_cache_writes()
-
     @property
     def vocab(self) -> dict[str, int]:
         if self._vocab is None:

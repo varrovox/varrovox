@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 
 import type { BookDetail, ChapterStatus } from '../src/lib/api.ts';
 import {
-  buildHeroFacts,
   buildHeroMetaFacts,
   computeBookFlags,
   computeBookPosition,
@@ -11,13 +10,8 @@ import {
   computeHeroStatus,
   computeReaderDownloads,
   filterBookChapters,
-  formatBookDuration,
-  formatChapterClock,
-  formatFinishedRelative,
   isCurrentChapter,
   isEarlierChapter,
-  isFinishedBook,
-  prettyGenre,
   primaryBookActionLabel,
 } from '../src/lib/book.ts';
 
@@ -107,7 +101,6 @@ test('computeBookFlags mirrors legacy book-kind predicates', () => {
   assert.equal(synced.isImported, false);
   assert.equal(synced.isAudioOnly, false);
   assert.equal(synced.isReadyToSync, false);
-  assert.equal(synced.renderPct, 100);
 
   const audioOnly = computeBookFlags(
     makeDetail({
@@ -125,9 +118,7 @@ test('computeBookFlags mirrors legacy book-kind predicates', () => {
       extra: { external_audio_tracks: 12 },
     })
   );
-  assert.equal(readyToSync.isExternal, true);
   assert.equal(readyToSync.needsExtract, true);
-  assert.equal(readyToSync.hasExternalAudio, true);
   assert.equal(readyToSync.isReadyToSync, true);
 
   const zeroCopy = computeBookFlags(
@@ -216,16 +207,9 @@ test('primaryBookActionLabel follows exact legacy chain in sentence case', () =>
   );
 });
 
-test('prettyGenre and buildHeroFacts match legacy logic', () => {
-  assert.equal(prettyGenre('BUS050000 BUSINESS & ECONOMICS / Personal Finance / General'), 'Personal Finance');
-  assert.equal(prettyGenre('FIC028000 FICTION / SCIENCE FICTION / GENERAL'), 'Science Fiction');
-  assert.equal(prettyGenre('Science Fiction, Space Opera'), 'Science Fiction, Space Opera');
-  assert.equal(prettyGenre('#genre'), '');
-  assert.equal(prettyGenre('Audiobook'), '');
-  assert.equal(prettyGenre(''), '');
-
+test('buildHeroMetaFacts formats duration and chapter counts', () => {
   assert.deepEqual(buildHeroMetaFacts(makeDetail()), ['8h 49m', '3 chapters']);
-  assert.deepEqual(buildHeroFacts(makeDetail()), ['8h 49m', '3 chapters', 'Science Fiction']);
+  assert.deepEqual(buildHeroMetaFacts(makeDetail({ summary: { total_duration_ms: 95000 } })), ['1m 35s', '3 chapters']);
 
   // Imported synced book with partial unrendered chapters shows "N synced chapters"
   const partialImported = makeDetail({
@@ -237,7 +221,7 @@ test('prettyGenre and buildHeroFacts match legacy logic', () => {
       makeChapter({ index: 3, rendered: false }),
     ],
   });
-  assert.deepEqual(buildHeroFacts(partialImported), ['1h 0m', '2 synced chapters']);
+  assert.deepEqual(buildHeroMetaFacts(partialImported), ['1h 0m', '2 synced chapters']);
 });
 
 test('computeHeroStatus covers all book kinds and finished timestamps', () => {
@@ -289,9 +273,17 @@ test('computeHeroStatus covers all book kinds and finished timestamps', () => {
     },
   });
   assert.equal(computeHeroStatus(finished, now)?.text, 'Finished 3 days ago');
-  assert.equal(formatFinishedRelative('2026-06-09T12:00:00Z', now), 'yesterday');
-  assert.equal(formatBookDuration(95000), '1m 35s');
-  assert.equal(formatChapterClock(760000), '12:40');
+  const finishedYesterday = makeDetail({
+    progress: {
+      book_slug: 'sample-book',
+      chapter_file: '03-end.md',
+      sentence_id: '',
+      position_ms: 0,
+      finished_at: '2026-06-09T12:00:00Z',
+      updated_at: '2026-06-09T12:00:00Z',
+    },
+  });
+  assert.equal(computeHeroStatus(finishedYesterday, now)?.text, 'Finished yesterday');
 });
 
 test('filterBookChapters, isCurrentChapter, isEarlierChapter, computeBookPosition, and availability', () => {
@@ -448,7 +440,6 @@ test('finished status and percent trust detail.progress over stale summary.progr
     },
   });
 
-  assert.equal(isFinishedBook(rereadOffline), false);
   assert.equal(computeBookFlags(rereadOffline).isFinished, false);
   assert.equal(primaryBookActionLabel(rereadOffline), 'Continue');
   assert.equal(computeHeroStatus(rereadOffline)?.text, 'Synced');

@@ -72,7 +72,7 @@ export interface StudioTabCounts {
   fixes: number;
 }
 
-export function isUrlToken(word: string): boolean {
+function isUrlToken(word: string): boolean {
   return /^https?:\/\//i.test(word) || /^www\./i.test(word);
 }
 
@@ -119,7 +119,7 @@ const BACKMATTER_TITLE_RE = new RegExp(
 const BACKMATTER_CONT_PREV_RE =
   /(?:notes?|endnotes?|footnotes?|maps?|illustrations?|plates?|appendi(?:x|ces)|glossar(?:y|ies))/i;
 
-export function isBackmatterChapter(title: string): boolean {
+function isBackmatterChapter(title: string): boolean {
   const t = (title || '').replace(/\s+/g, ' ').trim().replace(/[.:]+$/, '');
   if (!t) return false;
   if (t.startsWith('*')) return true;
@@ -651,7 +651,7 @@ export function collectProposalScriptChapters(proposals: readonly ProposalRow[])
   return out;
 }
 
-export function lookupProposalSentenceText(
+function lookupProposalSentenceText(
   chapterFile: string,
   sentenceId: string,
   scriptsByChapter?: Readonly<Record<string, ChapterScriptView | null | undefined>>

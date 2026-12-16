@@ -278,7 +278,7 @@ func (s *Service) syncGutenbergLocked(ctx context.Context) (int, error) {
 	existingCount, _, existingETag, _ := s.Catalog.Info()
 	schemaMismatch := s.Catalog.SchemaVersion() != db.GutenbergCatalogSchemaVersion
 
-	u := strings.TrimRight(s.GutenbergBaseURL, "/") + "/cache/epub/feeds/pg_catalog.csv.gz"
+	u := defaultGutenbergBaseURL + "/cache/epub/feeds/pg_catalog.csv.gz"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return existingCount, err
@@ -358,7 +358,7 @@ func (s *Service) DownloadGutenbergEPUB(ctx context.Context, gutenbergID int, de
 		return "", err
 	}
 
-	base := strings.TrimRight(s.GutenbergBaseURL, "/")
+	base := defaultGutenbergBaseURL
 	candidates := []string{
 		fmt.Sprintf("%s/cache/epub/%d/pg%d-images-3.epub", base, gutenbergID, gutenbergID),
 		fmt.Sprintf("%s/cache/epub/%d/pg%d-images.epub", base, gutenbergID, gutenbergID),
@@ -523,7 +523,7 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 		return "", nil
 	}
 
-	u := fmt.Sprintf("%s/cache/epub/%d/pg%d.rdf", strings.TrimRight(s.GutenbergBaseURL, "/"), gutenbergID, gutenbergID)
+	u := fmt.Sprintf("%s/cache/epub/%d/pg%d.rdf", defaultGutenbergBaseURL, gutenbergID, gutenbergID)
 	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 

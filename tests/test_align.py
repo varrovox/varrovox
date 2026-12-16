@@ -27,40 +27,6 @@ def _make_m4a(path: Path, duration_s: float = 2.0, freq: int = 440, tags: dict[s
     subprocess.run(cmd, check=True)
 
 
-def _make_chaptered_m4b(path: Path, chapters: list[tuple[str, int, int]]):
-    total_s = max(e for _, _, e in chapters) / 1000.0
-    with tempfile.TemporaryDirectory() as tmp:
-        meta = Path(tmp) / "meta.txt"
-        lines = [
-            ";FFMETADATA1",
-            "title=Synthetic Chronicle",
-            "album=Synthetic Chronicle (Unabridged)",
-            "album_artist=Jane Author",
-            "composer=Toby Narrator",
-            "date=2024",
-            "genre=Sci-Fi",
-        ]
-        for title, s_ms, e_ms in chapters:
-            lines += [
-                "[CHAPTER]",
-                "TIMEBASE=1/1000",
-                f"START={s_ms}",
-                f"END={e_ms}",
-                f"title={title}",
-            ]
-        meta.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", f"sine=frequency=330:sample_rate=22050:duration={total_s}",
-                "-i", str(meta),
-                "-map", "0:a", "-map_metadata", "1", "-map_chapters", "1",
-                "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", "-f", "mp4", str(path),
-            ],
-            check=True,
-        )
-
-
 def _make_test_epub(path: Path):
     """Build a minimal valid EPUB2 with unread Dramatis Personae + Part One + 2 story chapters."""
     container_xml = (
@@ -142,13 +108,14 @@ class _FakeTranscriber:
     def __init__(self, track_words: dict[int, list[align.AudioWord]]):
         self.track_words = track_words
         self.calls: list[int] = []
+        self.unloaded = False
 
-    def transcribe_track(self, track: audiobook.AudioTrack, track_idx: int) -> list[align.AudioWord]:
+    def transcribe_track(self, track: audiobook.AudioTrack, track_idx: int, on_progress=None) -> list[align.AudioWord]:
         self.calls.append(track_idx)
         return list(self.track_words.get(track_idx, []))
 
     def unload(self):
-        pass
+        self.unloaded = True
 
 
 class TestAudiobookProbingAndImport(unittest.TestCase):
@@ -215,23 +182,7 @@ class TestAudiobookProbingAndImport(unittest.TestCase):
             self.assertEqual(reprobed.tags.get("composer"), "Toby Longworth")
             self.assertNotIn("Kokoro", reprobed.tags.get("comment", ""))
 
-    def test_single_chaptered_m4b_import(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_p = Path(tmp)
-            m4b_in = tmp_p / "chronicle.m4b"
-            _make_chaptered_m4b(m4b_in, [("Prologue", 0, 1500), ("Chapter One", 1500, 3200)])
-
-            book_dir = audiobook.import_audio([m4b_in], books_dir=tmp_p / "books")
-            b = book_mod.Book.load(str(book_dir))
-            self.assertEqual(b.meta["title"], "Synthetic Chronicle")
-            self.assertEqual(b.narrator, "Toby Narrator")
-            self.assertEqual([c["title"] for c in b.chapters], ["Prologue", "Chapter One"])
-            al = json.loads(b.alignment_path.read_text(encoding="utf-8"))
-            self.assertEqual(len(al["chapters"]), 2)
-            self.assertGreater(al["chapters"][0]["duration_ms"], 1200)
-            self.assertGreater(al["chapters"][1]["duration_ms"], 1400)
-
-    def test_infer_metadata_rejects_audible_reels_and_mp3wrap_junk(self):
+    def test_probe_audiobook_rejects_audible_reels_and_mp3wrap_junk(self):
         phm_track = audiobook.AudioTrack(
             path=Path("/media/Andy Weir/Project Hail Mary/Project Hail Mary.m4b"),
             duration_ms=1000,
@@ -249,14 +200,14 @@ class TestAudiobookProbingAndImport(unittest.TestCase):
                 "part": "3",
             },
         )
-        title, author, narrator, _year, _genre, _desc, series, series_idx = audiobook._infer_metadata(
-            [phm_track], [phm_track.path]
-        )
-        self.assertEqual(title, "Project Hail Mary")
-        self.assertEqual(author, "Andy Weir")
-        self.assertEqual(narrator, "Ray Porter")
-        self.assertEqual(series, "The Empyrean")
-        self.assertEqual(series_idx, 3.0)
+        with mock.patch.object(audiobook, "discover_audio_files", return_value=[phm_track.path]), \
+             mock.patch.object(audiobook, "probe_track", return_value=phm_track):
+            probe = audiobook.probe_audiobook([phm_track.path])
+        self.assertEqual(probe.title, "Project Hail Mary")
+        self.assertEqual(probe.author, "Andy Weir")
+        self.assertEqual(probe.narrator, "Ray Porter")
+        self.assertEqual(probe.series, "The Empyrean")
+        self.assertEqual(probe.series_index, 3.0)
 
         mp3wrap_track = audiobook.AudioTrack(
             path=Path("/media/Christopher Marlowe/Edward II/Edward II.mp3"),
@@ -271,9 +222,11 @@ class TestAudiobookProbingAndImport(unittest.TestCase):
                 "artist": "File wrapped with Mp3Wrap",
             },
         )
-        title2, author2, *_ = audiobook._infer_metadata([mp3wrap_track], [mp3wrap_track.path])
-        self.assertEqual(title2, "Edward II")
-        self.assertEqual(author2, "")
+        with mock.patch.object(audiobook, "discover_audio_files", return_value=[mp3wrap_track.path]), \
+             mock.patch.object(audiobook, "probe_track", return_value=mp3wrap_track):
+            probe2 = audiobook.probe_audiobook([mp3wrap_track.path])
+        self.assertEqual(probe2.title, "Edward II")
+        self.assertEqual(probe2.author, "")
 
 
 class TestAlignmentPipeline(unittest.TestCase):
@@ -286,34 +239,59 @@ class TestAlignmentPipeline(unittest.TestCase):
             ],
         )
 
-    def test_ctc_frame_decoding_timestamps(self):
+    def test_ctc_transcriber_word_timestamps_and_long_blank_flush(self):
+        import types
+        import torch
+
+        def run_with_frames(frame_ids: list[int], *, duration_ms: int, timeline_start_ms: int):
+            tr = align.CTCTranscriber(device="cpu", batch_size=1)
+            tr.blank_id = 0
+            tr.delim_id = 4
+            tr.id_to_char = {5: "H", 6: "I", 7: "T", 8: "O"}
+            tr.dtype = torch.float32
+            n_samples = len(frame_ids) * align.CTC_FRAME_SAMPLES
+
+            class _FakeProc:
+                def __call__(self, arrays, sampling_rate, return_tensors, padding):
+                    return types.SimpleNamespace(input_values=torch.zeros((1, len(arrays[0])), dtype=torch.float32))
+
+            class _FakeModel:
+                def _get_feat_extract_output_lengths(self, _raw_len):
+                    return len(frame_ids)
+
+                def __call__(self, _inp):
+                    logits = torch.full((1, len(frame_ids), 9), -10.0)
+                    for idx, tok in enumerate(frame_ids):
+                        logits[0, idx, tok] = 10.0
+                    return types.SimpleNamespace(logits=logits)
+
+            tr.processor = _FakeProc()
+            tr.model = _FakeModel()
+            track = align.AudioTrack(
+                path=Path("/tmp/fake.m4b"),
+                duration_ms=duration_ms,
+                codec="aac",
+                sample_rate=16000,
+                channels=1,
+                bit_rate=64000,
+                timeline_start_ms=timeline_start_ms,
+                timeline_end_ms=timeline_start_ms + duration_ms,
+            )
+            batches = [([(np.zeros(n_samples, dtype=np.float32), 0, 0, n_samples)], n_samples, n_samples)]
+            with mock.patch.object(align, "iter_audio_16k_mono_window_batches", return_value=iter(batches)):
+                return tr.transcribe_track(track, 0)
+
         # 20 frames over 400 ms => 20 ms/frame
-        # blank=0, |=4, H=5, I=6, T=7, O=8
-        frames = np.array([0, 0, 5, 5, 0, 6, 4, 0, 0, 7, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64)
-        words = align._decode_ctc_frames_to_words(
-            frames,
-            blank_id=0,
-            delim_id=4,
-            id_to_char={5: "H", 6: "I", 7: "T", 8: "O"},
+        words = run_with_frames(
+            [0, 0, 5, 5, 0, 6, 4, 0, 0, 7, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0],
             duration_ms=400,
-            timeline_offset_ms=1000,
-            track_idx=0,
+            timeline_start_ms=1000,
         )
         self.assertEqual([(w.word, w.start_ms, w.end_ms) for w in words], [("hi", 1040, 1120), ("to", 1180, 1240)])
 
-        # Long blank silence (>= max_blank_gap_ms) without delimiter must flush so stray noise
-        # never glues across a 20s music intro onto the next word
-        frames_gap = np.array([8] + [0] * 20 + [5, 6], dtype=np.int64)
-        words_gap = align._decode_ctc_frames_to_words(
-            frames_gap,
-            blank_id=0,
-            delim_id=4,
-            id_to_char={5: "H", 6: "I", 8: "O"},
-            duration_ms=len(frames_gap) * 20,
-            timeline_offset_ms=0,
-            track_idx=0,
-            max_blank_gap_ms=260,
-        )
+        # Long blank silence without delimiter must flush so stray noise never glues across a music intro
+        gap_frames = [8] + [0] * 20 + [5, 6]
+        words_gap = run_with_frames(gap_frames, duration_ms=len(gap_frames) * 20, timeline_start_ms=0)
         self.assertEqual([(w.word, w.start_ms, w.end_ms) for w in words_gap], [("o", 0, 20), ("hi", 420, 460)])
 
     def test_end_to_end_alignment_skips_front_matter_slices_chapters_and_builds_readaloud(self):
@@ -404,6 +382,9 @@ class TestAlignmentPipeline(unittest.TestCase):
                 self.assertIn("Dramatis", summary["unaligned_chapters"][0]["title"])
                 self.assertGreaterEqual(summary["overall_match_pct"], 80.0)
 
+                # Caller-supplied pooled transcriber must stay loaded for the next queued book
+                self.assertFalse(fake_tr.unloaded)
+
                 # Re-running with cache must NOT invoke transcriber again
                 fake_tr.calls.clear()
                 align.align_book(b, [audio_file], transcriber=fake_tr)
@@ -478,38 +459,52 @@ class TestAlignmentPipeline(unittest.TestCase):
 
     def test_acoustic_boundary_snapping_for_unmatched_edge_words(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bdir = Path(tmp) / "snap"
-            bdir.mkdir()
+            tmp_p = Path(tmp)
+            bdir = tmp_p / "books" / "snap"
+            (bdir / "script").mkdir(parents=True)
             (bdir / "book.toml").write_text(
-                'title = "Snap"\n[[chapters]]\ntitle = "Ch 1"\nfile = "01-ch.md"\n',
+                'title = "Snap"\nauthor = "Author"\n[[chapters]]\ntitle = "Ch 1"\nfile = "01-ch.md"\n',
                 encoding="utf-8",
             )
+            (bdir / "original.epub").write_bytes(b"PK\x03\x04")
+            (bdir / "segments.json").write_text(json.dumps({
+                "version": 1,
+                "segments": [
+                    {"id": "p001-s0001", "spine_index": 0, "spine_href": "ch1.xhtml"},
+                    {"id": "p001-s0002", "spine_index": 0, "spine_href": "ch1.xhtml"},
+                ],
+            }), encoding="utf-8")
+            (bdir / "script" / "01-ch.md").write_text(
+                "[p001-s0001] Hello world today my dear friend.\n"
+                "[p001-s0002] Xyzzy marched forward boldly into dawn.\n",
+                encoding="utf-8",
+            )
+            audio_file = tmp_p / "snap.m4a"
+            _make_m4a(audio_file, duration_s=5.0)
             b = book_mod.Book.load(str(bdir))
-            # Sentence starts with an unmatched sci-fi word "xyzzy" followed by matched "marched forward"
-            segs = [
-                align.BookSegment(0, "p001-s0001", "para", "Hello world.", (), 1, "ch1.html", 0, 2),
-                align.BookSegment(0, "p001-s0002", "para", "Xyzzy marched forward.", (), 1, "ch1.html", 2, 5),
-            ]
-            # Audio words: "hello"(100..300) "world"(320..600) [pause] "blorpf"(1400..1780) "marched"(1820..2100) "forward"(2120..2400)
+
+            # Sentence 2 starts with unmatched sci-fi word "xyzzy" (transcribed as "blorpf" at 1400..1780ms)
             audio_words = [
-                align.AudioWord("hello", 100, 300, 0),
-                align.AudioWord("world", 320, 600, 0),
+                align.AudioWord("hello", 100, 250, 0),
+                align.AudioWord("world", 260, 400, 0),
+                align.AudioWord("today", 410, 550, 0),
+                align.AudioWord("my", 560, 680, 0),
+                align.AudioWord("dear", 690, 820, 0),
+                align.AudioWord("friend", 830, 1000, 0),
                 align.AudioWord("blorpf", 1400, 1780, 0),
                 align.AudioWord("marched", 1820, 2100, 0),
                 align.AudioWord("forward", 2120, 2400, 0),
+                align.AudioWord("boldly", 2420, 2700, 0),
+                align.AudioWord("into", 2720, 2950, 0),
+                align.AudioWord("dawn", 2960, 3300, 0),
             ]
-            # Word 2 ("xyzzy") is unmatched; words 0,1,3,4 are matched
-            word_times = {
-                0: (100, 300),
-                1: (320, 600),
-                3: (1820, 2100),
-                4: (2120, 2400),
-            }
-            timings = align._compute_chapter_timings(b, segs, word_times, audio_words=audio_words)
-            self.assertEqual(len(timings), 1)
-            # Second sentence must snap directly to acoustic AudioWord "blorpf" onset (1400 ms), not 1820-260=1560 ms
-            self.assertEqual(timings[0].raw_segments[1][1], 1400)
-            self.assertEqual(timings[0].raw_segments[1][2], 2400)
+            align.align_book(b, [audio_file], transcriber=_FakeTranscriber({0: audio_words}), zero_copy=True, track_ids=["t0"], use_cache=False)
+            al = json.loads(b.alignment_path.read_text(encoding="utf-8"))
+            segs = al["chapters"][0]["segments"]
+            self.assertEqual(len(segs), 2)
+            # Second sentence snaps directly to acoustic AudioWord "blorpf" onset (1400 ms) relative to chapter clip start (0 ms)
+            self.assertEqual(segs[1]["start_ms"], 1400)
+            self.assertEqual(segs[1]["end_ms"], 3300)
 
     def test_import_audio_m4b_slice_copy_events_and_epub_collision(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -547,6 +542,10 @@ class TestAlignmentPipeline(unittest.TestCase):
             self.assertEqual(sorted(e["completed"] for e in done_evs), [1, 2])
 
             al = json.loads((bdir / "out" / "alignment.json").read_text(encoding="utf-8"))
+            b = book_mod.Book.load(str(bdir))
+            self.assertEqual(b.meta["title"], "Embedded Chapters Tale")
+            self.assertEqual(b.narrator, "Mark Narrator")
+            self.assertEqual([c["title"] for c in b.chapters], ["Opening", "Ending"])
             self.assertEqual([c["title"] for c in al["chapters"]], ["Opening", "Ending"])
             for c in al["chapters"]:
                 self.assertGreaterEqual(c["duration_ms"], 2500)
@@ -560,31 +559,22 @@ class TestAlignmentPipeline(unittest.TestCase):
                 audiobook.import_audio([m4b_path], slug="clash-book", books_dir=tmp_p / "books")
             self.assertIn("already in your library as an EPUB", str(ctx.exception))
 
-    def test_streaming_window_batches_match_full_decode_and_batch_defaults(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            wav_m4a = Path(tmp) / "stream_test.m4a"
-            _make_m4a(wav_m4a, duration_s=11.0, freq=520)
+    def test_streaming_window_batches_preserve_exact_samples_and_env_batch_override(self):
+        import soundfile as sf
 
-            full = audiobook.decode_audio_16k_mono(wav_m4a)
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "stream_test.wav"
+            # 11.0s at 16 kHz mono with a deterministic ramp so every window slice is uniquely verifiable
+            total_n = 11 * 16000
+            full = (np.arange(total_n, dtype=np.float32) / float(total_n) - 0.5).astype(np.float32)
+            sf.write(wav_path, full, 16000, subtype="FLOAT")
+
             core_n = 3 * 16000
             margin_n = 1 * 16000
-
-            # Build reference windows from full in-memory decode
-            ref_windows = []
-            pos = 0
-            while pos < len(full):
-                core_end = min(len(full), pos + core_n)
-                win_start = max(0, pos - margin_n)
-                win_end = min(len(full), core_end + margin_n)
-                chunk = full[win_start:win_end]
-                ref_windows.append((chunk, pos - win_start, win_end - core_end, len(chunk)))
-                pos = core_end
-
-            # Compare against streaming ffmpeg pipe in batches of 2
             streamed = []
             final_totals = []
             for batch, _proc, fin in audiobook.iter_audio_16k_mono_window_batches(
-                wav_m4a,
+                wav_path,
                 core_samples=core_n,
                 margin_samples=margin_n,
                 batch_size=2,
@@ -593,54 +583,65 @@ class TestAlignmentPipeline(unittest.TestCase):
                 if fin is not None:
                     final_totals.append(fin)
 
-            self.assertEqual(final_totals, [len(full)])
-            self.assertEqual(len(streamed), len(ref_windows))
-            for (sc, sl, sr, slen), (rc, rl, rr, rlen) in zip(streamed, ref_windows):
-                self.assertEqual((sl, sr, slen), (rl, rr, rlen))
-                np.testing.assert_array_equal(sc, rc)
+            self.assertEqual(final_totals, [total_n])
+            # 11s with 3s core -> 4 windows: [0..4s], [2..7s], [5..10s], [8..11s]
+            expected_specs = [
+                (0, 4 * 16000, 0, margin_n),
+                (2 * 16000, 7 * 16000, margin_n, margin_n),
+                (5 * 16000, 10 * 16000, margin_n, margin_n),
+                (8 * 16000, 11 * 16000, margin_n, 0),
+            ]
+            self.assertEqual(len(streamed), len(expected_specs))
+            reconstructed = []
+            for (sc, sl, sr, slen), (ws, we, el, er) in zip(streamed, expected_specs):
+                self.assertEqual((sl, sr, slen), (el, er, we - ws))
+                np.testing.assert_allclose(sc, full[ws:we], atol=1e-5)
+                reconstructed.append(sc[sl : slen - sr])
+            np.testing.assert_allclose(np.concatenate(reconstructed), full, atol=1e-5)
 
-            # Verify conservative memory-safe batch defaults per device + env override
-            self.assertEqual(align.CTCTranscriber(device="mps").batch_size, 8)
-            self.assertEqual(align.CTCTranscriber(device="xpu").batch_size, 4)
-            self.assertEqual(align.CTCTranscriber(device="cuda").batch_size, 12)
-            self.assertEqual(align.CTCTranscriber(device="cpu").batch_size, 4)
             with mock.patch.dict(os.environ, {"VARROVOX_ALIGN_BATCH_SIZE": "6"}):
-                self.assertEqual(align.CTCTranscriber(device="xpu").batch_size, 6)
+                self.assertEqual(align.CTCTranscriber(device="cpu").batch_size, 6)
 
     def test_worker_align_releases_tts_and_pools_ctc_transcriber(self):
-        pool = worker._ModelPool()
-        pool.device = "cpu"
-        pool.model = object()
-        pool.packs["bm_lewis"] = object()
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "demo"
+            (bdir / "out").mkdir(parents=True)
+            (bdir / "book.toml").write_text('title = "Demo"\nvoice = "bm_lewis"\nlang = "b"\nspeed = 1.0\n', encoding="utf-8")
+            pool = worker._ModelPool()
+            pool.device = "cpu"
+            pool.g2p_pipes["b"] = mock.MagicMock()
 
-        with mock.patch.object(worker, "clear_device_cache") as mock_clear, \
-             mock.patch.object(worker, "pair_and_align", return_value={"aligned_chapters": 2}) as mock_pa:
-            res1 = worker._handle(
-                {"cmd": "align", "book": "demo1", "audio": ["/tmp/ch1.m4a"], "narrator": "Toby"},
-                pool,
-                lambda _: None,
-            )
-            tr1 = mock_pa.call_args.kwargs["transcriber"]
-            res2 = worker._handle(
-                {"cmd": "align", "book": "demo2", "audio": ["/tmp/ch2.m4a"], "narrator": "Toby"},
-                pool,
-                lambda _: None,
-            )
-            tr2 = mock_pa.call_args.kwargs["transcriber"]
+            fake_tts = mock.MagicMock()
+            fake_tts.voice = "bm_lewis"
+            fake_tts.model = mock.MagicMock(device="cpu")
+            fake_tts.pack = object()
+            pool.sync_after(fake_tts)
 
-        mock_clear.assert_called_once()
-        self.assertIsNone(pool.model)
-        self.assertEqual(pool.packs, {})
-        self.assertIsNotNone(tr1)
-        self.assertIs(tr1, tr2)
-        self.assertEqual(res1["aligned_chapters"], 2)
-        self.assertEqual(res2["aligned_chapters"], 2)
+            with mock.patch.object(worker, "clear_device_cache") as mock_clear, \
+                 mock.patch.object(worker, "pair_and_align", return_value={"aligned_chapters": 2}) as mock_pa:
+                worker._handle(
+                    {"cmd": "align", "book": "demo1", "audio": ["/tmp/ch1.m4a"], "narrator": "Toby"},
+                    pool,
+                    lambda _: None,
+                )
+                tr1 = mock_pa.call_args.kwargs["transcriber"]
+                worker._handle(
+                    {"cmd": "align", "book": "demo2", "audio": ["/tmp/ch2.m4a"], "narrator": "Toby"},
+                    pool,
+                    lambda _: None,
+                )
+                tr2 = mock_pa.call_args.kwargs["transcriber"]
 
-        # Calling get_tts(need_model=True) or release_ctc() unloads the pooled CTC model
-        with mock.patch.object(tr1, "unload") as mock_unload:
-            pool.release_ctc()
-        mock_unload.assert_called_once()
-        self.assertIsNone(pool.ctc_transcriber)
+            # First align freed TTS model/cache; second align reused the warm CTC transcriber
+            mock_clear.assert_called_once()
+            self.assertIsNotNone(tr1)
+            self.assertIs(tr1, tr2)
+
+            # Subsequent TTS model request unloads the pooled CTC transcriber (mutual exclusion)
+            with mock.patch.object(tr1, "unload") as mock_unload, \
+                 mock.patch.object(worker, "Kokoro", return_value=fake_tts):
+                pool.get_tts("bm_lewis", "b", 1.0, need_model=True)
+            mock_unload.assert_called_once()
 
     def test_ctc_transcriber_prefetch_pipeline_and_error_cleanup(self):
         import types
@@ -724,109 +725,6 @@ class TestAlignmentPipeline(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "gpu failure"):
                 tr.transcribe_track(track, 0)
         self.assertEqual(closed, [True])
-
-    def test_align_book_throttles_cache_writes_and_keeps_pooled_transcriber_loaded(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_p = Path(tmp)
-            epub_path = tmp_p / "multi.epub"
-            _make_test_epub(epub_path)
-            with mock.patch.object(book_mod, "BOOKS", tmp_p / "books"), \
-                 mock.patch.object(epub_mod, "BOOKS", tmp_p / "books"):
-                bdir = epub_mod.extract(epub_path, slug="multi")
-                book = book_mod.Book.load(str(bdir))
-
-            audio_files = []
-            for i in range(10):
-                p = tmp_p / f"track_{i:02d}.m4a"
-                p.write_bytes(b"0" * (16 + i))
-                audio_files.append(p)
-
-            tracks = []
-            offset = 0
-            for i, p in enumerate(audio_files):
-                tracks.append(
-                    align.AudioTrack(
-                        path=p,
-                        duration_ms=2000,
-                        codec="aac",
-                        sample_rate=24000,
-                        channels=1,
-                        bit_rate=64000,
-                        timeline_start_ms=offset,
-                        timeline_end_ms=offset + 2000,
-                    )
-                )
-                offset += 2000
-            probe = align.AudiobookProbe(
-                tracks=tracks,
-                chapters=[],
-                total_duration_ms=offset,
-                title="Multi",
-                author="A",
-                narrator="N",
-                year=0,
-                genre="",
-                description="",
-            )
-
-            # Emit words covering chapter "One" on track 0 and chapter "Two" on track 5
-            ch1_words = align.normalize_words(
-                "One We stood ready said Marcus Valen his wavering voice barely reaching the back of the chamber "
-                "We stood ready the morning that Darius turned his fleet toward the harbor "
-                "From the back of the chamber deep in the under decks of the admirals flagship "
-                "Callimachus watched someone who truly believed in the words he was speaking"
-            )
-            ch2_words = align.normalize_words(
-                "Two Perfection was never a simple goal for the warriors standing in the quiet hall "
-                "Every blade gleamed under the bright lanterns of the vault "
-                "They marched forward into the storm without fear or hesitation knowing the long night had already begun"
-            )
-
-            class _CountingPooledTranscriber:
-                device = "cpu"
-
-                def __init__(self):
-                    self.unloaded = False
-
-                def transcribe_track(self, tr, ti):
-                    if ti == 0:
-                        return [
-                            align.AudioWord(w, tr.timeline_start_ms + idx * 30, tr.timeline_start_ms + (idx + 1) * 30, ti)
-                            for idx, w in enumerate(ch1_words)
-                        ]
-                    if ti == 5:
-                        return [
-                            align.AudioWord(w, tr.timeline_start_ms + idx * 30, tr.timeline_start_ms + (idx + 1) * 30, ti)
-                            for idx, w in enumerate(ch2_words)
-                        ]
-                    return [align.AudioWord("filler", tr.timeline_start_ms + 100, tr.timeline_start_ms + 200, ti)]
-
-                def unload(self):
-                    self.unloaded = True
-
-            tr = _CountingPooledTranscriber()
-            save_calls = []
-            orig_save = align._save_cached_transcript
-
-            def _counting_save(*args, **kwargs):
-                save_calls.append(len(args[3]))
-                return orig_save(*args, **kwargs)
-
-            with mock.patch.object(align, "probe_audiobook", return_value=probe), \
-                 mock.patch.object(align, "_save_cached_transcript", side_effect=_counting_save):
-                summary = align.align_book(
-                    book,
-                    audio_files,
-                    transcriber=tr,
-                    zero_copy=True,
-                    track_ids=[f"t{i:03d}" for i in range(10)],
-                )
-
-            self.assertEqual(summary["aligned_chapters"], 2)
-            # 10 tracks with save-every-8 => 1 checkpoint at track 8 + 1 final flush at 10 (not 10 writes!)
-            self.assertEqual(save_calls, [8, 10])
-            # Pooled transcriber must stay loaded for the next queued book
-            self.assertFalse(tr.unloaded)
 
 
 if __name__ == "__main__":

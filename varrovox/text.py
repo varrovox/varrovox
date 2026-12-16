@@ -289,11 +289,6 @@ def parse_script_blocks(md: str) -> list[ScriptBlock]:
     return blocks
 
 
-def parse_script(md: str) -> list[tuple[str, str]]:
-    """Legacy compatibility helper: Script -> [(kind, full_text)]."""
-    return [(b.kind, b.text) for b in parse_script_blocks(md)]
-
-
 _UNICODE_CLEAN_TABLE = str.maketrans({
     "\u00ad": "",   # soft hyphen
     "\u200b": "",   # zero-width space

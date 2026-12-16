@@ -356,14 +356,6 @@ func NewCFJWTVerifier(teamDomain, aud string, client *http.Client) *CFJWTVerifie
 	}
 }
 
-// SetStaticKeys injects public keys directly (useful for unit tests).
-func (v *CFJWTVerifier) SetStaticKeys(keys map[string]*rsa.PublicKey) {
-	v.mu.Lock()
-	v.keys = keys
-	v.lastFetched = v.Now()
-	v.mu.Unlock()
-}
-
 func (v *CFJWTVerifier) Verify(token string) (string, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {

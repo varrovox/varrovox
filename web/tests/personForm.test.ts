@@ -5,15 +5,7 @@ import {
   buildPersonUpsertPayload,
   formatPersonActivity,
   formatPersonMeta,
-  normalizeShelfTags,
 } from '../src/lib/personForm.ts';
-
-test('normalizeShelfTags trims, lowercases, drops blanks and deduplicates', () => {
-  assert.deepEqual(normalizeShelfTags([' Kids ', 'family', '', '  ', 'KIDS', 'Family']), [
-    'kids',
-    'family',
-  ]);
-});
 
 test('buildPersonUpsertPayload refuses adding a shelf-restricted reader with zero shelves', () => {
   const res = buildPersonUpsertPayload({
@@ -77,7 +69,7 @@ test('buildPersonUpsertPayload allows selected shelves when at least one tag is 
     name: '',
     effectiveRole: 'reader',
     shelfScope: 'selected',
-    selectedTags: ['Kids', 'family', 'kids'],
+    selectedTags: [' Kids ', 'family', '', '  ', 'KIDS', 'Family'],
     canDiscover: false,
     discoverTouched: false,
   });

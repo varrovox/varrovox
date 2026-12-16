@@ -51,7 +51,7 @@ export function defaultReaderPrefs(): ReaderPrefs {
   };
 }
 
-export function normalizeReaderTheme(raw: unknown): ReaderTheme {
+function normalizeReaderTheme(raw: unknown): ReaderTheme {
   if (raw === 'auto' || raw === 'light' || raw === 'sepia' || raw === 'ink') return raw;
   if (raw === 'dark') return 'ink';
   return 'auto';

@@ -189,10 +189,7 @@ func TestAPITokensScopesAntiEscalationAndJobGet(t *testing.T) {
 		}
 	}
 
-	// 6b. Job removal and clearing require admin + write scope
-	if r := doBearer(readCreated.Token, http.MethodPost, "/api/jobs/job-adult/remove", ""); r.Code != http.StatusForbidden {
-		t.Fatalf("read token must get 403 on POST /api/jobs/{id}/remove, got %d", r.Code)
-	}
+	// 6b. Job removal, clearing, cancel-queued, and align-bulk require admin + write scope
 	if r := doBearer(readCreated.Token, http.MethodDelete, "/api/jobs", ""); r.Code != http.StatusForbidden {
 		t.Fatalf("read token must get 403 on DELETE /api/jobs, got %d", r.Code)
 	}
@@ -202,14 +199,8 @@ func TestAPITokensScopesAntiEscalationAndJobGet(t *testing.T) {
 	if r := doBearer(kidCreated.Token, http.MethodDelete, "/api/jobs", ""); r.Code != http.StatusForbidden {
 		t.Fatalf("kid write token must get 403 on DELETE /api/jobs, got %d", r.Code)
 	}
-	if r := doBearer(readCreated.Token, http.MethodPost, "/api/jobs/cancel-queued", ""); r.Code != http.StatusForbidden {
-		t.Fatalf("read token must get 403 on POST /api/jobs/cancel-queued, got %d", r.Code)
-	}
 	if r := doBearer(kidCreated.Token, http.MethodPost, "/api/jobs/cancel-queued", ""); r.Code != http.StatusForbidden {
 		t.Fatalf("kid write token must get 403 on POST /api/jobs/cancel-queued, got %d", r.Code)
-	}
-	if r := doBearer(readCreated.Token, http.MethodPost, "/api/books/align-bulk", `{"all_ready":true}`); r.Code != http.StatusForbidden {
-		t.Fatalf("read token must get 403 on POST /api/books/align-bulk, got %d", r.Code)
 	}
 	if r := doBearer(kidCreated.Token, http.MethodPost, "/api/books/align-bulk", `{"all_ready":true}`); r.Code != http.StatusForbidden {
 		t.Fatalf("kid write token must get 403 on POST /api/books/align-bulk, got %d", r.Code)

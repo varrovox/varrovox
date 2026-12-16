@@ -34,10 +34,11 @@ test('ebook filename helpers accept all reflowable ebooks, prose docs, and PDFs'
     assert.equal(isSupportedEbookFilename(bad), false, `expected ${bad} not an ebook`);
   }
 
-  assert.ok(ACCEPTED_EBOOK_EXTENSIONS.includes('.azw3'));
-  assert.ok(ACCEPTED_EBOOK_EXTENSIONS.includes('.pdf'));
-  assert.ok(ACCEPTED_IMPORT_EXTENSIONS.includes('.m4b'));
-  assert.ok(ACCEPTED_IMPORT_EXTENSIONS.includes('.docx'));
+  const importSet = new Set(ACCEPTED_IMPORT_EXTENSIONS.split(','));
+  for (const ext of ACCEPTED_EBOOK_EXTENSIONS.split(',')) {
+    assert.equal(isSupportedEbookFilename(`Sample${ext}`), true, `accept list ext ${ext} must be accepted`);
+    assert.equal(importSet.has(ext), true, `accept list ext ${ext} must be in ACCEPTED_IMPORT_EXTENSIONS`);
+  }
 });
 
 test('formatImportNotice tailors messages for EPUB, convertible ebooks, and PDFs', () => {

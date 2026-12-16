@@ -66,62 +66,63 @@ func TestWatcherStabilizesCachesHashesAndPrunesDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// First tick records size without hashing/enqueuing yet
+	// First tick records size without enqueuing yet
 	w.scanOnce()
-	if len(w.hashCache) != 0 {
-		t.Fatalf("expected size-stabilization wait on first tick")
+	if jobsList, _ := database.ListJobs(10); len(jobsList) != 0 {
+		t.Fatalf("expected size-stabilization wait on first tick, got %d jobs", len(jobsList))
 	}
 
-	// Second tick hashes once, caches hash, enqueues extract, and marks seen
-	w.scanOnce()
-	if len(w.hashCache) != 1 {
-		t.Fatalf("expected 1 cached hash after second tick, got %d", len(w.hashCache))
-	}
-	origEntry := w.hashCache[epubPath]
-	if origEntry.sha == "" {
-		t.Fatalf("expected non-empty cached sha")
-	}
-	seen, _ := database.IsWatchSeen(origEntry.sha)
-	if !seen {
-		t.Fatalf("expected file marked seen after enqueue")
-	}
-
-	// Third tick reuses cached hash without re-enqueuing
+	// Second tick sees stable size, enqueues extract, and marks seen
 	w.scanOnce()
 	jobsList, _ := database.ListJobs(10)
-	if len(jobsList) != 1 {
-		t.Fatalf("expected exactly 1 extract job, got %d", len(jobsList))
+	if len(jobsList) != 1 || jobsList[0].Kind != "extract" {
+		t.Fatalf("expected 1 extract job after second tick, got %+v", jobsList)
 	}
 
-	// Deleting file prunes in-memory maps
+	// Third tick deduplicates unchanged file without re-enqueuing
+	w.scanOnce()
+	if jobsList, _ := database.ListJobs(10); len(jobsList) != 1 {
+		t.Fatalf("expected still 1 extract job on third tick, got %d", len(jobsList))
+	}
+
+	// Replacing deleted file with new content requires stabilization again and enqueues a second extract
 	_ = os.Remove(epubPath)
 	w.scanOnce()
-	if len(w.seenSize) != 0 || len(w.hashCache) != 0 {
-		t.Fatalf("expected maps pruned after delete: seenSize=%d hashCache=%d", len(w.seenSize), len(w.hashCache))
+	if err := os.WriteFile(epubPath, []byte("updated epub content v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.scanOnce()
+	if jobsList, _ := database.ListJobs(10); len(jobsList) != 1 {
+		t.Fatalf("expected new file to wait one tick for stabilization, got %d jobs", len(jobsList))
+	}
+	w.scanOnce()
+	if jobsList, _ := database.ListJobs(10); len(jobsList) != 2 {
+		t.Fatalf("expected second extract job for updated file, got %d", len(jobsList))
 	}
 }
 
-func TestExportArtifactPreservesLayout(t *testing.T) {
+func TestExportArtifactEdgeCases(t *testing.T) {
 	tmp := t.TempDir()
-	fmtRoot := filepath.Join(tmp, "out", "m4b")
-	src := filepath.Join(fmtRoot, "Author Name", "Book (2024)", "Book.m4b")
+	src := filepath.Join(tmp, "outside", "Book.m4b")
 	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(src, []byte("m4b-bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := ExportArtifact(src, filepath.Join(tmp, "out", "m4b"), ""); err == nil {
+		t.Fatal("expected error when export destination directory is empty")
+	}
 	destRoot := filepath.Join(tmp, "exports")
-	dst, err := ExportArtifact(src, fmtRoot, destRoot)
+	dst, err := ExportArtifact(src, filepath.Join(tmp, "out", "m4b"), destRoot)
 	if err != nil {
-		t.Fatalf("export artifact: %v", err)
+		t.Fatalf("export artifact outside formatRoot: %v", err)
 	}
-	want := filepath.Join(destRoot, "Author Name", "Book (2024)", "Book.m4b")
+	want := filepath.Join(destRoot, "Book.m4b")
 	if dst != want {
-		t.Fatalf("expected %q, got %q", want, dst)
+		t.Fatalf("expected fallback to basename %q, got %q", want, dst)
 	}
-	raw, err := os.ReadFile(dst)
-	if err != nil || string(raw) != "m4b-bytes" {
+	if raw, err := os.ReadFile(dst); err != nil || string(raw) != "m4b-bytes" {
 		t.Fatalf("unexpected exported content: %q err=%v", string(raw), err)
 	}
 }
@@ -209,13 +210,6 @@ func TestWatcherHandlesAudiobooksAndPairedFolders(t *testing.T) {
 	if list4, _ := database.ListJobs(10); len(list4) != 3 {
 		t.Fatalf("expected still 3 jobs on tick 4, got %d", len(list4))
 	}
-
-	// Deleting pairedDir prunes in-memory state cleanly
-	_ = os.RemoveAll(pairedDir)
-	w.scanOnce()
-	if _, ok := w.seenState[pairedDir]; ok {
-		t.Fatalf("expected deleted pairedDir pruned from seenState")
-	}
 }
 
 func TestWatcherConvertibleFormatsAndBookletGuard(t *testing.T) {
@@ -278,17 +272,14 @@ func TestWatcherConvertibleFormatsAndBookletGuard(t *testing.T) {
 		t.Fatalf("expected Paired Kindle Audio -> align, got %q", kindsByTitle["Paired Kindle Audio"])
 	}
 
-	// Verify audiobook folder fingerprint excludes Supplemental.pdf/README.txt (backward compatible with audio-only)
-	audioOnlyDir := filepath.Join(tmp, "audio-only-check")
+	// A sibling audiobook folder with identical audio and no booklet files shares the same dedup fingerprint
+	audioOnlyDir := filepath.Join(watchDir, "Audio Without Booklet Copy")
 	_ = os.MkdirAll(audioOnlyDir, 0o755)
 	_ = os.WriteFile(filepath.Join(audioOnlyDir, "01.mp3"), []byte("mp3-data"), 0o644)
-	expectedAudioFP, err := fingerprintDir(audioOnlyDir, []string{"01.mp3"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen, err := database.IsWatchSeen(expectedAudioFP)
-	if err != nil || !seen {
-		t.Fatalf("expected audiobook folder with companion PDF/TXT to share identical audio-only fingerprint %q (seen=%v err=%v)", expectedAudioFP, seen, err)
+	w.scanOnce()
+	w.scanOnce()
+	if dupList, _ := database.ListJobs(20); len(dupList) != 4 {
+		t.Fatalf("expected audiobook folder without companion PDF/TXT to deduplicate against Audio With Booklet, got %d jobs", len(dupList))
 	}
 
 	// Non-audio folder containing both README.txt and Brief.pdf must pick Brief.pdf, not README.txt

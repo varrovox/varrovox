@@ -97,10 +97,6 @@ export class LeaveGuardController {
     };
   }
 
-  isPromptOpen(): boolean {
-    return this.promptOpen;
-  }
-
   isDirty(): boolean {
     if (this.leaving) return false;
     for (const reg of this.entries.values()) {

@@ -288,38 +288,11 @@ class Epub:
                 out.append(TocNode(title=title, href=href, fragment=frag, children=children))
         return out
 
-    def toc(self) -> list[tuple[str, str]]:
-        """TOC entries as (title, spine href), flattening nested parts in both EPUB3 nav and NCX."""
-        return self._flatten_toc_tree(self.toc_tree())
-
-    def _flatten_toc_tree(self, nodes: list[TocNode]) -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = []
-        for node in nodes:
-            parent_entry = (node.title, node.href) if node.href else None
-            if node.children:
-                kids = self._flatten_toc_tree(node.children)
-                distinct_kid_hrefs = {h for _, h in kids}
-                if len(distinct_kid_hrefs) >= 2 or (parent_entry and distinct_kid_hrefs and parent_entry[1] not in distinct_kid_hrefs):
-                    if parent_entry and parent_entry[1] not in distinct_kid_hrefs:
-                        out.append(parent_entry)
-                    out.extend(kids)
-                    continue
-                if not parent_entry and kids:
-                    out.extend(kids)
-                    continue
-            if parent_entry:
-                out.append(parent_entry)
-        return out
-
     @staticmethod
     def _href_and_frag(base: str, raw_href: str) -> tuple[str, str]:
         path_part, _, frag_part = raw_href.partition("#")
         href = posixpath.normpath(posixpath.join(base, urllib.parse.unquote(path_part))) if path_part else ""
         return href, urllib.parse.unquote(frag_part)
-
-    @staticmethod
-    def _href(base: str, href: str) -> str:
-        return Epub._href_and_frag(base, href)[0]
 
     def cover(self) -> tuple[bytes, str] | None:
         cover_id = None
@@ -740,20 +713,6 @@ def _plan_chapters(
                 expanded.append((display_title(first_head.rstrip(".")), chunk, src_files))
         planned = expanded
     return planned
-
-
-def _dedup_toc(toc: list[tuple[str, str]], spine: list[str]) -> list[tuple[str, str, int]]:
-    """Filter TOC to spine files, deduplicate repeated spine targets, and ensure monotonic spine order."""
-    spine_index = {h: i for i, h in enumerate(spine)}
-    seen: set[str] = set()
-    entries: list[tuple[str, str, int]] = []
-    for title, href in toc:
-        if href not in spine_index or href in seen:
-            continue
-        seen.add(href)
-        entries.append((title, href, spine_index[href]))
-    entries.sort(key=lambda x: x[2])
-    return entries
 
 
 @dataclass

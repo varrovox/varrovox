@@ -91,10 +91,6 @@ type llmProposalResponse struct {
 	} `json:"sentence_skips"`
 }
 
-func (s *Service) GenerateProposals(ctx context.Context, slug string) ([]db.ProposalRow, error) {
-	return s.GenerateProposalsWithProgress(ctx, slug, nil)
-}
-
 func (s *Service) GenerateProposalsWithProgress(ctx context.Context, slug string, onProgress worker.ProgressFunc) ([]db.ProposalRow, error) {
 	provider := s.Provider()
 	if provider == "" {

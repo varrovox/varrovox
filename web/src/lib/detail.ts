@@ -131,7 +131,7 @@ export function formatSequenceLabel(
 /**
  * Compact duration for hero facts ("62h", "19h 12m", "45m", "4m 30s", "30s").
  */
-export function formatDetailDuration(ms: number | null | undefined): string {
+function formatDetailDuration(ms: number | null | undefined): string {
   if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
   const totalSec = Math.round(ms / 1000);
   const h = Math.floor(totalSec / 3600);

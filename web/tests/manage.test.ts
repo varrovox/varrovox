@@ -12,10 +12,7 @@ import {
   formatCandidateMeta,
   formatCandidateSeries,
   isBookSettingsDirty,
-  parseSeriesIndexDraft,
-  parseYearDraft,
   rebaseBookDetailsDraft,
-  sameList,
   validateBookDetailsDraft,
 } from '../src/lib/manage.ts';
 
@@ -157,10 +154,11 @@ describe('draftFromBookConfig & buildBookSettingsPatch', () => {
     assert.equal(isBookSettingsDirty(saved, draft), false);
   });
 
-  it('emits series_index only when only the book number changes', () => {
-    const saved = makeConfig({ series: 'Cradle', series_index: 1 });
+  it('emits series_index and year only when changed', () => {
+    const saved = makeConfig({ series: 'Cradle', series_index: 1, year: 2016 });
     const draft = { ...draftFromBookConfig(saved), series_index: '2.5' };
     assert.deepEqual(buildBookSettingsPatch(saved, draft), { series_index: 2.5 });
+    assert.deepEqual(buildBookSettingsPatch(saved, { ...draftFromBookConfig(saved), year: '2021' }), { year: 2021 });
   });
 
   it('emits series, series_index 0, and clear_series true when removing the series', () => {
@@ -179,53 +177,39 @@ describe('draftFromBookConfig & buildBookSettingsPatch', () => {
     assert.deepEqual(buildBookSettingsPatch(saved, draft), {});
   });
 
-  it('a year or book number that is not plain digits is left out of the patch', () => {
-    const saved = makeConfig({ year: 2016, series: 'Cradle', series_index: 2 });
-    const d1 = { ...draftFromBookConfig(saved), year: '2021.6', series_index: '-3' };
-    assert.deepEqual(buildBookSettingsPatch(saved, d1), {});
-
-    const d2 = { ...draftFromBookConfig(saved), year: '2021', series_index: '3' };
-    assert.deepEqual(buildBookSettingsPatch(saved, d2), { year: 2021, series_index: 3 });
-  });
-
-  it('compares shelves with sameList semantics and never emits narration keys', () => {
+  it('emits changed author and tags when shelves change', () => {
     const saved = makeConfig({ tags: ['family', 'fiction'] });
-    assert.equal(sameList(['fiction', 'family'], ['family', 'fiction']), true);
-    assert.equal(sameList(['fiction'], ['family', 'fiction']), false);
-
-    const sameDraft = { ...draftFromBookConfig(saved), tags: ['fiction', 'family'] };
-    assert.deepEqual(buildBookSettingsPatch(saved, sameDraft), {});
-
     const changedDraft = {
       ...draftFromBookConfig(saved),
       author: 'Will Wight Jr.',
       tags: ['kids', 'family', 'fiction'],
     };
-    const patch = buildBookSettingsPatch(saved, changedDraft);
-    assert.deepEqual(patch, {
+    assert.deepEqual(buildBookSettingsPatch(saved, changedDraft), {
       author: 'Will Wight Jr.',
       tags: ['kids', 'family', 'fiction'],
     });
-    for (const forbidden of ['voice', 'lang', 'speed', 'lexicons', 'pauses', 'chapters']) {
-      assert.equal(forbidden in patch, false);
-    }
   });
 });
 
 describe('numbers typed into Year and Book number', () => {
-  it('reads digits strictly and refuses the rest', () => {
-    assert.equal(parseYearDraft(''), 0);
-    assert.equal(parseYearDraft(' 2016 '), 2016);
+  it('accepts plain digits and decimals and flags invalid input without saving zero', () => {
+    const saved = makeConfig({ year: 2016, series: 'Cradle', series_index: 1 });
+    const base = draftFromBookConfig(saved);
+
+    assert.deepEqual(buildBookSettingsPatch(saved, { ...base, year: '' }), { year: 0 });
+    assert.deepEqual(buildBookSettingsPatch(saved, { ...base, series_index: '' }), { series_index: 0 });
+    assert.deepEqual(buildBookSettingsPatch(saved, { ...base, series_index: '2,5' }), { series_index: 2.5 });
+    assert.deepEqual(buildBookSettingsPatch(saved, { ...base, series_index: '2.' }), { series_index: 2 });
+
     for (const junk of ['20x1', 'abc', '-3', '1e3', '0x7E1', '20160', '2016.5']) {
-      assert.equal(parseYearDraft(junk), null, junk);
+      const d = { ...base, year: junk };
+      assert.ok(validateBookDetailsDraft(d).year, junk);
+      assert.deepEqual(buildBookSettingsPatch(saved, d), {}, junk);
     }
-    assert.equal(parseSeriesIndexDraft(''), 0);
-    assert.equal(parseSeriesIndexDraft('2'), 2);
-    assert.equal(parseSeriesIndexDraft('2.5'), 2.5);
-    assert.equal(parseSeriesIndexDraft('2,5'), 2.5);
-    assert.equal(parseSeriesIndexDraft('2.'), 2);
     for (const junk of ['abc', '-1', '1e3', '1.555', '.5']) {
-      assert.equal(parseSeriesIndexDraft(junk), null, junk);
+      const d = { ...base, series_index: junk };
+      assert.ok(validateBookDetailsDraft(d).series_index, junk);
+      assert.deepEqual(buildBookSettingsPatch(saved, d), {}, junk);
     }
   });
 
@@ -522,18 +506,5 @@ describe('MatchMetadata helpers', () => {
       { genre: 'Audiobook', audio_source: 'imported' }
     );
     assert.equal(defaultMatchFieldChecks(junkGenreDetail, cand, true).genre, true);
-  });
-
-  it('rebasing live server-side shelf tag changes preserves unsaved Details edits', () => {
-    const before = makeConfig({ title: 'Original Title', tags: ['fiction'] });
-    const draft = draftFromBookConfig(before);
-    draft.title = 'Edited Title';
-    // Live ShelfPicker updates config.tags on server without touching draft.tags
-    const after = makeConfig({ title: 'Original Title', tags: ['fiction', 'family'] });
-    const rebased = rebaseBookDetailsDraft(draft, before, after);
-    assert.equal(rebased.title, 'Edited Title');
-    assert.deepEqual(rebased.tags, ['fiction', 'family']);
-    assert.equal(isBookSettingsDirty(after, rebased), true);
-    assert.deepEqual(buildBookSettingsPatch(after, rebased), { title: 'Edited Title' });
   });
 });

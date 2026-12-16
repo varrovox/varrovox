@@ -731,23 +731,6 @@ def materialize_timeline_span_m4a(
     return probe_duration_ms(dst_m4a)
 
 
-def decode_audio_16k_mono(path: Path, start_ms: int = 0, end_ms: int | None = None) -> np.ndarray:
-    """Decode an audio file (or slice) into 16 kHz mono float32 samples for ASR."""
-    cmd = ["ffmpeg", "-v", "error"]
-    if start_ms > 0:
-        if _is_mp3_source(path):
-            cmd += ["-usetoc", "0"]
-        cmd += ["-ss", f"{start_ms / 1000.0:.3f}"]
-    cmd += ["-i", str(path)]
-    if end_ms is not None and end_ms > start_ms:
-        cmd += ["-t", f"{(end_ms - start_ms) / 1000.0:.3f}"]
-    cmd += ["-vn", "-sn", "-dn", "-map", "0:a:0", "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "1", "-ar", "16000", "-"]
-    r = subprocess.run(cmd, capture_output=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg decode failed for {path}: {r.stderr.decode('utf-8', 'replace')[-1000:]}")
-    return np.frombuffer(r.stdout, dtype=np.float32).copy()
-
-
 def iter_audio_16k_mono_window_batches(
     path: Path,
     *,

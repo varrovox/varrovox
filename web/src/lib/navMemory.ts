@@ -38,7 +38,6 @@ export interface NavMemoryOptions {
   initialStamp?: number | null;
   maxHistory?: number;
   maxScrollEntries?: number;
-  maxViewStateEntries?: number;
 }
 
 /**
@@ -224,10 +223,6 @@ export class BoundedCache<K, V> {
   clear(): void {
     this.map.clear();
   }
-
-  get size(): number {
-    return this.map.size;
-  }
 }
 
 /**
@@ -249,7 +244,6 @@ export class NavMemory {
   private nextPos: number;
   readonly initialNeedsStamp: boolean;
   private readonly scrollMap: BoundedCache<number, number>;
-  private readonly viewStateMap: BoundedCache<number, unknown>;
   private readonly focusMap: BoundedCache<number, unknown>;
 
   constructor(initialPath = '/', opts: NavMemoryOptions = {}) {
@@ -268,12 +262,7 @@ export class NavMemory {
     this.index = 0;
     this.nextPos = startPos + 1;
     this.scrollMap = new BoundedCache<number, number>(opts.maxScrollEntries ?? 48);
-    this.viewStateMap = new BoundedCache<number, unknown>(opts.maxViewStateEntries ?? 48);
     this.focusMap = new BoundedCache<number, unknown>(opts.maxScrollEntries ?? 48);
-  }
-
-  currentEntry(): NavEntry {
-    return this.entries[this.index];
   }
 
   currentPath(): string {
@@ -282,10 +271,6 @@ export class NavMemory {
 
   currentPos(): number {
     return this.entries[this.index]?.pos ?? 1;
-  }
-
-  previousEntry(): NavEntry | null {
-    return this.index > 0 ? this.entries[this.index - 1] : null;
   }
 
   previousPath(): string | null {
@@ -438,18 +423,6 @@ export class NavMemory {
     return this.scrollMap.get(pos) ?? 0;
   }
 
-  saveViewState<T>(pos: number, state: T): void {
-    this.viewStateMap.set(pos, state);
-  }
-
-  getViewState<T>(pos: number): T | undefined {
-    return this.viewStateMap.get(pos) as T | undefined;
-  }
-
-  clearViewState(pos: number): void {
-    this.viewStateMap.delete(pos);
-  }
-
   saveFocus<T>(pos: number, descriptor: T | null): void {
     if (descriptor === null || descriptor === undefined) {
       this.focusMap.delete(pos);
@@ -460,14 +433,6 @@ export class NavMemory {
 
   getFocus<T>(pos: number): T | undefined {
     return this.focusMap.get(pos) as T | undefined;
-  }
-
-  snapshot(): { entries: NavEntry[]; index: number; nextPos: number } {
-    return {
-      entries: this.entries.map((e) => ({ ...e })),
-      index: this.index,
-      nextPos: this.nextPos,
-    };
   }
 }
 
@@ -490,7 +455,7 @@ function arrayIncludesSlug(arr: unknown, bookSlug: string): boolean {
 /**
  * Return true if a cached series, author, or collection detail payload references `bookSlug`.
  */
-export function detailPayloadContainsBook(
+function detailPayloadContainsBook(
   key: string,
   payload: unknown,
   bookSlug: string

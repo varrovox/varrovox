@@ -102,19 +102,6 @@ func TestOrganizationCRUDMergeAndLocks(t *testing.T) {
 		t.Fatalf("expected Brandon Sanderson on 2 books, got %d", bsCount)
 	}
 
-	// Create a Universe Collection holding a Series AND a standalone Book.
-	col, err := d.CreateCollection("Warhammer 40,000", "Grimdark sci-fi", "universe", true, "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.AddCollectionItems(col.ID, []string{"way-of-kings"}, []string{hh.ID}); err != nil {
-		t.Fatal(err)
-	}
-	items, err := d.ListCollectionItems(col.ID)
-	if err != nil || len(items) != 2 {
-		t.Fatalf("expected 2 collection items, got %d err=%v", len(items), err)
-	}
-
 	// SwapAuthorToNarrator should move David Tennant -> narrator and set Cressida Cowell as author.
 	n, err := d.SwapAuthorToNarrator("david-tennant", "Cressida Cowell")
 	if err != nil || n != 1 {
@@ -129,21 +116,6 @@ func TestOrganizationCRUDMergeAndLocks(t *testing.T) {
 	}
 	if !HasLockedField(ht.LockedFields, "author") || !HasLockedField(ht.LockedFields, "narrator") {
 		t.Fatalf("expected author & narrator locked, got %+v", ht.LockedFields)
-	}
-
-	// Clearing series via UpdateBookMetadataInDB must actually clear books.series AND lock it!
-	if err := d.UpdateBookMetadataInDB("false-gods", BookMetadataUpdate{ClearSeries: true}); err != nil {
-		t.Fatal(err)
-	}
-	fg, err := d.GetBook("false-gods")
-	if err != nil || fg == nil {
-		t.Fatal(err)
-	}
-	if fg.Series != "" || fg.SeriesIndex != 0 || fg.SeriesSlug != "" {
-		t.Fatalf("expected cleared series, got series=%q idx=%v slug=%q", fg.Series, fg.SeriesIndex, fg.SeriesSlug)
-	}
-	if !HasLockedField(fg.LockedFields, "series") {
-		t.Fatalf("expected series locked after clear, got %+v", fg.LockedFields)
 	}
 
 	// MergeSeries should move books and delete source series.

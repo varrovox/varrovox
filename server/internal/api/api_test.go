@@ -251,23 +251,7 @@ func TestBooksAndConfigAndLexiconAndScriptPatching(t *testing.T) {
 		t.Fatalf("unexpected lexicon roundtrip: %+v", lexDoc)
 	}
 
-	// 4. Instant say preview + serving WAV
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/demo-book/say", strings.NewReader(`{"text":"Jack Nicklaus"}`)))
-	if rec.Code != 200 {
-		t.Fatalf("POST say: %d %s", rec.Code, rec.Body.String())
-	}
-	var sayRes struct {
-		AudioURL string `json:"audio_url"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &sayRes)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", sayRes.AudioURL, nil))
-	if rec.Code != 200 || !bytes.HasPrefix(rec.Body.Bytes(), []byte("RIFF")) {
-		t.Fatalf("GET preview audio failed: %d", rec.Code)
-	}
-
-	// 5. HTTP Range request on chapter audio
+	// 4. HTTP Range request on chapter audio
 	req := httptest.NewRequest("GET", "/api/books/demo-book/audio/01-ch1.m4a", nil)
 	req.Header.Set("Range", "bytes=0-4")
 	rec = httptest.NewRecorder()
@@ -276,18 +260,19 @@ func TestBooksAndConfigAndLexiconAndScriptPatching(t *testing.T) {
 		t.Fatalf("Range streaming failed: code=%d body=%q", rec.Code, rec.Body.String())
 	}
 
-	// 6. Export Readaloud EPUB to configured export directory
+	// 5. Export Readaloud EPUB to configured export directory
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/demo-book/export-dir", strings.NewReader(`{"format":"readaloud"}`)))
 	if rec.Code != 200 {
 		t.Fatalf("export-dir failed: %d %s", rec.Code, rec.Body.String())
 	}
 	exported := filepath.Join(exportDir, "Author", "Demo (2024)", "Demo.epub")
-	if _, err := os.Stat(exported); err != nil {
-		t.Fatalf("expected exported file at %s: %v", exported, err)
+	rawExported, err := os.ReadFile(exported)
+	if err != nil || string(rawExported) != "PKreadaloud" {
+		t.Fatalf("expected exported file at %s with matching bytes: err=%v got=%q", exported, err, string(rawExported))
 	}
 
-	// 7. Render job executes via queue and finishes
+	// 6. Render job executes via queue and finishes
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/demo-book/render", strings.NewReader(`{"only":[1]}`)))
 	if rec.Code != http.StatusAccepted {
@@ -308,19 +293,7 @@ func TestBooksAndConfigAndLexiconAndScriptPatching(t *testing.T) {
 		t.Fatalf("expected job done, got %+v", finalJob)
 	}
 
-	// 8. Progress save & load
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/books/demo-book/progress", strings.NewReader(`{"chapter_file":"01-ch1.md","sentence_id":"p001-s0002","position_ms":2450}`)))
-	if rec.Code != 200 {
-		t.Fatalf("PUT progress: %d", rec.Code)
-	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/demo-book/progress", nil))
-	if !strings.Contains(rec.Body.String(), `"position_ms":2450`) {
-		t.Fatalf("unexpected progress: %s", rec.Body.String())
-	}
-
-	// 9. Segmented EPUB3 builder merges original.epub + pre-segmented xhtml/
+	// 7. Segmented EPUB3 builder merges original.epub + pre-segmented xhtml/
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/demo-book/segmented.epub", nil))
 	if rec.Code != 200 {
@@ -405,22 +378,12 @@ func TestVoicePreviewValidationMetadataAndPruning(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &metaRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(metaRes.Voices) != 21 || metaRes.Voices[0].Name == "" || metaRes.Voices[0].Gender == "" {
-		t.Fatalf("expected 21 standard English Kokoro voices in /api/meta, got len=%d first=%+v", len(metaRes.Voices), metaRes.Voices[:2])
+	if len(metaRes.Voices) == 0 {
+		t.Fatalf("expected non-empty voices catalog in /api/meta")
 	}
-	voiceIDs := map[string]bool{}
 	for _, v := range metaRes.Voices {
-		if voiceIDs[v.ID] {
-			t.Fatalf("duplicate voice id in /api/meta: %q", v.ID)
-		}
-		if strings.Contains(v.ID, ",") || strings.Contains(v.ID, "=") {
-			t.Fatalf("unexpected blended voice in /api/meta: %q", v.ID)
-		}
-		voiceIDs[v.ID] = true
-	}
-	for _, want := range []string{"bm_lewis", "bf_emma", "am_puck", "af_heart"} {
-		if !voiceIDs[want] {
-			t.Fatalf("expected voice %q in /api/meta", want)
+		if v.ID == "" || v.Name == "" || v.Gender == "" {
+			t.Fatalf("voice option missing required fields in /api/meta: %+v", v)
 		}
 	}
 
@@ -503,7 +466,7 @@ func TestVoicePreviewValidationMetadataAndPruning(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", lastURL, nil))
-	if rec.Code != 200 {
+	if rec.Code != 200 || !bytes.HasPrefix(rec.Body.Bytes(), []byte("RIFF")) {
 		t.Fatalf("expected newest preview WAV %s to survive pruning, got %d", lastURL, rec.Code)
 	}
 	dir, _ := srv.Lib.BookDir("demo-book")

@@ -13,7 +13,6 @@ import numpy as np
 import soundfile as sf
 
 from varrovox import align as align_mod
-from varrovox import audiobook as audiobook_mod
 from varrovox import book as book_mod
 from varrovox import epub as epub_mod
 from varrovox import readaloud as readaloud_mod
@@ -325,16 +324,6 @@ class TestZeroCopyAlignAndReadaloud(unittest.TestCase):
                         use_cache=False,
                         transcriber=_StubMultiTrackTranscriber(),
                     )
-
-    def test_target_aac_bitrate_preserves_stereo_and_mp3_headroom(self):
-        self.assertEqual(audiobook_mod._target_aac_bitrate(0, 1), "96k")
-        self.assertEqual(audiobook_mod._target_aac_bitrate(64_000, 1), "96k")
-        self.assertEqual(audiobook_mod._target_aac_bitrate(128_000, 1), "128k")
-        self.assertEqual(audiobook_mod._target_aac_bitrate(0, 2), "128k")
-        self.assertEqual(audiobook_mod._target_aac_bitrate(64_000, 2), "128k")
-        self.assertEqual(audiobook_mod._target_aac_bitrate(128_000, 2), "128k")
-        self.assertEqual(audiobook_mod._target_aac_bitrate(160_000, 2), "160k")
-        self.assertEqual(audiobook_mod._target_aac_bitrate(320_000, 2), "192k")
 
 
 if __name__ == "__main__":

@@ -1315,9 +1315,6 @@ type ParallelChapterRenderer interface {
 type HybridWorker struct {
 	Local  ConversionWorker
 	Broker *RemoteBroker
-	// DisableLocalAssist, when true, prevents the local worker from concurrently assisting
-	// while a remote worker is online (fallback on remote disconnect still applies).
-	DisableLocalAssist bool
 }
 
 // NewHybridWorker returns a ConversionWorker combining a local fallback worker and remote broker.
@@ -1372,7 +1369,7 @@ func (h *HybridWorker) PackageWithOpts(ctx context.Context, slug string, opts Pa
 }
 
 func (h *HybridWorker) localAssistEnabled() bool {
-	if h.DisableLocalAssist || h.Local == nil {
+	if h.Local == nil {
 		return false
 	}
 	for _, key := range []string{"VARROVOX_PARALLEL_LOCAL_ASSIST", "E2A_PARALLEL_LOCAL_ASSIST"} {

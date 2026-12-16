@@ -108,7 +108,7 @@ export function parseOrderSequenceDraft(raw: string): number | null {
   return /^\d{1,4}([.,]\d{0,2})?$/.test(s) ? Number(s.replace(',', '.')) : null;
 }
 
-export function formatOrderSequence(seq?: number): string {
+function formatOrderSequence(seq?: number): string {
   if (!seq || !Number.isFinite(seq) || seq <= 0) return '';
   return String(Number(seq.toFixed(2)));
 }
@@ -118,7 +118,7 @@ export function formatOrderNumberDisplay(seq?: number): string {
   return `#${Number(seq.toFixed(2))}`;
 }
 
-export function normalizeCollectionKind(raw?: string): CollectionKind {
+function normalizeCollectionKind(raw?: string): CollectionKind {
   if (raw === 'universe' || raw === 'catalog') return raw;
   return 'manual';
 }
@@ -717,7 +717,7 @@ export function formatSwapNarratorConfirmMessage(
   return `Move “${authorName}” to Narrator and clear Author on ${scope}?`;
 }
 
-export const IGNORED_CLEANUP_STORAGE_KEY = 'vv:ignoredCleanupSuggestions';
+const IGNORED_CLEANUP_STORAGE_KEY = 'vv:ignoredCleanupSuggestions';
 
 export interface MinimalStorage {
   getItem(key: string): string | null;

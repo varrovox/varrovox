@@ -114,7 +114,6 @@ func TestRemoteBrokerClaimLongPollAndPresence(t *testing.T) {
 	now := time.Now()
 	var clockMu sync.Mutex
 	broker := NewRemoteBroker(booksDir, lexDir, 60*time.Second)
-	broker.onlineTTL = 45 * time.Second
 	broker.now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
@@ -511,7 +510,6 @@ func TestHybridWorkerFallbackOfflineExpiryAndFail(t *testing.T) {
 func TestRemoteBrokerCancelPropagationAndInterChapterTurnaround(t *testing.T) {
 	booksDir, lexDir, _ := setupRemoteTestBook(t)
 	broker := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
-	broker.claimTimeout = 500 * time.Millisecond
 	defer broker.Close()
 	local := &stubLocalWorker{}
 	hw := NewHybridWorker(local, broker)
@@ -641,33 +639,58 @@ func TestRemoteBrokerStartupGraceWindow(t *testing.T) {
 	}
 }
 
-func TestPickLocalAssistIndexStragglerGuard(t *testing.T) {
-	// Fewer than 3 chapters remaining -> never risk a slow local straggler.
-	if idx := pickLocalAssistIndex([]int{1, 2}, map[int]int64{1: 100, 2: 100}, 1); idx != -1 {
-		t.Fatalf("expected -1 for 2 chapters, got %d", idx)
-	}
+func TestHybridWorkerStragglerGuardSkipsLocalOnShortQueue(t *testing.T) {
+	booksDir, lexDir, bookDir := setupRemoteTestBook(t)
+	_ = os.MkdirAll(filepath.Join(bookDir, "out", "audio"), 0o755)
+	broker := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
+	defer broker.Close()
 
-	// 10 uniform chapters -> total=1000, budget=166 >= 100 -> picks tail chapter (index 9, never queue[0]).
-	q10 := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-	sz10 := map[int]int64{}
-	for _, c := range q10 {
-		sz10[c] = 100
-	}
-	if idx := pickLocalAssistIndex(q10, sz10, 1); idx != 9 {
-		t.Fatalf("expected tail index 9 for 10 uniform chapters, got %d", idx)
-	}
+	// Pre-register an online remote worker.
+	registerCtx, registerCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, _ = broker.Claim(registerCtx, ClaimRequest{WorkerID: "mac", Name: "Mac M4 Pro", Capabilities: []string{"render"}, WaitDuration: 15 * time.Millisecond})
+	registerCancel()
 
-	// 5 uniform chapters -> total=500, budget=83 < 100 -> stops local assist so fast remote finishes cleanly.
-	q5 := []int{1, 2, 3, 4, 5}
-	if idx := pickLocalAssistIndex(q5, sz10, 1); idx != -1 {
-		t.Fatalf("expected -1 for 5 uniform chapters (straggler guard), got %d", idx)
-	}
+	local := &parallelStubLocalWorker{}
+	hw := NewHybridWorker(local, broker)
 
-	// Small backmatter chapter at tail qualifies even when main chapters are huge.
-	qMixed := []int{9, 10, 11, 18}
-	szMixed := map[int]int64{9: 240000, 10: 200000, 11: 180000, 18: 2000}
-	if idx := pickLocalAssistIndex(qMixed, szMixed, 1); idx != 3 {
-		t.Fatalf("expected small tail chapter index 3, got %d", idx)
+	stopRemote := make(chan struct{})
+	remoteDone := make(chan struct{})
+	go func() {
+		defer close(remoteDone)
+		for {
+			select {
+			case <-stopRemote:
+				return
+			default:
+			}
+			claimCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+			lease, err := broker.Claim(claimCtx, ClaimRequest{
+				WorkerID:     "mac",
+				Name:         "Mac M4 Pro",
+				Capabilities: []string{"render"},
+				WaitDuration: 50 * time.Millisecond,
+			})
+			cancel()
+			if err != nil || lease == nil {
+				continue
+			}
+			tmpM4A := filepath.Join(bookDir, "out", "audio", fmt.Sprintf(".tmp-%d.m4a", lease.Chapter))
+			_ = os.WriteFile(tmpM4A, []byte("M4A"), 0o644)
+			_ = broker.CommitResult(lease.LeaseID, "mac", tmpM4A, ChapterUploadMeta{DurationMS: 1000})
+		}
+	}()
+
+	preempted, _, err := hw.RenderChaptersParallel(context.Background(), "demo-book", []int{1, 2}, nil, nil)
+	close(stopRemote)
+	<-remoteDone
+	if err != nil || preempted {
+		t.Fatalf("RenderChaptersParallel short queue failed: preempted=%v err=%v", preempted, err)
+	}
+	local.mu.Lock()
+	localCalls := local.renderCalls
+	local.mu.Unlock()
+	if localCalls != 0 {
+		t.Fatalf("expected straggler guard to keep slow local worker idle on 2-chapter queue, got %d local calls", localCalls)
 	}
 }
 
@@ -720,7 +743,6 @@ func TestHybridWorkerRenderChaptersParallelAndFallback(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(bookDir, "book.toml"), []byte(tomlBuf.String()), 0o644)
 
 	broker := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
-	broker.claimTimeout = 2 * time.Second
 	defer broker.Close()
 
 	// Pre-register an online remote worker.
@@ -800,9 +822,15 @@ func TestHybridWorkerRenderChaptersParallelAndFallback(t *testing.T) {
 	remoteMu.Unlock()
 	local.mu.Lock()
 	nLocal := len(local.rendered)
+	localChapters := append([]int(nil), local.rendered...)
 	local.mu.Unlock()
 	if nRemote == 0 || nLocal == 0 {
 		t.Fatalf("expected both remote and local workers to participate; remote=%d local=%d", nRemote, nLocal)
+	}
+	for _, ch := range localChapters {
+		if ch == 1 {
+			t.Fatalf("expected local assist to pick from tail rather than stealing chapter 1; local=%v", localChapters)
+		}
 	}
 }
 

@@ -26,18 +26,9 @@ import {
   findUpNextSeries,
   formatAuthorSubtitle,
   formatEntityCountLine,
-  isAIGeneratedBook,
-  isAudiobookOnlyBook,
-  isEbookOnlyBook,
-  isReadBook,
   isReadyToSyncBook,
-  isSyncedBook,
-  peelTrailingTitleGroups,
   pickSampleCovers,
   splitCollectionsBySharing,
-  splitSubtitleOutsideBrackets,
-  splitTitle,
-  stripLeadingSeriesPrefix,
   type ShelfFilters,
 } from '../src/lib/shelf.ts';
 
@@ -123,15 +114,7 @@ test('format predicates and computeFormatCounts match legacy rules including sho
     is_legacy: true,
   });
 
-  assert.equal(isSyncedBook(syncedTts), true);
-  assert.equal(isAIGeneratedBook(syncedTts), true);
-  assert.equal(isSyncedBook(syncedImported), true);
-  assert.equal(isAIGeneratedBook(syncedImported), false);
   assert.equal(isReadyToSyncBook(ready), true);
-  assert.equal(isEbookOnlyBook(ready), false);
-  assert.equal(isEbookOnlyBook(ebook), true);
-  assert.equal(isAudiobookOnlyBook(audioOnly), true);
-  assert.equal(isAudiobookOnlyBook(legacyAudio), true);
 
   const mixed = computeFormatCounts([syncedTts, syncedImported, ready, ebook, audioOnly, legacyAudio]);
   assert.deepEqual(mixed, {
@@ -173,8 +156,6 @@ test('read counts, tag frequency sorting, and active filter summaries', () => {
   const b2 = makeBook({ slug: 'b2', tags: ['sci-fi', 'alpha'] });
   const b3 = makeBook({ slug: 'b3', tags: ['alpha'] });
 
-  assert.equal(isReadBook(b1), true);
-  assert.equal(isReadBook(b2), false);
   assert.deepEqual(computeReadCounts([b1, b2, b3]), { read: 1, unread: 2 });
   // Ties broken alphabetically: alpha (2), sci-fi (2), favorites (1)
   assert.deepEqual(computeAvailableTags([b1, b2, b3]), ['alpha', 'sci-fi', 'favorites']);
@@ -560,22 +541,6 @@ test('findResumeBook, findUpNextSeries, and findSearchEntityMatches respect limi
   assert.equal(matches.authors.length, 5);
 });
 
-test('splitTitle splits on colon, middle dot, and em-dash without altering spelling', () => {
-  assert.deepEqual(
-    splitTitle('The Histories: An Extraordinary Chornicle'),
-    { main: 'The Histories', sub: 'An Extraordinary Chornicle' }
-  );
-  assert.deepEqual(
-    splitTitle('The Histories · An Extraordinary Chronicle'),
-    { main: 'The Histories', sub: 'An Extraordinary Chronicle' }
-  );
-  assert.deepEqual(
-    splitTitle('Plain Title', 'Explicit Subtitle'),
-    { main: 'Plain Title', sub: 'Explicit Subtitle' }
-  );
-  assert.deepEqual(splitTitle('American Gods'), { main: 'American Gods', sub: '' });
-});
-
 test('displayBookTitle strips series prefix when leading segment matches book series (ignoring case and leading article)', () => {
   assert.equal(displayBookTitle('Mistborn: The Final Empire', '', 'Mistborn'), 'The Final Empire');
   assert.equal(
@@ -707,112 +672,6 @@ test('displayBookTitle strips series prefix when leading segment matches book se
   assert.equal(displayBookTitle(null, '', 'Mistborn'), '');
 });
 
-test('peelTrailingTitleGroups handles series groups, subtitles, multiple groups, and numbered parts', () => {
-  assert.deepEqual(peelTrailingTitleGroups('Thrawn (Star Wars: Thrawn)', 'Star Wars'), {
-    text: 'Thrawn',
-    trailingSub: '',
-    trailingRaw: '',
-  });
-  assert.deepEqual(
-    peelTrailingTitleGroups("The Wise Man's Fear (Kingkiller Chronicle: Day Two)", 'Kingkiller Chronicle'),
-    { text: "The Wise Man's Fear", trailingSub: '', trailingRaw: '' }
-  );
-  assert.deepEqual(peelTrailingTitleGroups('Mort (Discworld 4) (Unabridged)', 'Discworld'), {
-    text: 'Mort',
-    trailingSub: 'Unabridged',
-    trailingRaw: '(Unabridged)',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('Mort (Discworld #4) [Unabridged]', 'Discworld'), {
-    text: 'Mort',
-    trailingSub: 'Unabridged',
-    trailingRaw: '[Unabridged]',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('Title (Series Name 2nd Book)', 'Series Name'), {
-    text: 'Title',
-    trailingSub: '',
-    trailingRaw: '',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('Title (First) (Second)', ''), {
-    text: 'Title (First)',
-    trailingSub: 'Second',
-    trailingRaw: '(Second)',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('Title (With: Inner Colon)', ''), {
-    text: 'Title',
-    trailingSub: 'With: Inner Colon',
-    trailingRaw: '(With: Inner Colon)',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('What If? (2)', ''), {
-    text: 'What If? (2)',
-    trailingSub: '',
-    trailingRaw: '',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('Dune (1965)', ''), {
-    text: 'Dune',
-    trailingSub: '1965',
-    trailingRaw: '(1965)',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('Project Hail Mary (A Novel)', ''), {
-    text: 'Project Hail Mary',
-    trailingSub: 'A Novel',
-    trailingRaw: '(A Novel)',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('Moby Dick (Unabridged)', ''), {
-    text: 'Moby Dick',
-    trailingSub: 'Unabridged',
-    trailingRaw: '(Unabridged)',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('(Sic)', ''), {
-    text: '(Sic)',
-    trailingSub: '',
-    trailingRaw: '',
-  });
-  assert.deepEqual(peelTrailingTitleGroups('Title (with (nested) parens)', ''), {
-    text: 'Title (with (nested) parens)',
-    trailingSub: '',
-    trailingRaw: '',
-  });
-});
-
-test('stripLeadingSeriesPrefix matches whole series first, then first segment, with Roman 1..39 guard', () => {
-  assert.deepEqual(
-    stripLeadingSeriesPrefix('Star Wars: Thrawn Ascendancy: Chaos Rising', 'Star Wars: Thrawn Ascendancy'),
-    { text: 'Chaos Rising' }
-  );
-  assert.deepEqual(
-    stripLeadingSeriesPrefix('Star Wars: Thrawn Ascendancy - Chaos Rising', 'Star Wars: Thrawn Ascendancy'),
-    { text: 'Chaos Rising' }
-  );
-  assert.deepEqual(
-    stripLeadingSeriesPrefix('Star Wars: Thrawn Ascendancy: Book 1', 'Star Wars: Thrawn Ascendancy'),
-    {
-      text: 'Star Wars: Thrawn Ascendancy: Book 1',
-      blockedSplit: { main: 'Star Wars: Thrawn Ascendancy', sub: 'Book 1' },
-    }
-  );
-  assert.deepEqual(stripLeadingSeriesPrefix('Series: Part Mid', 'Series'), { text: 'Part Mid' });
-  assert.deepEqual(stripLeadingSeriesPrefix('Series: Book Mix', 'Series'), { text: 'Book Mix' });
-  assert.deepEqual(stripLeadingSeriesPrefix('Series: Chapter Civil', 'Series'), {
-    text: 'Chapter Civil',
-  });
-  assert.deepEqual(stripLeadingSeriesPrefix('Series: Book IV', 'Series'), {
-    text: 'Series: Book IV',
-    blockedSplit: { main: 'Series', sub: 'Book IV' },
-  });
-});
-
-test('splitSubtitleOutsideBrackets ignores separators inside parentheses and brackets', () => {
-  assert.deepEqual(splitSubtitleOutsideBrackets('Thrawn (Star Wars: Thrawn)'), null);
-  assert.deepEqual(splitSubtitleOutsideBrackets('Title [A: B]: Real Sub'), {
-    main: 'Title [A: B]',
-    sub: 'Real Sub',
-  });
-  assert.deepEqual(splitSubtitleOutsideBrackets('Dune: Messiah'), {
-    main: 'Dune',
-    sub: 'Messiah',
-  });
-});
-
 test('splitDisplayTitle passes every director table and rtest4 case', () => {
   const cases: Array<[string, string, string, { main: string; sub: string }]> = [
     ['Thrawn (Star Wars: Thrawn)', '', 'Star Wars', { main: 'Thrawn', sub: '' }],
@@ -911,6 +770,16 @@ test('splitDisplayTitle passes every director table and rtest4 case', () => {
     ['01: Origins', '', '', { main: '01: Origins', sub: '' }],
     ['2.5: The Interlude', '', '', { main: '2.5: The Interlude', sub: '' }],
     ['Part Two: The Real Title', '', '', { main: 'Part Two: The Real Title', sub: '' }],
+    ['Title (First) (Second)', '', '', { main: 'Title (First)', sub: 'Second' }],
+    ['Title (With: Inner Colon)', '', '', { main: 'Title', sub: 'With: Inner Colon' }],
+    [
+      'Star Wars: Thrawn Ascendancy: Book 1',
+      '',
+      'Star Wars: Thrawn Ascendancy',
+      { main: 'Star Wars: Thrawn Ascendancy', sub: 'Book 1' },
+    ],
+    ['Series: Chapter Civil', '', 'Series', { main: 'Chapter Civil', sub: '' }],
+    ['Title [A: B]: Real Sub', '', '', { main: 'Title [A: B]', sub: 'Real Sub' }],
   ];
   for (const [title, sub, series, expected] of cases) {
     assert.deepEqual(

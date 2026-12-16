@@ -18,38 +18,46 @@ class _FakeTTS:
         self.speed = speed
         self.model = object()
         self.pack = pack if pack is not None else f"pack:{voice}"
-        self.phonemize_calls = 0
-        self.synth_calls = 0
+        self.phonemized_texts: list[str] = []
 
     def phonemize(self, text: str):
-        self.phonemize_calls += 1
+        self.phonemized_texts.append(text)
         if not any(ch.isalnum() for ch in text):
             return [], []
         return [], [(text, "tˈɛst")]
 
     def synth(self, ps: str):
-        self.synth_calls += 1
         return np.zeros(2400, dtype=np.float32)
 
 
 class TestWorkerVoicePreview(unittest.TestCase):
-    def test_pool_reuses_cached_pack_when_model_loaded(self):
-        pool = worker._ModelPool()
-        pool.model = object()
-        pool.device = "cpu"
-        pool.g2p_pipes["b"] = object()
-        sentinel_pack = object()
-        pool.packs["bm_george"] = sentinel_pack
+    def test_pool_reuses_cached_pack_across_requests(self):
+        import types
+        from varrovox import tts as tts_mod
 
-        with mock.patch.object(worker, "Kokoro") as mock_kokoro:
-            pool.get_tts("bm_george", "b", speed=1.1, need_model=False)
-            mock_kokoro.assert_called_once()
-            _, kwargs = mock_kokoro.call_args
-            self.assertIs(kwargs["pack"], sentinel_pack)
-            self.assertIs(kwargs["model"], pool.model)
-            self.assertEqual(kwargs["speed"], 1.1)
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache = tts_mod.CACHE
+            tts_mod.CACHE = Path(tmp)
+            try:
+                pool = worker._ModelPool()
+                fake_pipe = mock.MagicMock()
+                fake_model = types.SimpleNamespace(device="cpu", vocab={})
+                sentinel_pack = object()
+                pool.g2p_pipes["b"] = fake_pipe
+                pool.model = fake_model
 
-    def test_say_validates_voice_cleans_text_and_phonemizes_once(self):
+                with mock.patch.object(worker, "load_voice_pack", return_value=sentinel_pack) as mock_load:
+                    tts1 = pool.get_tts("bm_george", "b", speed=1.0, need_model=True)
+                    tts2 = pool.get_tts("bm_george", "b", speed=1.1, need_model=True)
+
+                mock_load.assert_called_once_with(fake_pipe, "bm_george", "cpu")
+                self.assertIs(tts1.pack, sentinel_pack)
+                self.assertIs(tts2.pack, sentinel_pack)
+                self.assertEqual(tts2.speed, 1.1)
+            finally:
+                tts_mod.CACHE = orig_cache
+
+    def test_say_validates_voice_cleans_text_and_writes_preview_wav(self):
         with tempfile.TemporaryDirectory() as tmp:
             book_dir = Path(tmp) / "demo"
             (book_dir / "out").mkdir(parents=True)
@@ -78,8 +86,8 @@ class TestWorkerVoicePreview(unittest.TestCase):
                     lambda _: None,
                 )
 
-            # 3. Valid voice override phonemizes once, writes WAV, and syncs pool
-            fake_tts.phonemize_calls = 0
+            # 3. Valid voice override cleans markdown emphasis, writes WAV, and returns duration
+            fake_tts.phonemized_texts.clear()
             res = worker._handle(
                 {
                     "cmd": "say",
@@ -94,11 +102,9 @@ class TestWorkerVoicePreview(unittest.TestCase):
                 pool,
                 lambda _: None,
             )
-            self.assertEqual(fake_tts.phonemize_calls, 1)
-            self.assertEqual(fake_tts.synth_calls, 1)
+            self.assertEqual(fake_tts.phonemized_texts, ["Testing italic voice preview."])
             self.assertEqual(res["duration_ms"], 100)
             self.assertTrue(out_wav.exists())
-            pool.get_tts.assert_called_with("am_michael", "a", 1.15, need_model=False)
             pool.sync_after.assert_called_with(fake_tts)
 
             # 4. Weighted blend voice spec is accepted by say
@@ -286,7 +292,7 @@ class TestMLXBackendSelectionAndDispatch(unittest.TestCase):
     def test_kokoro_dispatches_to_mlx_model_and_clears_mlx_cache(self):
         import sys
         import types
-        from varrovox import mlx_kokoro, tts as tts_mod
+        from varrovox import tts as tts_mod
 
         fake_model = types.SimpleNamespace(
             device="mlx",
@@ -294,11 +300,16 @@ class TestMLXBackendSelectionAndDispatch(unittest.TestCase):
             infer=mock.MagicMock(return_value=(np.ones(1200, dtype=np.float32) * 0.1, [1, 2, 1])),
         )
         fake_g2p = mock.MagicMock()
-        k = tts_mod.Kokoro("bf_emma", "b", speed=1.1, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="fake-pack")
-        audio, dur = k._infer("a")
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache = tts_mod.CACHE
+            tts_mod.CACHE = Path(tmp)
+            try:
+                k = tts_mod.Kokoro("bf_emma", "b", speed=1.1, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="fake-pack")
+                k.synth_with_dur("a")
+                tts_mod.flush_tts_cache_writes()
+            finally:
+                tts_mod.CACHE = orig_cache
         fake_model.infer.assert_called_once_with("a", "fake-pack", 1.1)
-        self.assertEqual(len(audio), 1200)
-        self.assertEqual(dur, [1, 2, 1])
 
         fake_mx = types.SimpleNamespace(clear_cache=mock.MagicMock())
         with mock.patch.dict(sys.modules, {"mlx.core": fake_mx}):

@@ -92,7 +92,7 @@ function normalizeLabelText(raw: string | null | undefined): string {
   return (raw || '').replace(/\s+/g, ' ').trim().slice(0, 120);
 }
 
-export function isElementVisibleForFocus(el: HTMLElement): boolean {
+function isElementVisibleForFocus(el: HTMLElement): boolean {
   if (!el.isConnected) return false;
   if (el.hasAttribute('hidden') || el.closest('[hidden], [inert], dialog:not([open])')) {
     return false;

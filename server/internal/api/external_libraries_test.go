@@ -391,14 +391,6 @@ func TestExternalEPUBPrepareAndDirectDownload(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Body.String() != "PK\x03\x04fake-epub-bytes" {
 		t.Fatalf("original export failed: %d %q", rec.Code, rec.Body.String())
 	}
-
-	// POST /api/books/ext-epub/prepare queues lazy priority extraction
-	req = httptest.NewRequest("POST", "/api/books/ext-epub/prepare", nil)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("prepare status = %d, want 202 (%s)", rec.Code, rec.Body.String())
-	}
 }
 
 func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
@@ -488,6 +480,7 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 	})
 	_ = database.ReplaceBookAudioTracks("hidden-audio", []db.BookAudioTrackRow{
 		{BookSlug: "hidden-audio", TrackID: "t000", TrackIndex: 0, SourcePath: mp3Path, Ext: ".mp3", Codec: "mp3", DurationMS: 10000, FastFingerprint: "fp1"},
+		{BookSlug: "hidden-audio", TrackID: "t001", TrackIndex: 1, SourcePath: wmaPath, Ext: ".wma", Codec: "wmav2", DurationMS: 10000, FastFingerprint: "fp-c6", NeedsTranscode: true},
 	})
 
 	h := srv.Handler()
@@ -572,7 +565,7 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		t.Fatalf("POST overlapping library root = %d, want 409 (%s)", rec.Code, rec.Body.String())
 	}
 
-	// C6: Single-flight transcode survives first caller cancelling its request context.
+	// C6: Single-flight HTTP audio transcode survives first caller cancelling its request context.
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var runs atomic.Int32
@@ -587,30 +580,30 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		}
 	}
 	ctx1, cancel1 := context.WithCancel(context.Background())
-	err1Ch := make(chan error, 1)
+	rec1Ch := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		_, err := srv.transcode.EnsureAAC(ctx1, wmaPath, "fp-c6", 0, 2)
-		err1Ch <- err
+		r1 := asAdmin(httptest.NewRequest("GET", "/api/books/hidden-audio/audio/t001.wma", nil).WithContext(ctx1))
+		w1 := httptest.NewRecorder()
+		h.ServeHTTP(w1, r1)
+		rec1Ch <- w1
 	}()
 	<-started
-	res2Ch := make(chan string, 1)
-	err2Ch := make(chan error, 1)
+	rec2Ch := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		p, err := srv.transcode.EnsureAAC(context.Background(), wmaPath, "fp-c6", 0, 2)
-		res2Ch <- p
-		err2Ch <- err
+		r2 := asAdmin(httptest.NewRequest("GET", "/api/books/hidden-audio/audio/t001.wma", nil))
+		w2 := httptest.NewRecorder()
+		h.ServeHTTP(w2, r2)
+		rec2Ch <- w2
 	}()
 	time.Sleep(15 * time.Millisecond)
 	cancel1() // Caller 1 aborts (e.g. Safari Range probe)
-	if err := <-err1Ch; err == nil {
-		t.Fatalf("expected caller 1 to receive cancellation error")
+	if w1 := <-rec1Ch; w1.Code == http.StatusOK {
+		t.Fatalf("expected cancelled caller 1 not to succeed, got 200")
 	}
 	close(release)
-	if err := <-err2Ch; err != nil {
-		t.Fatalf("caller 2 failed after caller 1 cancelled: %v", err)
-	}
-	if p := <-res2Ch; p == "" {
-		t.Fatalf("caller 2 got empty cached path")
+	w2 := <-rec2Ch
+	if w2.Code != http.StatusOK || w2.Body.String() != "SURVIVED-AAC" {
+		t.Fatalf("caller 2 failed after caller 1 cancelled: status=%d body=%q", w2.Code, w2.Body.String())
 	}
 	if got := runs.Load(); got != 1 {
 		t.Fatalf("expected 1 single-flight transcode run, got %d", got)
@@ -1203,28 +1196,6 @@ func TestAcceptAllSafeMatchesSkipsAmbiguousAndEditionFlagged(t *testing.T) {
 		b, _ := srv.DB.GetBook(slug)
 		if b == nil || b.HasExternalAudio {
 			t.Fatalf("expected %s NOT to be bulk-merged, got %+v", slug, b)
-		}
-	}
-}
-
-func TestTargetAACBitrate(t *testing.T) {
-	cases := []struct {
-		br   int
-		ch   int
-		want string
-	}{
-		{0, 1, "96k"},
-		{64000, 1, "96k"},
-		{128000, 1, "128k"},
-		{0, 2, "128k"},
-		{64000, 2, "128k"},
-		{128000, 2, "128k"},
-		{160000, 2, "160k"},
-		{256000, 2, "192k"},
-	}
-	for _, tc := range cases {
-		if got := targetAACBitrate(tc.br, tc.ch); got != tc.want {
-			t.Errorf("targetAACBitrate(%d, %d) = %q, want %q", tc.br, tc.ch, got, tc.want)
 		}
 	}
 }

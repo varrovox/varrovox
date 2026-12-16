@@ -824,24 +824,6 @@ func (d *DB) BackfillOrganization() error {
 	return tx.Commit()
 }
 
-// SyncBookRelations updates a book's normalized series and author links from its books row values.
-func (d *DB) SyncBookRelations(bookSlug, rawAuthor, seriesName string, seriesIndex float64, clearSeries bool) error {
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := syncBookPrimarySeriesTx(tx, bookSlug, seriesName, seriesIndex, "", "scan", clearSeries); err != nil {
-		return err
-	}
-	if err := syncBookAuthorsTx(tx, bookSlug, rawAuthor); err != nil {
-		return err
-	}
-	pruneEmptyAutoSeriesTx(tx)
-	pruneEmptyAuthorsTx(tx)
-	return tx.Commit()
-}
-
 // ListPrimarySeriesSlugs returns map[book_slug] -> primary series slug for fast enrichment.
 func (d *DB) ListPrimarySeriesSlugs() (map[string]string, error) {
 	rows, err := d.sql.Query(`
@@ -1866,28 +1848,6 @@ func (d *DB) RemoveCollectionItems(collectionID string, bookSlugs, seriesIDs []s
 	}
 	_, _ = tx.Exec(`UPDATE collections SET updated_at = ? WHERE id = ?`, nowUTC(), collectionID)
 	return tx.Commit()
-}
-
-func (d *DB) ListCollectionItems(collectionID string) ([]CollectionItemRow, error) {
-	rows, err := d.sql.Query(`
-		SELECT collection_id, item_type, item_id, position, added_at
-		FROM collection_items
-		WHERE collection_id = ?
-		ORDER BY position ASC, added_at ASC
-	`, collectionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []CollectionItemRow{}
-	for rows.Next() {
-		var it CollectionItemRow
-		if err := rows.Scan(&it.CollectionID, &it.ItemType, &it.ItemID, &it.Position, &it.AddedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, it)
-	}
-	return out, nil
 }
 
 func (d *DB) ListAllCollectionItems() ([]CollectionItemRow, error) {

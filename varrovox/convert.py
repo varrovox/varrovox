@@ -157,10 +157,6 @@ class ConversionResult:
     warnings: list[str] = field(default_factory=list)
 
 
-def is_supported_ebook(path: Path | str) -> bool:
-    return Path(path).suffix.lower() in ALL_EBOOK_EXTS
-
-
 def needs_conversion(path: Path | str) -> bool:
     return Path(path).suffix.lower() in CONVERTIBLE_EBOOK_EXTS
 

@@ -114,7 +114,7 @@ export interface MatchReviewRow {
   mono?: boolean;
 }
 
-export function normalizeYearInput(raw: string | number | null | undefined): number {
+function normalizeYearInput(raw: string | number | null | undefined): number {
   if (raw === null || raw === undefined) return 0;
   const s = typeof raw === 'number' ? String(raw) : raw.trim();
   if (!s) return 0;
@@ -123,7 +123,7 @@ export function normalizeYearInput(raw: string | number | null | undefined): num
   return Math.max(0, Math.round(n));
 }
 
-export function normalizeSeriesIndexInput(raw: string | number | null | undefined): number {
+function normalizeSeriesIndexInput(raw: string | number | null | undefined): number {
   if (raw === null || raw === undefined) return 0;
   const s = typeof raw === 'number' ? String(raw) : raw.trim();
   if (!s) return 0;
@@ -137,7 +137,7 @@ export function normalizeSeriesIndexInput(raw: string | number | null | undefine
  * anything else is not a year (null). The lenient `Number()` reading turned "20x1" into 0, which
  * a save then wrote and locked.
  */
-export function parseYearDraft(raw: string): number | null {
+function parseYearDraft(raw: string): number | null {
   const s = (raw || '').trim();
   if (!s) return 0;
   return /^\d{1,4}$/.test(s) ? Number(s) : null;
@@ -147,7 +147,7 @@ export function parseYearDraft(raw: string): number | null {
  * What the Book number field holds, read strictly: empty is 0, "2", "2.5" or "2,5" is a number,
  * anything else null. "2." reads as 2 so the field does not complain halfway through "2.5".
  */
-export function parseSeriesIndexDraft(raw: string): number | null {
+function parseSeriesIndexDraft(raw: string): number | null {
   const s = (raw || '').trim();
   if (!s) return 0;
   return /^\d{1,4}([.,]\d{0,2})?$/.test(s) ? Number(s.replace(',', '.')) : null;
@@ -185,7 +185,7 @@ export function validateBookDetailsDraft(
 }
 
 /** Order-independent list equality matching BookDetail.svelte's `sameList`. */
-export function sameList(a?: readonly string[], b?: readonly string[]): boolean {
+function sameList(a?: readonly string[], b?: readonly string[]): boolean {
   const la = [...(a || [])].sort();
   const lb = [...(b || [])].sort();
   if (la.length !== lb.length) return false;

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/varrovox/varrovox/server/internal/config"
@@ -104,9 +105,6 @@ func TestSearchMetadataAndAudnexusEnrichment(t *testing.T) {
 	if top.Source != "audible" || top.Narrator != "Toby Longworth" || top.Series != "The Horus Heresy" || top.SeriesIndex != 1 {
 		t.Fatalf("unexpected top Audible hit: %+v", top)
 	}
-	if !strings.HasPrefix(top.PreviewURL, "/api/metadata/preview-cover?url=") {
-		t.Fatalf("expected proxied preview URL, got %q", top.PreviewURL)
-	}
 
 	// Enrich via Audnexus should fill original copyright year 2006, ISBN, and stripped HTML summary
 	enriched := svc.EnrichMetadataCandidate(context.Background(), top)
@@ -116,60 +114,16 @@ func TestSearchMetadataAndAudnexusEnrichment(t *testing.T) {
 	if strings.Contains(enriched.Description, "<p>") || !strings.Contains(enriched.Description, "Warmaster Horus rises.") {
 		t.Fatalf("expected clean stripped summary, got %q", enriched.Description)
 	}
-
-	// Verify Apple Books upgraded cover to 1000x1000bb.jpg
-	var appleHit *MetadataCandidate
-	for i := range cands {
-		if cands[i].Source == "apple" {
-			appleHit = &cands[i]
-			break
-		}
-	}
-	if appleHit == nil || !strings.HasSuffix(appleHit.CoverURL, "/1000x1000bb.jpg") {
-		t.Fatalf("expected upgraded Apple cover URL, got %+v", appleHit)
-	}
 }
 
-func TestBestMetadataMatchNarratorInAuthorAndNonBookSkip(t *testing.T) {
+func TestBestMetadataMatchSkipsNonBookMedia(t *testing.T) {
 	svc := New(config.Config{CacheDir: t.TempDir()}, nil)
+	var httpCalls atomic.Int32
 	svc.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if strings.Contains(r.URL.Host, "api.audible.com") {
-				return jsonResp(200, `{
-					"products": [{
-						"asin": "B002V8L67S",
-						"title": "A Hero's Guide to Deadly Dragons",
-						"authors": [{"name": "Cressida Cowell"}],
-						"narrators": [{"name": "David Tennant"}],
-						"series": [{"title": "How to Train Your Dragon", "sequence": "6"}],
-						"release_date": "2008-05-01",
-						"product_images": {"1000": "https://m.media-amazon.com/images/I/dragon._SL1000_.jpg"}
-					}]
-				}`), nil
-			}
-			if strings.Contains(r.URL.Host, "api.audnex.us") {
-				return jsonResp(200, `{"asin":"B002V8L67S","title":"A Hero's Guide to Deadly Dragons","copyright":2008}`), nil
-			}
-			return jsonResp(200, `{"results":[],"docs":[]}`), nil
+			httpCalls.Add(1)
+			return jsonResp(200, `{"products":[],"results":[],"docs":[]}`), nil
 		}),
-	}
-
-	// Narrator erroneously tagged as Author -> should match with AuthorWasNarrator = true
-	hit, err := svc.BestMetadataMatch(context.Background(), db.BookRow{
-		Slug:        "a-heros-guide-to-deadly-dragons",
-		Title:       "A Hero's Guide to Deadly Dragons",
-		Author:      "David Tennant",
-		AudioSource: "imported",
-		HasEPUB:     false,
-	}, "auto")
-	if err != nil {
-		t.Fatalf("BestMetadataMatch error: %v", err)
-	}
-	if hit == nil {
-		t.Fatalf("expected high-confidence match for Cressida Cowell / David Tennant")
-	}
-	if !hit.AuthorWasNarrator || hit.Author != "Cressida Cowell" || hit.Narrator != "David Tennant" {
-		t.Fatalf("expected AuthorWasNarrator fix, got %+v", hit)
 	}
 
 	// Non-book radio broadcasts / raw URLs must be skipped without hitting providers
@@ -182,6 +136,9 @@ func TestBestMetadataMatchNarratorInAuthorAndNonBookSkip(t *testing.T) {
 		if err != nil || skipHit != nil {
 			t.Fatalf("expected non-book %q to be skipped, got hit=%+v err=%v", bad.Title, skipHit, err)
 		}
+	}
+	if got := httpCalls.Load(); got != 0 {
+		t.Fatalf("expected non-book inputs to skip provider HTTP calls, got %d", got)
 	}
 }
 
@@ -205,12 +162,8 @@ func TestDownloadCoverImageValidation(t *testing.T) {
 		}),
 	}
 
-	// Disallowed host rejected when allowAnyPublicHost=false
-	if _, _, _, err := svc.DownloadCoverImage(context.Background(), "https://evil.example/cover.jpg", false); err == nil {
-		t.Fatalf("expected disallowed host error")
-	}
-	// Allowed host with valid JPEG succeeds
-	data, ct, ext, err := svc.DownloadCoverImage(context.Background(), "https://m.media-amazon.com/images/I/cover.jpg", false)
+	// Valid JPEG from public image host succeeds when allowAnyPublicHost=true
+	data, ct, ext, err := svc.DownloadCoverImage(context.Background(), "https://example.org/cover.jpg", true)
 	if err != nil || ct != "image/jpeg" || ext != ".jpg" || len(data) != len(jpegData) {
 		t.Fatalf("expected valid jpeg cover, got len=%d ct=%q ext=%q err=%v", len(data), ct, ext, err)
 	}

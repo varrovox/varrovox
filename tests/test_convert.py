@@ -16,8 +16,6 @@ from varrovox import epub as epub_mod
 from varrovox.convert import (
     DRMProtectedError,
     convert_to_epub,
-    is_supported_ebook,
-    needs_conversion,
 )
 from varrovox.epub import Epub, extract_with_info
 
@@ -161,15 +159,6 @@ def _build_minimal_pdf(pages_ops: list[list[tuple[str, float, float, float, str]
 
 
 class TestFormatConversion(unittest.TestCase):
-    def test_format_predicates(self):
-        for ext in (".epub", ".azw3", ".kf8", ".mobi", ".fb2", ".docx", ".md", ".markdown", ".txt", ".html", ".htm", ".rtf", ".pdf"):
-            self.assertTrue(is_supported_ebook(f"book{ext}"), f"expected {ext} supported")
-        self.assertFalse(needs_conversion("book.epub"))
-        self.assertTrue(needs_conversion("book.azw3"))
-        self.assertTrue(needs_conversion("book.pdf"))
-        self.assertFalse(is_supported_ebook("comic.cbz"))
-        self.assertFalse(is_supported_ebook("archive.zip"))
-
     def test_fb2_conversion_and_extract(self):
         cover_b64 = base64.b64encode(_tiny_jpeg_bytes()).decode("ascii")
         fb2_xml = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -275,7 +264,7 @@ A calm room restores attention better than any crowd.
                 self.assertEqual(ep.dc("title"), "Quiet Essays")
                 self.assertEqual(ep.dc("creator"), "Michel de Montaigne")
                 self.assertEqual(ep.series(), ("Collected Essays", 2.0))
-                self.assertEqual(len(ep.toc()), 2)
+                self.assertEqual(len(ep.toc_tree()), 2)
 
     def test_html_strips_scripts_and_extracts_article(self):
         raw_html = """<!doctype html>
@@ -329,7 +318,7 @@ A calm room restores attention better than any crowd.
             out_txt = Path(td) / "odyssey.epub"
             convert_to_epub(src_txt, out_txt)
             with Epub(out_txt) as ep:
-                self.assertEqual(len(ep.toc()), 2)
+                self.assertEqual(len(ep.toc_tree()), 2)
                 body = b"".join(ep.zip.read(h) for h in ep.spine).decode("utf-8")
                 self.assertIn("contending", body)
                 self.assertIn("<hr/>", body)
@@ -484,7 +473,7 @@ A calm room restores attention better than any crowd.
                 self.assertNotIn("OEBPS/.", names)
                 self.assertEqual(ep.isbn(), "9780140447934")
                 self.assertEqual(ep.series(), ("Epic", 0.0))
-                self.assertEqual(len(ep.toc()), 2)
+                self.assertEqual(len(ep.toc_tree()), 2)
 
     def test_docx_preserves_hyperlinks_tables_and_h2_split(self):
         from docx import Document
@@ -518,35 +507,41 @@ A calm room restores attention better than any crowd.
             out = Path(td) / "linked.epub"
             convert_to_epub(src, out)
             with Epub(out) as ep:
-                self.assertGreaterEqual(len(ep.toc()), 2)
+                self.assertGreaterEqual(len(ep.toc_tree()), 2)
                 body = b"".join(ep.zip.read(h) for h in ep.spine).decode("utf-8")
                 self.assertIn("Varrovox Docs", body)
                 self.assertIn("Synced", body)
 
     def test_mobi7_unclosed_pagebreak_and_path_containment(self):
-        from varrovox.convert import _safe_contained_file
-
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            # Prefix-bypass check: mobi7_evil shares string prefix with mobi7
-            mobi7 = td_path / "mobi7"
-            evil = td_path / "mobi7_evil"
-            mobi7.mkdir()
-            evil.mkdir()
-            (evil / "secret.jpg").write_bytes(_tiny_jpeg_bytes())
-            self.assertIsNone(_safe_contained_file(mobi7, "../mobi7_evil/secret.jpg"))
+            # Prefix-bypass check: a sibling dir sharing string prefix with mobi7 must not be embedded via ../
+            secret_bytes = _tiny_jpeg_bytes()
 
-            # HTML4 unclosed <mbp:pagebreak> must still split chapters cleanly
-            html_body = (
-                b"<html><body><h1>First</h1><p>Alpha prose.</p>"
-                b"<mbp:pagebreak><h1>Second</h1><p>Beta prose.</p></body></html>"
-            )
+            def _fake_unpack(_src: str, outdir: str, **_kw):
+                root = Path(outdir)
+                mobi7 = root / "mobi7"
+                evil = root / "mobi7_evil"
+                mobi7.mkdir(parents=True, exist_ok=True)
+                evil.mkdir(parents=True, exist_ok=True)
+                (evil / "secret.jpg").write_bytes(secret_bytes)
+                html = (
+                    b'<html><body><h1>First</h1><p>Alpha prose.</p>'
+                    b'<img src="../mobi7_evil/secret.jpg"/>'
+                    b'<mbp:pagebreak><h1>Second</h1><p>Beta prose.</p></body></html>'
+                )
+                (mobi7 / "book.html").write_bytes(html)
+
             src = td_path / "unclosed.mobi"
-            src.write_bytes(_build_minimal_mobi(html_body, title="Unclosed Breaks"))
+            src.write_bytes(_build_minimal_mobi(b"<html><body><p>stub</p></body></html>", title="Unclosed Breaks"))
             out = td_path / "unclosed.epub"
-            convert_to_epub(src, out)
+            with mock.patch("mobi.kindleunpack.unpackBook", side_effect=_fake_unpack):
+                convert_to_epub(src, out)
             with Epub(out) as ep:
-                self.assertEqual(len(ep.toc()), 2)
+                # HTML4 unclosed <mbp:pagebreak> still splits chapters cleanly
+                self.assertEqual(len(ep.toc_tree()), 2)
+                # External ../mobi7_evil/secret.jpg was never embedded in the EPUB
+                self.assertFalse(any("secret" in name or name.endswith(".jpg") for name in ep.zip.namelist()))
 
     def test_pdf_two_column_margins_and_shared_page_footnotes(self):
         # Single two-column page: full-width title, left column (x=50..270), right column (x=330..550),

@@ -413,49 +413,82 @@ class TestTTSAndRenderAlignment(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(lim))), 0.99)
 
     def test_balanced_packing_avoids_tiny_tail(self):
-        # 5 pieces of 110 chars -> total 554 (> 510), minimum 2 chunks: balanced is 3 + 2 (332 & 221) instead of 4 + 1 (443 & 110)
-        pieces = [(f"p001-s000{i}", (), "a" * 110, 110) for i in range(5)]
-        packed = tts_mod._pack_balanced(pieces, space_in_vocab=1, limit=510)
-        self.assertEqual(len(packed), 2)
-        lens = [len(p[0]) for p in packed]
-        self.assertEqual(sorted(lens), [221, 332])
+        import types
 
-    def test_speak_aligned_pred_dur_onset_clamp_and_cache_self_heal(self):
+        # 5 sentences of 110 phonemes -> total 554 (> 510), minimum 2 chunks: balanced is 3 + 2 (332 & 221) instead of 4 + 1 (443 & 110)
+        seen_chunks: list[str] = []
+
+        def fake_infer(ps: str, _pack, _speed):
+            seen_chunks.append(ps)
+            return np.ones(2400, dtype=np.float32) * 0.1, [1] * (len(ps) + 2)
+
         with tempfile.TemporaryDirectory() as tmp:
             orig_cache = tts_mod.CACHE
             tts_mod.CACHE = Path(tmp)
             try:
                 fake_g2p = mock.MagicMock()
                 fake_g2p.g2p.return_value = ("", [])
+                fake_g2p.en_tokenize.side_effect = lambda _toks: [("chunk", "a" * 110, [])]
+                fake_model = types.SimpleNamespace(device="mlx", vocab={" ": 1, "a": 2}, infer=fake_infer)
+                k = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
+                k.speak_aligned([(f"p001-s000{i}", "chunk", ()) for i in range(5)])
+                tts_mod.flush_tts_cache_writes()
+            finally:
+                tts_mod.CACHE = orig_cache
+
+        self.assertEqual(len(seen_chunks), 2)
+        self.assertEqual(sorted(len(c) for c in seen_chunks), [221, 332])
+
+    def test_speak_aligned_pred_dur_onset_clamp_and_cache_self_heal(self):
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_cache = tts_mod.CACHE
+            tts_mod.CACHE = root
+            try:
+                fake_g2p = mock.MagicMock()
+                fake_g2p.g2p.return_value = ("", [])
                 fake_g2p.en_tokenize.side_effect = lambda _toks: [("hello", "həlo", [])]
-
-                k = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, g2p_pipe=fake_g2p)
-                k._vocab = {c: i for i, c in enumerate(" həlo")}
-
-                # Pre-poison cache with corrupt files and verify self-healing
-                a_path, d_path = k._cache_paths("həlo həlo")
-                a_path.parent.mkdir(parents=True, exist_ok=True)
-                a_path.write_bytes(b"corrupt")
-                d_path.write_text("{bad json", encoding="utf-8")
 
                 # 9 vocab tokens ("həlo həlo") -> pred_dur length = 9 + 2 = 11
                 fake_audio = np.ones(24000, dtype=np.float32) * 0.25
                 fake_dur = [1, 4, 4, 4, 4, 2, 4, 4, 4, 4, 1]  # sum=36
-                with mock.patch.object(k, "_infer", return_value=(fake_audio, fake_dur)) as m_inf:
-                    audio, spans = k.speak_aligned([("p001-s0001", "hello", ()), ("p001-s0002", "hello", ())])
-                    m_inf.assert_called_once()
+                infer_mock = mock.MagicMock(return_value=(fake_audio, fake_dur))
+                fake_model = types.SimpleNamespace(
+                    device="mlx",
+                    vocab={c: i for i, c in enumerate(" həlo")},
+                    infer=infer_mock,
+                )
+
+                items = [("p001-s0001", "hello", ()), ("p001-s0002", "hello", ())]
+                k1 = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
+                k1.speak_aligned(items)
+                tts_mod.flush_tts_cache_writes()
+                self.assertEqual(infer_mock.call_count, 1)
+
+                # Corrupt the written cache files on disk and verify a fresh instance self-heals
+                flacs = list(root.rglob("*.flac"))
+                durs = list(root.rglob("*.dur.json"))
+                self.assertEqual(len(flacs), 1)
+                self.assertEqual(len(durs), 1)
+                flacs[0].write_bytes(b"corrupt")
+                durs[0].write_text("{bad json", encoding="utf-8")
+
+                k2 = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
+                audio, spans = k2.speak_aligned(items)
+                tts_mod.flush_tts_cache_writes()
+                self.assertEqual(infer_mock.call_count, 2)
                 self.assertEqual(len(audio), 24000)
-                self.assertEqual(len(spans), 2)
-                self.assertEqual(spans[0].seg_id, "p001-s0001")
-                self.assertEqual(spans[1].seg_id, "p001-s0002")
+                self.assertEqual([s.seg_id for s in spans], ["p001-s0001", "p001-s0002"])
                 # Non-overlapping monotonic bounds after onset_lead shift
                 self.assertLessEqual(spans[0].end_sample, spans[1].start_sample)
-                # Second call hits regenerated atomic cache
-                with mock.patch.object(k, "_infer") as m_inf2:
-                    k.speak_aligned([("p001-s0001", "hello", ()), ("p001-s0002", "hello", ())])
-                    m_inf2.assert_not_called()
-                    self.assertEqual(k.hits, 1)
-                k.flush_cache_writes()
+
+                # A third fresh instance reloads the self-healed files from disk without calling infer again
+                k3 = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
+                k3.speak_aligned(items)
+                self.assertEqual(infer_mock.call_count, 2)
+                self.assertEqual(k3.hits, 1)
             finally:
                 tts_mod.CACHE = orig_cache
 
@@ -536,40 +569,76 @@ file = "01.md"
 
 
 class TestPackageReadaloudScanAndWorker(unittest.TestCase):
-    def test_package_safe_name_concat_and_cover_codec(self):
+    def test_package_safe_name_sanitizes_traversal(self):
         self.assertEqual(pkg_mod.safe_name(".."), "book")
         self.assertEqual(pkg_mod.safe_name("..."), "book")
         self.assertEqual(pkg_mod.safe_name("a/b\\c"), "a-b-c")
-        self.assertEqual(ra_mod._safe_name(".."), "book")
-        self.assertIn(r"'\''", pkg_mod._concat_line(Path("/tmp/O'Brien/01.wav")))
-        self.assertEqual(pkg_mod._cover_video_codec(Path("cover.jpg")), "copy")
-        self.assertEqual(pkg_mod._cover_video_codec(Path("cover.png")), "copy")
-        self.assertEqual(pkg_mod._cover_video_codec(Path("cover.webp")), "mjpeg")
 
     def test_readaloud_xxe_blocked_and_url_encoded_ncx(self):
-        xxe_xml = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "EXPANDED">]><root>&xxe;</root>'
-        parsed = etree.fromstring(xxe_xml, parser=ra_mod._safe_xml_parser())
-        self.assertNotIn("EXPANDED", parsed.text or "")
-
-        # URL-encoded NCX href in OPF builds real nav entries instead of "Section 1"
         with tempfile.TemporaryDirectory() as tmp:
-            zp = Path(tmp) / "enc.epub"
-            with zipfile.ZipFile(zp, "w") as z:
-                z.writestr("OEBPS/Table of Contents.ncx", """<?xml version="1.0" encoding="utf-8"?>
-<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
-  <navMap><navPoint id="n1" playOrder="1"><navLabel><text>Opening</text></navLabel><content src="ch1.html"/></navPoint></navMap>
-</ncx>""")
-            opf = etree.fromstring(b"""<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+            bdir = Path(tmp) / "enc-book"
+            (bdir / "xhtml" / "OEBPS").mkdir(parents=True)
+            (bdir / "out" / "audio").mkdir(parents=True)
+            (bdir / "book.toml").write_text(
+                'title = "Demo"\nauthor = "Author"\nvoice = "bm_lewis"\nlang = "b"\n\n'
+                '[[chapters]]\ntitle = "Opening"\nfile = "01-ch1.md"\n',
+                encoding="utf-8",
+            )
+            orig_epub = bdir / "original.epub"
+            with zipfile.ZipFile(orig_epub, "w") as z:
+                z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+                z.writestr("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE package [<!ENTITY xxe "EXPANDED_SECRET">]>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>&xxe; Demo</dc:title></metadata>
   <manifest>
     <item id="ncx" href="Table%20of%20Contents.ncx" media-type="application/x-dtbncx+xml"/>
-    <item id="ch1" href="ch1.html" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
   </manifest>
   <spine toc="ncx"><itemref idref="ch1"/></spine>
 </package>""")
-            with zipfile.ZipFile(zp, "r") as z:
-                nav_bytes = ra_mod._build_nav_xhtml(opf, "OEBPS", z, "Demo")
+                z.writestr("OEBPS/Table of Contents.ncx", """<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE ncx [<!ENTITY xxe "EXPANDED_SECRET">]>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap><navPoint id="n1" playOrder="1"><navLabel><text>Opening &xxe;</text></navLabel><content src="ch1.xhtml"/></navPoint></navMap>
+</ncx>""")
+                z.writestr("OEBPS/ch1.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello.</p></body></html>')
+            (bdir / "xhtml" / "OEBPS" / "ch1.xhtml").write_text(
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body><p><span id="p001-s0001">Hello.</span></p></body></html>',
+                encoding="utf-8",
+            )
+            (bdir / "segments.json").write_text(json.dumps({
+                "version": 1,
+                "opf_path": "OEBPS/content.opf",
+                "spine": [{"index": 0, "id": "ch1", "href": "OEBPS/ch1.xhtml"}],
+                "segments": [{"id": "p001-s0001", "spine_index": 0, "spine_href": "OEBPS/ch1.xhtml"}],
+            }), encoding="utf-8")
+            (bdir / "out" / "audio" / "01-ch1.m4a").write_bytes(b"fake-m4a")
+            (bdir / "out" / "alignment.json").write_text(json.dumps({
+                "version": 1, "sample_rate": 24000, "voice": "bm_lewis", "lang": "b", "speed": 1.0,
+                "chapters": [{
+                    "index": 1, "title": "Opening", "file": "01-ch1.md", "stem": "01-ch1",
+                    "audio": "audio/01-ch1.m4a", "duration_ms": 1000,
+                    "segments": [{"id": "p001-s0001", "kind": "para", "start_ms": 0, "end_ms": 1000, "spine_index": 0, "spine_href": "OEBPS/ch1.xhtml"}],
+                }],
+            }), encoding="utf-8")
+
+            book = Book.load(str(bdir))
+            out_epub = ra_mod.package_readaloud(book)
+            with zipfile.ZipFile(out_epub, "r") as z:
+                opf_bytes = z.read("OEBPS/content.opf")
+                opf_root = etree.fromstring(opf_bytes, parser=etree.XMLParser(resolve_entities=False, recover=True))
+                nav_item = opf_root.find(".//{http://www.idpf.org/2007/opf}item[@properties='nav']")
+                self.assertIsNotNone(nav_item)
+                nav_bytes = z.read(f"OEBPS/{nav_item.get('href')}")
             self.assertIn(b"Opening", nav_bytes)
             self.assertNotIn(b"Section 1", nav_bytes)
+            self.assertNotIn(b"EXPANDED_SECRET", nav_bytes)
+            self.assertNotIn(b"EXPANDED_SECRET", opf_bytes)
 
     def test_scan_restores_fallback_on_exception(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -657,28 +726,30 @@ class TestPackageReadaloudScanAndWorker(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(out))), 0.99)
 
         # 2. Async cache writer serves immediate pending hits and flushes atomically to disk
+        import types
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             orig_cache = tts_mod.CACHE
             tts_mod.CACHE = root
             try:
                 fake_g2p = mock.MagicMock()
-                k = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, g2p_pipe=fake_g2p)
                 fake_audio = np.ones(4800, dtype=np.float32) * 0.2
                 fake_dur = [2, 2, 2]
-                with mock.patch.object(k, "_infer", return_value=(fake_audio, fake_dur)) as m_inf:
-                    a1, d1 = k.synth_with_dur("həlo")
-                    a2, d2 = k.synth_with_dur("həlo")
-                    m_inf.assert_called_once()
+                infer_mock = mock.MagicMock(return_value=(fake_audio, fake_dur))
+                fake_model = types.SimpleNamespace(device="mlx", vocab={"h": 1, "ə": 2, "l": 3, "o": 4}, infer=infer_mock)
+                k = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
+                a1, d1 = k.synth_with_dur("həlo")
+                a2, d2 = k.synth_with_dur("həlo")
+                infer_mock.assert_called_once()
                 self.assertEqual(k.hits, 1)
                 self.assertEqual(len(a1), 4800)
                 self.assertEqual(len(a2), 4800)
                 self.assertEqual(d1, fake_dur)
                 self.assertEqual(d2, fake_dur)
-                k.flush_cache_writes()
-                a_path, d_path = k._cache_paths("həlo")
-                self.assertTrue(a_path.exists())
-                self.assertTrue(d_path.exists())
+                tts_mod.flush_tts_cache_writes()
+                self.assertEqual(len(list(root.rglob("*.flac"))), 1)
+                self.assertEqual(len(list(root.rglob("*.dur.json"))), 1)
             finally:
                 tts_mod.CACHE = orig_cache
 

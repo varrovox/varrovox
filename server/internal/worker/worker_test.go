@@ -37,6 +37,13 @@ for line in sys.stdin:
     if cmd == "render" and req.get("book") == "empty_err":
         print(json.dumps({"id": rid, "type": "result", "ok": False, "error": ""}), flush=True)
         continue
+    if cmd == "say" and "override" in req:
+        ov = req.get("override") or {}
+        if ov.get("word") != "Nicklaus" or (ov.get("ipa") or {}).get("b") != "ˈnɪkləs":
+            print(json.dumps({"id": rid, "type": "result", "ok": False, "error": f"bad override: {ov}"}), flush=True)
+            continue
+        print(json.dumps({"id": rid, "type": "result", "ok": True, "data": {"phonemes": ov["ipa"]["b"], "audio_path": req.get("out", ""), "duration_ms": 50}}), flush=True)
+        continue
     print(json.dumps({"id": rid, "type": "result", "ok": True, "data": {"slug": req.get("book"), "phonemes": "ok", "audio_path": req.get("out", ""), "duration_ms": 50}}), flush=True)
 `), 0o644)
 
@@ -46,7 +53,7 @@ for line in sys.stdin:
 	// 1. Normal fast RPC + override serialization
 	ov := &SayOverride{Word: "Nicklaus", IPA: map[string]string{"b": "ˈnɪkləs"}}
 	res, err := w.Say(context.Background(), "demo", "Jack Nicklaus", false, "", "b", 1.0, filepath.Join(root, "out.wav"), ov)
-	if err != nil || res.Phonemes != "ok" {
+	if err != nil || res.Phonemes != "ˈnɪkləs" {
 		t.Fatalf("say failed: res=%+v err=%v", res, err)
 	}
 	if !w.Status().Running {

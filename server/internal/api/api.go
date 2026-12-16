@@ -54,11 +54,9 @@ type Server struct {
 	Discover     *discover.Service
 	Mux          *http.ServeMux
 
-	transcode           *transcodeCache
-	importMu              sync.Mutex
-	inflightGutenberg     map[int]bool
-	MetadataEnrichDelay   time.Duration
-	MaxChapterUploadBytes int64 // overrides DefaultMaxChapterUploadBytes when > 0 (tests)
+	transcode         *transcodeCache
+	importMu          sync.Mutex
+	inflightGutenberg map[int]bool
 }
 
 type VoiceOption struct {
@@ -147,9 +145,9 @@ const (
 		"connect-src 'self' blob: data:; frame-src 'self' blob:; worker-src 'self'; " +
 		"object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
 
-	maxJSONBodyBytes             = 8 << 20   // JSON API bodies (scripts, lexicons, annotations)
-	DefaultMaxChapterUploadBytes = 512 << 20 // Remote worker chapter M4A + metadata upload
-	maxUploadBytes               = 512 << 20 // EPUB upload
+	maxJSONBodyBytes      = 8 << 20   // JSON API bodies (scripts, lexicons, annotations)
+	maxChapterUploadBytes = 512 << 20 // Remote worker chapter M4A + metadata upload
+	maxUploadBytes        = 512 << 20 // EPUB upload
 	maxChunkBytes                = 90 << 20  // Chunked audiobook upload (safely under Cloudflare's 100 MB cap)
 	maxSessionBytes              = 8 << 30   // Max total bytes in one chunked upload session (8 GB)
 )
@@ -173,10 +171,7 @@ func (s *Server) Handler() http.Handler {
 			} else if strings.HasPrefix(r.URL.Path, "/api/uploads/") && strings.HasSuffix(r.URL.Path, "/chunk") {
 				limit = maxChunkBytes
 			} else if strings.HasPrefix(r.URL.Path, "/worker/leases/") && strings.HasSuffix(r.URL.Path, "/result") {
-				limit = s.MaxChapterUploadBytes
-				if limit <= 0 {
-					limit = DefaultMaxChapterUploadBytes
-				}
+				limit = maxChapterUploadBytes
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}

@@ -1,8 +1,8 @@
 import type { AlignmentChapter, AlignmentClip } from './api';
 
-export const PLAYBACK_SPEED_KEY = 'varrovox_playback_speed_v1';
-export const PLAYER_SPEED_KEY = 'varrovox_audio_player_speed_v1';
-export const LEGACY_PLAYER_SPEED_KEY = 'e2a_audio_player_speed_v1';
+const PLAYBACK_SPEED_KEY = 'varrovox_playback_speed_v1';
+const PLAYER_SPEED_KEY = 'varrovox_audio_player_speed_v1';
+const LEGACY_PLAYER_SPEED_KEY = 'e2a_audio_player_speed_v1';
 export const PLAYER_SPEED_MIN = 0.5;
 export const PLAYER_SPEED_MAX = 2.5;
 export const PLAYER_SPEED_FINE_STEP = 0.05;
@@ -10,8 +10,8 @@ export const PLAYER_SPEED_STEPS = [0.85, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0] as con
 export const SKIP_BACK_SECONDS = 15;
 export const SKIP_FORWARD_SECONDS = 30;
 export const SLEEP_TIMER_MINUTES = [10, 15, 30, 45, 60] as const;
-export const SLEEP_FADE_WINDOW_MS = 5000;
-export const SLEEP_MIN_VOLUME = 0.05;
+const SLEEP_FADE_WINDOW_MS = 5000;
+const SLEEP_MIN_VOLUME = 0.05;
 export const PROGRESS_SAVE_INTERVAL_MS = 4000;
 export const PLAY_BUSY_DELAY_MS = 400;
 

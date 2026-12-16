@@ -23,7 +23,6 @@ from __future__ import annotations
 import bisect
 import gc
 import hashlib
-import inspect
 import json
 import os
 import queue
@@ -45,7 +44,6 @@ from .audiobook import (
     AudiobookProbe,
     AudioTrack,
     _parallel_workers,
-    decode_audio_16k_mono,
     extract_cover,
     iter_audio_16k_mono_window_batches,
     materialize_timeline_span_m4a,
@@ -1410,16 +1408,7 @@ def align_book(
                         "overall_pct": round(min(99.9, 100.0 * overall_ms / total_audio_ms), 1),
                     })
 
-                supports_progress = False
-                if send_ev:
-                    try:
-                        supports_progress = "on_progress" in inspect.signature(tr_engine.transcribe_track).parameters
-                    except (TypeError, ValueError):
-                        supports_progress = False
-                if supports_progress:
-                    words = tr_engine.transcribe_track(tr, ti, on_progress=_on_track_progress)
-                else:
-                    words = tr_engine.transcribe_track(tr, ti)
+                words = tr_engine.transcribe_track(tr, ti, on_progress=_on_track_progress if send_ev else None)
                 cached_by_track[ti] = words
                 dirty_cache_tracks += 1
                 now_mono = time.monotonic()

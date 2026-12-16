@@ -225,27 +225,6 @@ func (s *Service) imageHTTPClient(allowAnyPublicHost bool) *http.Client {
 	return s.httpClient()
 }
 
-func (s *Service) audibleBase() string {
-	if strings.TrimSpace(s.AudibleBaseURL) != "" {
-		return strings.TrimRight(s.AudibleBaseURL, "/")
-	}
-	return defaultAudibleBaseURL
-}
-
-func (s *Service) audnexusBase() string {
-	if strings.TrimSpace(s.AudnexusBaseURL) != "" {
-		return strings.TrimRight(s.AudnexusBaseURL, "/")
-	}
-	return defaultAudnexusBaseURL
-}
-
-func (s *Service) appleBase() string {
-	if strings.TrimSpace(s.AppleBaseURL) != "" {
-		return strings.TrimRight(s.AppleBaseURL, "/")
-	}
-	return defaultAppleBaseURL
-}
-
 func stripHTMLDescription(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -491,7 +470,7 @@ func (s *Service) FetchAudnexus(ctx context.Context, asin string) (*MetadataCand
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	endpoint := fmt.Sprintf("%s/books/%s", s.audnexusBase(), url.PathEscape(asin))
+	endpoint := fmt.Sprintf("%s/books/%s", defaultAudnexusBaseURL, url.PathEscape(asin))
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -575,7 +554,7 @@ func (s *Service) searchAudible(ctx context.Context, keywords string, limit int)
 	defer cancel()
 	endpoint := fmt.Sprintf(
 		"%s/1.0/catalog/products?keywords=%s&num_results=%d&response_groups=contributors,media,product_desc,product_attrs,series,category_ladders&image_sizes=500,1000",
-		s.audibleBase(),
+		defaultAudibleBaseURL,
 		url.QueryEscape(keywords),
 		limit,
 	)
@@ -719,7 +698,7 @@ func (s *Service) searchAppleBooks(ctx context.Context, term string, media strin
 	defer cancel()
 	endpoint := fmt.Sprintf(
 		"%s/search?term=%s&media=%s&limit=%d",
-		s.appleBase(),
+		defaultAppleBaseURL,
 		url.QueryEscape(term),
 		url.QueryEscape(media),
 		limit,
@@ -814,11 +793,7 @@ func (s *Service) searchOpenLibraryMetadata(ctx context.Context, query string, l
 		}
 		var coverURL string
 		if d.CoverI > 0 {
-			olCovers := strings.TrimRight(strings.TrimSpace(s.OLCoversBaseURL), "/")
-			if olCovers == "" {
-				olCovers = defaultOLCoversBaseURL
-			}
-			coverURL = fmt.Sprintf("%s/b/id/%d-L.jpg", olCovers, d.CoverI)
+			coverURL = fmt.Sprintf("%s/b/id/%d-L.jpg", defaultOLCoversBaseURL, d.CoverI)
 		}
 		genre := ""
 		for _, subj := range d.Subject {

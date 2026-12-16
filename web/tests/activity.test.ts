@@ -7,9 +7,7 @@ import {
   findUnresolvedFailedJobs,
   formatCancelQueuedToast,
   formatClearJobsToast,
-  groupFinishedJobs,
   needsCancelConfirmation,
-  parseActivityJobParams,
   partitionActivityJobs,
   resolveJobTarget,
   resolveJobTitle,
@@ -36,41 +34,6 @@ function makeJob(overrides: Partial<JobRow> = {}): JobRow {
     ...overrides,
   };
 }
-
-describe('parseActivityJobParams', () => {
-  it('handles empty and malformed JSON cleanly', () => {
-    assert.deepEqual(parseActivityJobParams({ params_json: '' }), {
-      hasParams: false,
-      sourceTitle: '',
-      seriesSlug: '',
-      slugs: [],
-    });
-    assert.deepEqual(parseActivityJobParams({ params_json: '{bad' }), {
-      hasParams: false,
-      sourceTitle: '',
-      seriesSlug: '',
-      slugs: [],
-    });
-  });
-
-  it('extracts source_title, series_slug, and cleaned slugs', () => {
-    assert.deepEqual(
-      parseActivityJobParams({
-        params_json: JSON.stringify({
-          source_title: '  The Expanse  ',
-          series_slug: ' the-expanse ',
-          slugs: ['book-1', '', 42, ' book-2 '],
-        }),
-      }),
-      {
-        hasParams: true,
-        sourceTitle: 'The Expanse',
-        seriesSlug: 'the-expanse',
-        slugs: ['book-1', 'book-2'],
-      }
-    );
-  });
-});
 
 describe('resolveJobTarget', () => {
   const knownBookSlugs = new Set([
@@ -153,16 +116,16 @@ describe('resolveJobTarget', () => {
   });
 
   it('routes enrich_metadata jobs by scope (series, single book, multi-book, library-wide)', () => {
-    // Series metadata enrich -> series page
+    // Series metadata enrich -> series page (trims whitespace in series_slug/source_title)
     assert.deepEqual(
       resolveJobTarget(
         makeJob({
           kind: 'enrich_metadata',
           book_slug: 'the-expanse',
           params_json: JSON.stringify({
-            series_slug: 'the-expanse',
+            series_slug: ' the-expanse ',
             scope: 'missing_any',
-            source_title: 'The Expanse',
+            source_title: '  The Expanse  ',
           }),
         }),
         { isAdmin: true, knownBookSlugs, knownSeriesSlugs }
@@ -187,11 +150,11 @@ describe('resolveJobTarget', () => {
       null
     );
 
-    // Single-book metadata enrich -> Book settings for admin, Book page for non-admin
+    // Single-book metadata enrich -> ignores empty/non-string entries in slugs
     const singleBookJob = makeJob({
       kind: 'enrich_metadata',
       book_slug: 'the-histories',
-      params_json: JSON.stringify({ slugs: ['the-histories'], source_title: 'The Histories' }),
+      params_json: JSON.stringify({ slugs: [' the-histories ', '', 42], source_title: '  The Histories  ' }),
     });
     assert.deepEqual(resolveJobTarget(singleBookJob, { isAdmin: true, knownBookSlugs }), {
       path: '/books/the-histories/manage',
@@ -251,6 +214,18 @@ describe('resolveJobTarget', () => {
         { isAdmin: false, knownBookSlugs }
       ),
       null
+    );
+    // Malformed params_json falls back cleanly without throwing
+    assert.deepEqual(
+      resolveJobTarget(
+        makeJob({ kind: 'enrich_metadata', book_slug: 'the-histories', params_json: '{bad' }),
+        { isAdmin: false, knownBookSlugs }
+      ),
+      {
+        path: '/books/the-histories',
+        href: '#/books/the-histories',
+        destinationLabel: 'book',
+      }
     );
   });
 
@@ -392,8 +367,8 @@ describe('findUnresolvedFailedJobs, groupFinishedJobs, and partitionActivityJobs
     assert.equal(partitioned.failedCount, 5);
   });
 
-  it('groupFinishedJobs collapses only consecutive done jobs of matching kind and book', () => {
-    const grouped = groupFinishedJobs([
+  it('partitionActivityJobs collapses only consecutive done jobs of matching kind and book', () => {
+    const partitioned = partitionActivityJobs([
       makeJob({ id: '1', book_slug: 'b1', kind: 'render', status: 'done' }),
       makeJob({ id: '2', book_slug: 'b1', kind: 'render', status: 'done' }),
       makeJob({ id: '3', book_slug: 'b1', kind: 'scan', status: 'done' }),
@@ -401,7 +376,7 @@ describe('findUnresolvedFailedJobs, groupFinishedJobs, and partitionActivityJobs
       makeJob({ id: '5', book_slug: 'b1', kind: 'render', status: 'failed' }),
     ]);
     assert.deepEqual(
-      grouped.map((g) => [g.job.id, g.count]),
+      partitioned.recentGroups.map((g) => [g.job.id, g.count]),
       [
         ['1', 2],
         ['3', 1],

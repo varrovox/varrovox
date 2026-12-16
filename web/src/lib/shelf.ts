@@ -118,7 +118,7 @@ function normalizeTitleCompare(s?: string | null): string {
     .trim();
 }
 
-export function tsOf(iso?: string): number {
+function tsOf(iso?: string): number {
   if (!iso) return 0;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : 0;
@@ -136,7 +136,7 @@ function isAudioOnly(b?: { has_epub?: boolean; is_legacy?: boolean; audio_source
   return Boolean(b && b.has_epub === false && !b.is_legacy && b.audio_source === 'imported');
 }
 
-export function isReadBook(b?: { progress?: { finished_at?: string } | null } | null): boolean {
+function isReadBook(b?: { progress?: { finished_at?: string } | null } | null): boolean {
   return Boolean(b?.progress?.finished_at);
 }
 
@@ -144,11 +144,11 @@ export function isReadyToSyncBook(b: BookSummary): boolean {
   return Boolean(b.has_epub !== false && b.has_external_audio && !b.has_alignment);
 }
 
-export function isSyncedBook(b: BookSummary): boolean {
+function isSyncedBook(b: BookSummary): boolean {
   return Boolean(b.has_epub !== false && !b.is_legacy && (b.has_alignment || b.rendered_chapters > 0));
 }
 
-export function isEbookOnlyBook(b: BookSummary): boolean {
+function isEbookOnlyBook(b: BookSummary): boolean {
   return Boolean(
     b.has_epub !== false &&
       !b.is_legacy &&
@@ -158,11 +158,11 @@ export function isEbookOnlyBook(b: BookSummary): boolean {
   );
 }
 
-export function isAudiobookOnlyBook(b: BookSummary): boolean {
+function isAudiobookOnlyBook(b: BookSummary): boolean {
   return Boolean(b.is_legacy || isAudioOnly(b));
 }
 
-export function isAIGeneratedBook(b: BookSummary): boolean {
+function isAIGeneratedBook(b: BookSummary): boolean {
   return Boolean(
     !isImported(b) && b.has_epub !== false && !b.is_legacy && (b.has_alignment || b.rendered_chapters > 0)
   );
@@ -567,19 +567,6 @@ export function findSearchEntityMatches(
   };
 }
 
-export function splitTitle(rawTitle: string, explicitSubtitle = ''): { main: string; sub: string } {
-  const trimmed = (rawTitle || '').trim();
-  const explicit = (explicitSubtitle || '').trim();
-  const split = splitSubtitleOutsideBrackets(trimmed);
-  if (split) {
-    return {
-      main: split.main,
-      sub: explicit || split.sub,
-    };
-  }
-  return { main: trimmed, sub: explicit };
-}
-
 // Well-formed Roman numerals 1..39 only so words like "Mid", "Mix", "Civil" never match.
 const ROMAN_1_TO_39 = '(?:x{1,3}(?:ix|iv|v?i{0,3})|ix|iv|v?i{1,3}|v)';
 const NUMBER_WORD = `(?:\\d+(?:\\.\\d+)?|${ROMAN_1_TO_39}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|first|second|third|fourth|fifth)`;
@@ -739,7 +726,7 @@ function isSeriesTrailingGroup(groupText: string, seriesName?: string | null): b
  * - First remaining non-numbered group becomes `trailingSub`; numbered parts and any further
  *   non-series groups stay in the title.
  */
-export function peelTrailingTitleGroups(
+function peelTrailingTitleGroups(
   rawTitle: string,
   seriesName?: string | null
 ): { text: string; trailingSub: string; trailingRaw: string } {
@@ -785,7 +772,7 @@ export function peelTrailingTitleGroups(
  * and refuses to strip when the remainder equals the explicit subtitle or is only a numbered
  * part / generic descriptor.
  */
-export function stripLeadingSeriesPrefix(
+function stripLeadingSeriesPrefix(
   text: string,
   seriesName?: string | null,
   explicitSubtitle = ''
@@ -818,7 +805,7 @@ export function stripLeadingSeriesPrefix(
 /**
  * Step 3: Split at the first subtitle separator (`: `, ` · `, ` — `) that is outside brackets.
  */
-export function splitSubtitleOutsideBrackets(text: string): { main: string; sub: string } | null {
+function splitSubtitleOutsideBrackets(text: string): { main: string; sub: string } | null {
   const working = (text || '').trim();
   if (!working) return null;
   for (const sep of findSeparatorsOutsideBrackets(working, SUBTITLE_SEP_AT_RE)) {

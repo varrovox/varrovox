@@ -1612,7 +1612,6 @@ def prep_book(
     g2p_model: str | None = None,
     nli_model: str | None = None,
     dict_dir: Path | None = None,
-    ipa_dict: IPADictionary | None = None,
     wiki_lookup: WikiIPALookup | None = None,
     g2p_runner=None,
     nli_runner=None,
@@ -1773,9 +1772,7 @@ def prep_book(
                 return ctx
         return cand["word"]
 
-    owns_dict = ipa_dict is None
-    if ipa_dict is None:
-        ipa_dict = IPADictionary(dict_dir, offline=offline)
+    ipa_dict = IPADictionary(dict_dir, offline=offline)
 
     unresolved_after_dict: list[dict] = []
     try:
@@ -1812,8 +1809,7 @@ def prep_book(
         else:
             unresolved_after_dict = list(unknown_candidates)
     finally:
-        if owns_dict:
-            ipa_dict.close()
+        ipa_dict.close()
 
     # Stage 1b: Cached Wikipedia + Wiktionary proper-noun IPA lookup (batched, offline-safe)
     wiki_candidates = [

@@ -132,12 +132,6 @@ type Service struct {
 	HTTPClient        *http.Client
 	defaultClient     *http.Client
 	publicImageClient *http.Client
-	OLBaseURL         string
-	OLCoversBaseURL   string
-	GutenbergBaseURL  string
-	AudibleBaseURL    string
-	AudnexusBaseURL   string
-	AppleBaseURL      string
 
 	syncMu sync.Mutex
 
@@ -272,12 +266,6 @@ func New(cfg config.Config, database *db.DB) *Service {
 		Catalog:           store,
 		defaultClient:     newHardenedHTTPClient(),
 		publicImageClient: newPublicImageHTTPClient(),
-		OLBaseURL:         defaultOLBaseURL,
-		OLCoversBaseURL:   defaultOLCoversBaseURL,
-		GutenbergBaseURL:  defaultGutenbergBaseURL,
-		AudibleBaseURL:    defaultAudibleBaseURL,
-		AudnexusBaseURL:   defaultAudnexusBaseURL,
-		AppleBaseURL:      defaultAppleBaseURL,
 		searchCache:       map[string]olSearchCacheEntry{},
 		workCache:        map[string]olWorkCacheEntry{},
 		gtSummaryCache:   map[int]gtSummaryCacheEntry{},
@@ -525,7 +513,7 @@ func (s *Service) queryOpenLibrary(ctx context.Context, query string, limit int)
 
 	u := fmt.Sprintf(
 		"%s/search.json?q=%s&limit=%d&fields=key,title,author_name,first_publish_year,cover_i,isbn,subject,number_of_pages_median,edition_count,language",
-		strings.TrimRight(s.OLBaseURL, "/"),
+		defaultOLBaseURL,
 		url.QueryEscape(strings.TrimSpace(query)),
 		limit,
 	)
@@ -592,7 +580,7 @@ func (s *Service) fetchOLWorkHop(ctx context.Context, workID string, depth int) 
 	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
-	u := fmt.Sprintf("%s/works/%s.json", strings.TrimRight(s.OLBaseURL, "/"), workID)
+	u := fmt.Sprintf("%s/works/%s.json", defaultOLBaseURL, workID)
 	req, err := http.NewRequestWithContext(qCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -954,11 +942,6 @@ func canonicalizeOpenLibraryDocs(docs []olDoc, latinQuery bool) []olDoc {
 		out[i] = s.doc
 	}
 	return out
-}
-
-// Search queries Open Library + local Project Gutenberg FTS5 in parallel.
-func (s *Service) Search(ctx context.Context, query string, libraryBooks []db.BookRow, userID string, isAdmin bool) (*SearchResponse, error) {
-	return s.SearchWithSource(ctx, query, "all", libraryBooks, userID, isAdmin)
 }
 
 // SearchWithSource searches Project Gutenberg (fast local FTS5) and optionally Open Library,
@@ -1813,9 +1796,9 @@ func (s *Service) FetchCover(ctx context.Context, source, id, size string) (stri
 		if size == "l" {
 			olSize = "L"
 		}
-		upstream = fmt.Sprintf("%s/b/id/%s-%s.jpg?default=false", strings.TrimRight(s.OLCoversBaseURL, "/"), id, olSize)
+		upstream = fmt.Sprintf("%s/b/id/%s-%s.jpg?default=false", defaultOLCoversBaseURL, id, olSize)
 	case "gutenberg":
-		upstream = fmt.Sprintf("%s/cache/epub/%s/pg%s.cover.medium.jpg", strings.TrimRight(s.GutenbergBaseURL, "/"), id, id)
+		upstream = fmt.Sprintf("%s/cache/epub/%s/pg%s.cover.medium.jpg", defaultGutenbergBaseURL, id, id)
 	}
 
 	cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

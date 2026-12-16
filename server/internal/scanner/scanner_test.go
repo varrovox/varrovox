@@ -387,8 +387,15 @@ func TestReviewRegressions_SecurityDedupMetadataAndOverlap(t *testing.T) {
 	if cov := FindAudiobookSidecarCover(audioRoot, symDir); cov != "" {
 		t.Fatalf("symlinked sidecar cover escaped root: got %q", cov)
 	}
-	if out := writeCoverThumbnail(cacheDir, "bad-bytes", []byte("NOT-AN-IMAGE-SECRET"), ".jpg"); out != "" {
+	badCoverDir := filepath.Join(audioRoot, "BadCoverBook")
+	_ = os.MkdirAll(badCoverDir, 0o755)
+	badCoverPath := filepath.Join(badCoverDir, "cover.jpg")
+	_ = os.WriteFile(badCoverPath, []byte("NOT-AN-IMAGE-SECRET"), 0o644)
+	if out := CacheAudiobookCover(context.Background(), cacheDir, audioRoot, "bad-bytes-fp", badCoverPath, "", "", nil); out != "" {
 		t.Fatalf("non-image bytes written to cover cache: %q", out)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(cacheDir, "covers")); len(entries) != 0 {
+		t.Fatalf("expected no cover cache files written for non-image cover, got %d", len(entries))
 	}
 
 	// H10: Mixed-format folder with distinct stems must NOT drop .mp3 chapters just because one .m4b exists.
@@ -629,18 +636,18 @@ func TestPhaseC_RealFFmpegProvenanceTagsPreventDuplicateScanLoop(t *testing.T) {
 		t.Fatalf("expected published_exports to be re-associated on scan, got %+v want %q (err=%v)", pub, wantPubPath, err)
 	}
 
-	// Regression #17: Second scan fast-skips known published_exports M4B in Pass 1 with ZERO ProbeTrack calls!
-	probeCalls := 0
-	sc.ProbeTrack = func(ctx context.Context, p string) (*ProbedTrack, error) {
-		probeCalls++
-		return ProbeAudioFile(ctx, p)
+	// Regression #17: Second scan fast-skips known published_exports M4B in Pass 1 without probing it
+	// (even if the file contents are replaced with unprobeable bytes).
+	if err := os.WriteFile(pubPath, []byte("NOT-AN-AUDIO-FILE"), 0o644); err != nil {
+		t.Fatal(err)
 	}
+	sc.ProbeTrack = ProbeAudioFile
 	sum2, err := sc.ScanRoot(context.Background(), roots[0].ID)
 	if err != nil {
 		t.Fatalf("ScanRoot #2: %v", err)
 	}
-	if sum2.PublishedSkipped != 1 || probeCalls != 0 {
-		t.Fatalf("Regression #17: expected fast-skip PublishedSkipped=1 with 0 probeCalls, got sum=%+v probeCalls=%d", sum2, probeCalls)
+	if sum2.PublishedSkipped != 1 || sum2.Errors != 0 {
+		t.Fatalf("Regression #17: expected fast-skip PublishedSkipped=1 with 0 errors, got sum=%+v", sum2)
 	}
 }
 

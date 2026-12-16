@@ -69,7 +69,7 @@ func TestAuthenticator_BearerTokensAndCFServiceTokenGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfAuth.CFVerifier.SetStaticKeys(map[string]*rsa.PublicKey{"k1": &priv.PublicKey})
+	cfAuth.CFVerifier.HTTPClient = jwksClientForKey("k1", &priv.PublicKey)
 
 	// DefaultUserID token rejected in cloudflare mode
 	reqDef := httptest.NewRequest(http.MethodGet, "/api/books", nil)

@@ -19,13 +19,13 @@ from pathlib import Path
 from lxml import etree
 
 from varrovox.book import BOOKS, Book
-from varrovox.epub import Epub, _dedup_toc, book_slug, extract
+from varrovox.epub import Epub, book_slug, extract
 from varrovox.phonemes import ipa_to_misaki, restress, validate_misaki
 from varrovox.readaloud import fmt_smil_time, package_readaloud
 from varrovox.render import render
 from varrovox.scan import scan
 from varrovox.segment import find_body, parse_xhtml, segment_xhtml, split_sentences
-from varrovox.text import Lexicon, parse_script, parse_script_blocks
+from varrovox.text import Lexicon, parse_script_blocks
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -321,8 +321,6 @@ class TestScriptParsingAndLegacyCompat(unittest.TestCase):
         self.assertEqual(len(blocks), 2)
         self.assertIsNone(blocks[1].lines[0].seg_id)
         self.assertEqual(blocks[1].lines[0].text, "[Putting](/pˈʌtɪŋ/) starts here. Second wrapped line.")
-        # Legacy API parse_script still returns (kind, text)
-        self.assertEqual(parse_script(md)[0], ("heading", "Foreword."))
 
         with tempfile.TemporaryDirectory() as tmp:
             legacy_dir = Path(tmp) / "legacy-odyssey"
@@ -334,7 +332,6 @@ class TestScriptParsingAndLegacyCompat(unittest.TestCase):
             )
             (legacy_dir / "script" / "01-book-1.md").write_text("# Book I.\n\nSing in me, Muse.\n", encoding="utf-8")
             b = Book.load(str(legacy_dir))
-            self.assertEqual(b.pause("sentence"), 0.0)
             with self.assertRaises(SystemExit) as cm:
                 package_readaloud(b)
             self.assertIn("Re-extract", str(cm.exception))

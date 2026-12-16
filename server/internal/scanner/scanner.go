@@ -30,9 +30,8 @@ type Service struct {
 	ScanInterval time.Duration
 
 	// Overridable hooks for fast, deterministic unit tests and active-job guards.
-	ProbeTrack   func(ctx context.Context, path string) (*ProbedTrack, error)
-	ExtractCover func(ctx context.Context, trackPath, outPath, codec string) error
-	IsSlugBusy   func(slug string) bool
+	ProbeTrack func(ctx context.Context, path string) (*ProbedTrack, error)
+	IsSlugBusy func(slug string) bool
 
 	mu       sync.Mutex
 	matchMu  sync.Mutex
@@ -50,7 +49,6 @@ func NewService(database *db.DB, booksDir, cacheDir string, hub *jobs.Hub, inter
 		Hub:          hub,
 		ScanInterval: interval,
 		ProbeTrack:   ProbeAudioFile,
-		ExtractCover: ExtractEmbeddedCover,
 		scanning:     map[string]bool{},
 		stopCh:       make(chan struct{}),
 	}
@@ -1204,11 +1202,7 @@ func (s *Service) commitAudioGroup(
 			break
 		}
 	}
-	extractFn := s.ExtractCover
-	if extractFn == nil {
-		extractFn = ExtractEmbeddedCover
-	}
-	coverPath := CacheAudiobookCover(ctx, s.CacheDir, root.Path, fp, sidecarCover, embPath, embCodec, extractFn)
+	coverPath := CacheAudiobookCover(ctx, s.CacheDir, root.Path, fp, sidecarCover, embPath, embCodec, ExtractEmbeddedCover)
 
 	slug := ""
 	srcID := "src-" + uuid.NewString()[:12]
@@ -1498,11 +1492,7 @@ func (s *Service) indexPairedUnit(
 				break
 			}
 		}
-		extractFn := s.ExtractCover
-		if extractFn == nil {
-			extractFn = ExtractEmbeddedCover
-		}
-		coverPath = CacheAudiobookCover(ctx, s.CacheDir, root.Path, audFP, sidecar, embPath, embCodec, extractFn)
+		coverPath = CacheAudiobookCover(ctx, s.CacheDir, root.Path, audFP, sidecar, embPath, embCodec, ExtractEmbeddedCover)
 	}
 	partialMD5 := ""
 	epubSHA := ""

@@ -26,9 +26,7 @@ import {
   filterSeriesToAddToCollection,
   findActiveSeriesEnrichJob,
   formatOrderNumberDisplay,
-  formatOrderSequence,
   formatSwapNarratorConfirmMessage,
-  IGNORED_CLEANUP_STORAGE_KEY,
   isAuthorDetailsDirty,
   isCollectionDetailsDirty,
   isSeriesDetailsDirty,
@@ -116,13 +114,11 @@ describe('parseOrderSequenceDraft & formatters', () => {
     assert.equal(parseOrderSequenceDraft('1a'), null);
   });
 
-  it('formats sequences cleanly', () => {
-    assert.equal(formatOrderSequence(0), '');
-    assert.equal(formatOrderSequence(2), '2');
-    assert.equal(formatOrderSequence(2.5), '2.5');
-    assert.equal(formatOrderSequence(2.50001), '2.5');
+  it('formats order numbers for display cleanly', () => {
     assert.equal(formatOrderNumberDisplay(0), '—');
+    assert.equal(formatOrderNumberDisplay(2), '#2');
     assert.equal(formatOrderNumberDisplay(2.5), '#2.5');
+    assert.equal(formatOrderNumberDisplay(2.50001), '#2.5');
   });
 });
 
@@ -181,7 +177,12 @@ describe('Series book order draft, validation, transforms, and online preview', 
   ];
 
   it('tracks clean vs dirty state, strict validation, and builds exact payload', () => {
-    const draft = orderDraftFromSeriesBooks(entries);
+    const draft = orderDraftFromSeriesBooks([
+      ...entries,
+      { ...entries[0], book_slug: 'b4', sequence: 2.50001 },
+    ]);
+    assert.equal(draft[3].sequence, '2.5');
+    draft.pop();
     assert.equal(isSeriesOrderDirty(entries, draft), false);
     assert.deepEqual(validateSeriesOrderDraft(draft), {});
 
@@ -641,15 +642,17 @@ describe('Persisted ignored cleanup suggestions', () => {
 
     writeIgnoredCleanupIds(new Set(['s1', 's2', '  ']), storage);
     assert.deepEqual(Array.from(readIgnoredCleanupIds(storage)), ['s1', 's2']);
+    const [storedKey] = Array.from(storage.map.keys());
+    assert.ok(storedKey);
 
     // Clearing removes the storage key completely
     writeIgnoredCleanupIds(new Set(), storage);
-    assert.equal(storage.map.has(IGNORED_CLEANUP_STORAGE_KEY), false);
+    assert.equal(storage.map.size, 0);
 
     // Malformed JSON or non-array payloads fail softly to empty set
-    storage.setItem(IGNORED_CLEANUP_STORAGE_KEY, '{bad json');
+    storage.setItem(storedKey, '{bad json');
     assert.deepEqual(Array.from(readIgnoredCleanupIds(storage)), []);
-    storage.setItem(IGNORED_CLEANUP_STORAGE_KEY, JSON.stringify({ nope: true }));
+    storage.setItem(storedKey, JSON.stringify({ nope: true }));
     assert.deepEqual(Array.from(readIgnoredCleanupIds(storage)), []);
   });
 

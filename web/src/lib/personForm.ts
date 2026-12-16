@@ -27,7 +27,7 @@ export type PersonFormResult =
 /**
  * Normalize and deduplicate shelf tags (trimmed, lowercased, non-empty).
  */
-export function normalizeShelfTags(tags: readonly string[]): string[] {
+function normalizeShelfTags(tags: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of tags) {

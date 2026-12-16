@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import {
   ApiError,
   bookCoverUrl,
-  bookCoverVersion,
   clampVoiceSpeed,
   fmtBytes,
   fmtClock,
@@ -71,9 +70,26 @@ test('formatting and voice helpers handle boundaries cleanly', () => {
   assert.equal(clampVoiceSpeed(3.0), 2.0);
   assert.equal(clampVoiceSpeed(1.256), 1.26);
 
+  const baseKey = voicePreviewKey({ voice: 'bm_lewis', lang: 'b', speed: 1.1, text: 'Hello', raw: true });
   assert.equal(
-    voicePreviewKey({ voice: 'bm_lewis', lang: 'b', speed: 1.1, text: '  Hello  ', raw: true }),
-    'bm_lewis|b|1.10|1|Hello'
+    voicePreviewKey({ voice: 'bm_lewis', lang: 'b', speed: 1.1004, text: '  Hello  ', raw: true }),
+    baseKey
+  );
+  assert.notEqual(
+    voicePreviewKey({ voice: 'bf_emma', lang: 'b', speed: 1.1, text: 'Hello', raw: true }),
+    baseKey
+  );
+  assert.notEqual(
+    voicePreviewKey({ voice: 'bm_lewis', lang: 'a', speed: 1.1, text: 'Hello', raw: true }),
+    baseKey
+  );
+  assert.notEqual(
+    voicePreviewKey({ voice: 'bm_lewis', lang: 'b', speed: 1.2, text: 'Hello', raw: true }),
+    baseKey
+  );
+  assert.notEqual(
+    voicePreviewKey({ voice: 'bm_lewis', lang: 'b', speed: 1.1, text: 'Hello', raw: false }),
+    baseKey
   );
 
   assert.equal(fmtRelativeTimeInline(new Date().toISOString()), 'just now');
@@ -91,14 +107,10 @@ test('jobKindLabel formats known, legacy, and unknown job kinds in sentence case
   assert.equal(jobKindLabel('  ', false), 'Job');
 });
 
-test('bookCoverVersion and bookCoverUrl build canonical versioned cover URLs', () => {
+test('bookCoverUrl builds canonical versioned cover URLs', () => {
   assert.equal(
-    bookCoverVersion('2026-12-10T10:00:00Z', 'cover-a1b2c3d4.jpg'),
-    '2026-12-10T10:00:00Z|cover-a1b2c3d4.jpg'
-  );
-  assert.equal(
-    bookCoverVersion('2026-12-10T10:00:00Z', '@cache/covers/dune-9f8e7d6c.jpg'),
-    '2026-12-10T10:00:00Z|dune-9f8e7d6c.jpg'
+    bookCoverUrl('dune', '2026-12-10T10:00:00Z', 'cover-a1b2c3d4.jpg'),
+    '/api/books/dune/cover?v=2026-12-10T10%3A00%3A00Z%7Ccover-a1b2c3d4.jpg'
   );
   assert.equal(
     bookCoverUrl('dune', '2026-12-10T10:00:00Z', '@cache/covers/dune-9f8e7d6c.jpg'),

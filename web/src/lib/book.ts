@@ -1,5 +1,4 @@
 import type { BookDetail, ChapterStatus } from './api';
-import { parseGenres } from './genre.ts';
 import type { IconName } from './ui/icons';
 
 export type ChapterFilter = 'all' | 'rendered' | 'unrendered';
@@ -9,14 +8,11 @@ export interface BookFlags {
   hasEPUB: boolean;
   isAudioOnly: boolean;
   isFinished: boolean;
-  isExternal: boolean;
   needsExtract: boolean;
-  hasExternalAudio: boolean;
   isReadyToSync: boolean;
   isZeroCopySynced: boolean;
   isLegacy: boolean;
   unrenderedCount: number;
-  renderPct: number;
 }
 
 export interface HeroStatusInfo {
@@ -51,7 +47,7 @@ export interface ReaderDownloadRow {
   href: string;
 }
 
-export function formatBookDuration(ms: number): string {
+function formatBookDuration(ms: number): string {
   if (!ms || ms <= 0) return '0m';
   const totalSec = Math.round(ms / 1000);
   const h = Math.floor(totalSec / 3600);
@@ -72,7 +68,7 @@ export function formatChapterClock(ms: number, round = false): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-export function formatFinishedRelative(iso?: string, nowMs = Date.now()): string {
+function formatFinishedRelative(iso?: string, nowMs = Date.now()): string {
   if (!iso) return '';
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '';
@@ -98,18 +94,10 @@ export function formatFinishedRelative(iso?: string, nowMs = Date.now()): string
 }
 
 /**
- * Strip raw BISAC subject prefixes ("BUS050000 BUSINESS & ECONOMICS / Personal Finance / General")
- * and placeholders ("Audiobook", "#genre") to yield clean human-readable genre labels.
- */
-export function prettyGenre(raw?: string): string {
-  return parseGenres(raw).join(', ');
-}
-
-/**
  * Authoritative finished predicate matching legacy BookDetail.svelte:
  * relies strictly on `detail.progress?.finished_at` (never a potentially stale summary copy).
  */
-export function isFinishedBook(detail: BookDetail | null): boolean {
+function isFinishedBook(detail: BookDetail | null): boolean {
   return Boolean(detail?.progress?.finished_at);
 }
 
@@ -123,14 +111,11 @@ export function computeBookFlags(detail: BookDetail | null): BookFlags {
       hasEPUB: false,
       isAudioOnly: false,
       isFinished: false,
-      isExternal: false,
       needsExtract: false,
-      hasExternalAudio: false,
       isReadyToSync: false,
       isZeroCopySynced: false,
       isLegacy: false,
       unrenderedCount: 0,
-      renderPct: 0,
     };
   }
   const s = detail.summary;
@@ -140,28 +125,22 @@ export function computeBookFlags(detail: BookDetail | null): BookFlags {
   const hasEPUB = Boolean(s.has_epub !== false && !isLegacy);
   const isAudioOnly = Boolean(s.has_epub === false && !isLegacy && s.audio_source === 'imported');
   const isFinished = isFinishedBook(detail);
-  const isExternal = s.origin === 'external';
   const needsExtract = Boolean(s.has_epub && s.epub_extracted === false);
   const hasExternalAudio = Boolean(s.has_external_audio || (detail.external_audio_tracks || 0) > 0);
   const isReadyToSync = Boolean(hasEPUB && hasExternalAudio && !s.has_alignment);
   const isZeroCopySynced = Boolean(hasEPUB && detail.zero_copy_aligned && s.has_alignment);
   const unrenderedCount = chapters.filter((c) => !c.rendered).length;
-  const renderPct =
-    chapters.length > 0 ? Math.round((s.rendered_chapters / chapters.length) * 100) : 0;
 
   return {
     isImported,
     hasEPUB,
     isAudioOnly,
     isFinished,
-    isExternal,
     needsExtract,
-    hasExternalAudio,
     isReadyToSync,
     isZeroCopySynced,
     isLegacy,
     unrenderedCount,
-    renderPct,
   };
 }
 
@@ -204,16 +183,6 @@ export function buildHeroMetaFacts(detail: BookDetail): string[] {
   } else if (n > 0) {
     facts.push(`${n} chapter${n === 1 ? '' : 's'}`);
   }
-  return facts;
-}
-
-/**
- * Duration · chapters · genre facts line (matches legacy BookDetail.svelte:1214–1227).
- */
-export function buildHeroFacts(detail: BookDetail): string[] {
-  const facts = buildHeroMetaFacts(detail);
-  const genre = prettyGenre(detail.summary.genre);
-  if (genre) facts.push(genre);
   return facts;
 }
 
@@ -390,7 +359,7 @@ export function computeBookPosition(detail: BookDetail | null): BookPositionInfo
 /**
  * Basename check against the locally cached offline audio file set (BookDetail.svelte:902–906).
  */
-export function isChapterSavedLocally(
+function isChapterSavedLocally(
   audioFile: string | undefined,
   hasOfflineRecord: boolean,
   savedAudioFiles: ReadonlySet<string>

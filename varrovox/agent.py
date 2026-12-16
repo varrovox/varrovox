@@ -35,8 +35,6 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-import soundfile as sf
-
 from .book import Book, env_get
 from .render import _load_segment_index, encode_chapter_m4a, encode_pcm_to_m4a, render_chapter
 from .text import Lexicon
@@ -97,23 +95,22 @@ def detect_capabilities(device: str | None = None) -> list[str]:
     return [f"kokoro-{dev_key}", "render"]
 
 
-def is_on_ac_power(pmset_output: str | None = None) -> bool:
+def is_on_ac_power() -> bool:
     """Return True when connected to AC power (or on non-macOS / desktop hosts without a battery)."""
-    if pmset_output is None:
-        if sys.platform != "darwin":
+    if sys.platform != "darwin":
+        return True
+    try:
+        r = subprocess.run(
+            ["pmset", "-g", "batt"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode != 0:
             return True
-        try:
-            r = subprocess.run(
-                ["pmset", "-g", "batt"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if r.returncode != 0:
-                return True
-            pmset_output = r.stdout
-        except Exception:
-            return True
+        pmset_output = r.stdout
+    except Exception:
+        return True
     first_line = (pmset_output or "").splitlines()[0].lower() if pmset_output else ""
     if "battery power" in first_line:
         return False
@@ -239,29 +236,6 @@ def safe_extract_bundle(bundle_bytes: bytes, dest_dir: Path) -> list[str]:
     return extracted
 
 
-def encode_multipart_formdata(meta: dict, m4a_path: Path) -> tuple[bytes, str]:
-    """Encode `meta` (JSON) and `audio` (binary `.m4a`) as `multipart/form-data`."""
-    boundary = f"----varrovox-{uuid.uuid4().hex}"
-    meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
-    audio_bytes = m4a_path.read_bytes()
-    safe_filename = re.sub(r'[^A-Za-z0-9._-]', '_', m4a_path.name) or "chapter.m4a"
-
-    parts = [
-        f"--{boundary}\r\n".encode("ascii"),
-        b'Content-Disposition: form-data; name="meta"\r\n',
-        b"Content-Type: application/json; charset=utf-8\r\n\r\n",
-        meta_bytes,
-        b"\r\n",
-        f"--{boundary}\r\n".encode("ascii"),
-        f'Content-Disposition: form-data; name="audio"; filename="{safe_filename}"\r\n'.encode("ascii"),
-        b"Content-Type: audio/mp4\r\n\r\n",
-        audio_bytes,
-        b"\r\n",
-        f"--{boundary}--\r\n".encode("ascii"),
-    ]
-    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
-
-
 class _MultipartFileStream(io.RawIOBase):
     """Zero-copy streaming multipart/form-data reader for large `.m4a` chapter uploads."""
 
@@ -350,7 +324,6 @@ class AgentClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.worker_id = worker_id
-        self._custom_opener = opener is not None
         self._opener = opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -453,27 +426,17 @@ class AgentClient:
 
     def upload_result(self, lease_id: str, meta: dict, m4a_path: Path) -> dict:
         path = f"/worker/leases/{urllib.parse.quote(lease_id, safe='')}/result"
-        if self._custom_opener:
-            body, content_type = encode_multipart_formdata(meta, m4a_path)
+        with _MultipartFileStream(meta, m4a_path) as stream:
             status, resp_body = self._request(
                 "POST",
                 path,
-                data=body,
-                headers={"Content-Type": content_type},
+                data=stream,  # type: ignore[arg-type]
+                headers={
+                    "Content-Type": stream.content_type,
+                    "Content-Length": str(stream.content_length),
+                },
                 timeout=300.0,
             )
-        else:
-            with _MultipartFileStream(meta, m4a_path) as stream:
-                status, resp_body = self._request(
-                    "POST",
-                    path,
-                    data=stream,  # type: ignore[arg-type]
-                    headers={
-                        "Content-Type": stream.content_type,
-                        "Content-Length": str(stream.content_length),
-                    },
-                    timeout=300.0,
-                )
         if status != 200:
             raise AgentHTTPError(status, resp_body.decode("utf-8", errors="replace"))
         return json.loads(resp_body.decode("utf-8")) if resp_body else {"ok": True}
@@ -640,7 +603,6 @@ def process_lease(
     stop_event: threading.Event | None = None,
     use_caffeinate: bool = True,
     render_fn=render_chapter,
-    encode_fn=None,
     progress_interval: float = 1.5,
     keepalive_interval: float | None = None,
 ) -> bool:
@@ -708,12 +670,7 @@ def process_lease(
 
             m4a_path = work_dir / f"{stem}.m4a"
             wav_ms = round(len(audio) * 1000 / SR)
-            if encode_fn is None:
-                m4a_ms = int(encode_pcm_to_m4a(audio, m4a_path))
-            else:
-                wav_path = work_dir / f"{stem}.wav"
-                sf.write(wav_path, audio, SR, subtype="PCM_16", format="WAV")
-                m4a_ms = int(encode_fn(wav_path, m4a_path))
+            m4a_ms = int(encode_pcm_to_m4a(audio, m4a_path))
             del audio
 
             # Clamp segment timestamps to actual encoded m4a duration (matches render.py)

@@ -1,4 +1,4 @@
-export const SHARE_APP_TITLE = 'Varrovox';
+const SHARE_APP_TITLE = 'Varrovox';
 
 export interface SharePayload {
   title: string;
@@ -46,7 +46,7 @@ function normalizeShareHashPath(raw: string): string {
  * Build an absolute shareable URL for a Varrovox hash route (e.g. `/books/unsouled`
  * or `/?q=dune&format=synced`), omitting unrelated document query strings.
  */
-export function buildShareUrl(hashPath: string, loc?: ShareLocation): string {
+function buildShareUrl(hashPath: string, loc?: ShareLocation): string {
   const base =
     loc ??
     (typeof window !== 'undefined' && window.location
@@ -61,7 +61,7 @@ export function buildShareUrl(hashPath: string, loc?: ShareLocation): string {
  * Strip device-local `offline=1` from a Library share path when other search/filter
  * parameters are present, while preserving it if `offline=1` is the sole filter.
  */
-export function sanitizeShareShelfPath(hashPath: string): { path: string; strippedOffline: boolean } {
+function sanitizeShareShelfPath(hashPath: string): { path: string; strippedOffline: boolean } {
   const norm = normalizeShareHashPath(hashPath);
   const qIdx = norm.indexOf('?');
   if (qIdx < 0) return { path: norm, strippedOffline: false };

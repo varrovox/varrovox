@@ -63,17 +63,6 @@ type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestEnabledCaseInsensitiveAndExtractJSONBlock(t *testing.T) {
-	s := &Service{Cfg: config.Config{LLMProvider: "OpenAI", LLMBaseURL: "http://localhost:11434/v1"}}
-	if !s.Enabled() {
-		t.Fatalf("expected OpenAI provider with base URL to be enabled case-insensitively")
-	}
-	got := extractJSONBlock("```json\n{\"lexicon\":[]}\n```")
-	if got != `{"lexicon":[]}` {
-		t.Fatalf("unexpected extracted JSON: %q", got)
-	}
-}
-
 func TestGenerateAndApplyProposalsWithMockAnthropic(t *testing.T) {
 	tmp := t.TempDir()
 	database, err := db.Open(filepath.Join(tmp, "prep.db"))
@@ -107,7 +96,7 @@ func TestGenerateAndApplyProposalsWithMockAnthropic(t *testing.T) {
 			}, nil
 		})},
 	}
-	if _, err := truncSvc.GenerateProposals(context.Background(), "demo"); err == nil || !strings.Contains(err.Error(), "truncated") {
+	if _, err := truncSvc.GenerateProposalsWithProgress(context.Background(), "demo", nil); err == nil || !strings.Contains(err.Error(), "truncated") {
 		t.Fatalf("expected truncation error, got %v", err)
 	}
 
@@ -117,7 +106,7 @@ func TestGenerateAndApplyProposalsWithMockAnthropic(t *testing.T) {
 		Lib: lib,
 		DB:  database,
 		HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-			resp := `{"stop_reason":"end_turn","content":[{"type":"text","text":"{\"lexicon\":[{\"word\":\"Nicklaus\",\"ipa\":{\"b\":\"ˈnɪkləs\"},\"respell\":\"NICK-lus\",\"rationale\":\"Proper noun\"}],\"sentence_edits\":[],\"sentence_skips\":[]}"}]}`
+			resp := `{"stop_reason":"end_turn","content":[{"type":"text","text":"` + "```json\\n" + `{\"lexicon\":[{\"word\":\"Nicklaus\",\"ipa\":{\"b\":\"ˈnɪkləs\"},\"respell\":\"NICK-lus\",\"rationale\":\"Proper noun\"}],\"sentence_edits\":[],\"sentence_skips\":[]}` + "\\n```" + `"}]}`
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(bytes.NewBufferString(resp)),
@@ -125,7 +114,7 @@ func TestGenerateAndApplyProposalsWithMockAnthropic(t *testing.T) {
 			}, nil
 		})},
 	}
-	props, err := okSvc.GenerateProposals(context.Background(), "demo")
+	props, err := okSvc.GenerateProposalsWithProgress(context.Background(), "demo", nil)
 	if err != nil || len(props) != 1 {
 		t.Fatalf("generate proposals: len=%d err=%v", len(props), err)
 	}
@@ -170,6 +159,9 @@ func TestProviderPrecedenceAndLocalWorkerPrep(t *testing.T) {
 	}
 	if got := (&Service{Cfg: config.Config{LLMAPIKey: "sk-x"}, Worker: w}).Provider(); got != "anthropic" {
 		t.Fatalf("expected configured API key to select anthropic over default local, got %q", got)
+	}
+	if !(&Service{Cfg: config.Config{LLMProvider: "OpenAI", LLMBaseURL: "http://localhost:11434/v1"}}).Enabled() {
+		t.Fatalf("expected OpenAI provider with base URL to be enabled case-insensitively")
 	}
 
 	tmp := t.TempDir()

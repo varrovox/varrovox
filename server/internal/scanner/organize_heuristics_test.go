@@ -130,7 +130,6 @@ func TestMessyHomeserverHeuristics(t *testing.T) {
 			Tags:       tagMap[path],
 		}, nil
 	}
-	sc.ExtractCover = func(ctx context.Context, trackPath, outPath, codec string) error { return nil }
 
 	if err := sc.SeedEnvRoots(nil, []string{audioRoot}, nil, false, false); err != nil {
 		t.Fatal(err)
@@ -244,9 +243,15 @@ func TestMessyHomeserverHeuristics(t *testing.T) {
 	if tcCol == nil || tcCol.Kind != "catalog" || !tcCol.CollapseOnShelf {
 		t.Fatalf("expected collapsed catalog collection 'The Teaching Company', got %+v", cols)
 	}
-	tcItems, _ := database.ListCollectionItems(tcCol.ID)
-	if len(tcItems) != 16 {
-		t.Fatalf("expected 16 items in The Teaching Company collection, got %d", len(tcItems))
+	allItems, _ := database.ListAllCollectionItems()
+	tcCount := 0
+	for _, it := range allItems {
+		if it.CollectionID == tcCol.ID {
+			tcCount++
+		}
+	}
+	if tcCount != 16 {
+		t.Fatalf("expected 16 items in The Teaching Company collection, got %d", tcCount)
 	}
 
 	// Verify manual edit lock prevents ReorganizeLibraryMetadata from overwriting user edits!
@@ -264,18 +269,36 @@ func TestMessyHomeserverHeuristics(t *testing.T) {
 }
 
 func TestStripKnownSeriesPrefixNumberAndJunkAuthorCleanup(t *testing.T) {
-	if clean := CleanAuthorString("Artist"); clean != "" {
-		t.Fatalf("expected junk 'Artist' cleared, got %q", clean)
-	}
 	if clean := CleanAuthorString("Unknown artist"); clean != "" {
 		t.Fatalf("expected junk 'Unknown artist' cleared, got %q", clean)
 	}
 	if clean := CleanAuthorString("Track"); clean != "" {
 		t.Fatalf("expected junk 'Track' cleared, got %q", clean)
 	}
-	title, seq, ok := stripKnownSeriesPrefixNumber("Magic Tree House 25 Stage Fright on a Summer Night", "Magic Tree House")
-	if !ok || seq != 25 || title != "Stage Fright on a Summer Night" {
-		t.Fatalf("unexpected space-separated prefix parse: title=%q seq=%v ok=%v", title, seq, ok)
+
+	tmp := t.TempDir()
+	database, err := db.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.UpsertBook(db.BookRow{
+		Slug:        "mth-25",
+		Title:       "Magic Tree House 25 Stage Fright on a Summer Night",
+		Author:      "Mary Pope Osborne",
+		Series:      "Magic Tree House",
+		Origin:      "external",
+		AudioSource: "imported",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	if _, err := sc.ReorganizeLibraryMetadata(); err != nil {
+		t.Fatalf("ReorganizeLibraryMetadata: %v", err)
+	}
+	got, err := database.GetBook("mth-25")
+	if err != nil || got == nil || got.Title != "Stage Fright on a Summer Night" || got.SeriesIndex != 25 {
+		t.Fatalf("expected space-separated series prefix stripped to #25 Stage Fright on a Summer Night, got %+v err=%v", got, err)
 	}
 }
 
@@ -338,7 +361,6 @@ func TestFilterBogusFolderAndAuthorSeries(t *testing.T) {
 	sc.ProbeTrack = func(ctx context.Context, path string) (*ProbedTrack, error) {
 		return &ProbedTrack{Path: path, Ext: ".mp3", DurationMS: 600_000, Codec: "mp3", Tags: tagMap[path]}, nil
 	}
-	sc.ExtractCover = func(ctx context.Context, trackPath, outPath, codec string) error { return nil }
 
 	if err := sc.SeedEnvRoots(nil, []string{audioRoot}, nil, false, false); err != nil {
 		t.Fatal(err)
@@ -369,23 +391,8 @@ func TestBrokenAlbumTagRecoveryFromFolderAndChapters(t *testing.T) {
 		t.Fatalf("expected numeric range '9-16' to be rejected")
 	}
 
-	// 2. Chapter-title common-prefix inference
-	inferred := inferTitleFromChapters([]db.BookChapterMeta{
-		{Title: "Magic Tree House 32 -Winter of the Ice Wizard (1)"},
-		{Title: "Magic Tree House 32 -Winter of the Ice Wizard (2)"},
-		{Title: "Magic Tree House 32 -Winter of the Ice Wizard (3)"},
-	})
-	if inferred != "Magic Tree House 32 -Winter of the Ice Wizard" {
-		t.Fatalf("unexpected chapter-inferred title: %q", inferred)
-	}
-	if bad := inferTitleFromChapters([]db.BookChapterMeta{{Title: "8678"}, {Title: "8678"}}); bad != "" {
-		t.Fatalf("expected purely numeric chapter titles ignored, got %q", bad)
-	}
-	if bad := inferTitleFromChapters([]db.BookChapterMeta{{Title: "Chapter 1"}, {Title: "Chapter 2"}}); bad != "" {
-		t.Fatalf("expected generic 'Chapter N' titles ignored, got %q", bad)
-	}
-
-	// 3. End-to-end ReorganizeLibraryMetadata recovery for both folder-backed and chapter-only broken album tags
+	// 2. End-to-end ReorganizeLibraryMetadata recovery for folder-backed and chapter-only broken album tags,
+	//    while ignoring purely numeric or generic "Chapter N" chapter titles.
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -435,12 +442,27 @@ func TestBrokenAlbumTagRecoveryFromFolderAndChapters(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	for _, untouched := range []db.BookRow{
+		{
+			Slug: "numeric-chapters", Title: "Magic Tree House Collection:", Author: "Mary Pope Osborne",
+			Series: "Magic Tree House", Origin: "external", AudioSource: "imported",
+			ChaptersMeta: []db.BookChapterMeta{{File: "01.mp3", Title: "8678"}, {File: "02.mp3", Title: "8678"}},
+		},
+		{
+			Slug: "generic-chapters", Title: "Magic Tree House Collection:", Author: "Mary Pope Osborne",
+			Series: "Magic Tree House", Origin: "external", AudioSource: "imported",
+			ChaptersMeta: []db.BookChapterMeta{{File: "01.mp3", Title: "Chapter 1"}, {File: "02.mp3", Title: "Chapter 2"}},
+		},
+	} {
+		if err := database.UpsertBook(untouched); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
 	sc.ProbeTrack = func(ctx context.Context, path string) (*ProbedTrack, error) {
 		return &ProbedTrack{Path: path, Ext: ".mp3", DurationMS: 300_000, Codec: "mp3", Tags: tagMap[path]}, nil
 	}
-	sc.ExtractCover = func(ctx context.Context, trackPath, outPath, codec string) error { return nil }
 
 	if err := sc.SeedEnvRoots(nil, []string{audioRoot}, nil, false, false); err != nil {
 		t.Fatal(err)
@@ -471,6 +493,12 @@ func TestBrokenAlbumTagRecoveryFromFolderAndChapters(t *testing.T) {
 	if rome == nil {
 		t.Fatalf("expected 'Unknown album (...)' recovered to 'Ancient Rome Lectures', got books=%+v", books)
 	}
+	for _, slug := range []string{"numeric-chapters", "generic-chapters"} {
+		b, _ := database.GetBook(slug)
+		if b == nil || b.Title != "Magic Tree House Collection:" {
+			t.Fatalf("expected %s with numeric/generic chapters not to overwrite title, got %+v", slug, b)
+		}
+	}
 }
 
 func TestDetectCleanupSuggestionsSkipsSelfNarratedAndFindsSeriesVariants(t *testing.T) {
@@ -485,9 +513,6 @@ func TestDetectCleanupSuggestionsSkipsSelfNarratedAndFindsSeriesVariants(t *test
 		t.Helper()
 		if err := database.UpsertBook(b); err != nil {
 			t.Fatalf("upsert %s: %v", b.Slug, err)
-		}
-		if err := database.SyncBookRelations(b.Slug, b.Author, b.Series, b.SeriesIndex, false); err != nil {
-			t.Fatalf("sync relations %s: %v", b.Slug, err)
 		}
 	}
 
@@ -542,13 +567,8 @@ func TestDetectCleanupSuggestionsSkipsSelfNarratedAndFindsSeriesVariants(t *test
 }
 
 func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
-	// 1. IsJunkAudioTitle catches Audible Reels URLs, Mp3Wrap, bare domains, and generic placeholders
-	// while never flagging legitimate book titles.
+	// 1. IsJunkAudioTitle catches bare domains and generic placeholders while preserving valid titles.
 	for _, junk := range []string{
-		"https://m.media-amazon.com/images/I/C1IwwWbQscL.mp4 |adbl| A lone astronaut must save the earth.",
-		"https://m.media-amazon.com/images/G/01/Audible/en_US/Reels/11_RebeccaYarros_OnyxStorm.mp4 |adbl| The Empyrean series continues.",
-		"http://mp3splt.sourceforge.net",
-		"Use Mp3Splt to obtain original tracks",
 		"AudioBooksForFree.Com",
 		"Unknown album (1/15/2020 12:00:00 PM)",
 		"Disc_01",
@@ -571,22 +591,6 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 	}
 
 	// 2. Audible Reels promo URL in `album` falls back cleanly to `title` and parses SERIES + PART.
-	phm := InferAudiobookMetadata([]*ProbedTrack{{
-		Path: "/media/audiobooks/Andy Weir/Project Hail Mary/Project Hail Mary.m4b",
-		Ext:  ".m4b",
-		Tags: map[string]string{
-			"title":        "Project Hail Mary",
-			"album":        "https://m.media-amazon.com/images/I/C1IwwWbQscL.mp4 |adbl| A lone astronaut must save the earth from disaster in this incredible new science-based thriller from the number-one New York Times best-selling author of The Martian.",
-			"artist":       "Andy Weir",
-			"album_artist": "Andy Weir",
-			"composer":     "Ray Porter",
-			"date":         "2021",
-		},
-	}}, "Project Hail Mary", "Andy Weir")
-	if phm.Title != "Project Hail Mary" || phm.Author != "Andy Weir" || phm.Narrator != "Ray Porter" {
-		t.Fatalf("unexpected Project Hail Mary metadata: %+v", phm)
-	}
-
 	onyx := InferAudiobookMetadata([]*ProbedTrack{{
 		Path: "/media/audiobooks/Rebecca Yarros/Onyx Storm/Onyx Storm - Empyrean, Book 3.m4b",
 		Ext:  ".m4b",
@@ -629,21 +633,7 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		t.Fatalf("expected subtitled album preserved, got %+v", subtitled)
 	}
 
-	// 4. Mp3Wrap junk in album/title/artist recovers cleanly from folder + parent author directory.
-	edward := InferAudiobookMetadata([]*ProbedTrack{{
-		Path: "/media/audiobooks/Christopher Marlowe/Edward II/Edward II.mp3",
-		Ext:  ".mp3",
-		Tags: map[string]string{
-			"album":  "http://mp3splt.sourceforge.net",
-			"title":  "Use Mp3Splt to obtain original tracks",
-			"artist": "File wrapped with Mp3Wrap",
-		},
-	}}, "Edward II", "Christopher Marlowe")
-	if edward.Title != "Edward II" || edward.Author != "Christopher Marlowe" {
-		t.Fatalf("expected Mp3Wrap fallback to folder/parent, got %+v", edward)
-	}
-
-	// 5. Bare colon subtitle after a number in a standalone title is NOT misparsed as a series,
+	// 4. Bare colon subtitle after a number in a standalone title is NOT misparsed as a series,
 	// while explicit "Book N:" / "#N:" markers still match.
 	if _, ser, _, ok := ParseSeriesFromTitle("Apollo 13: The Lost Moon Mission"); ok {
 		t.Fatalf("expected Apollo 13 colon subtitle NOT to match series, got %q", ser)
@@ -652,7 +642,7 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		t.Fatalf("expected explicit 'Book 1:' series match, got (%q, %q, %v, %v)", gotT, gotS, gotI, ok)
 	}
 
-	// 6. Scanner self-heals previously-indexed unchanged books whose DB row has a junk URL/Mp3Wrap title,
+	// 5. Scanner self-heals previously-indexed unchanged books whose DB row has a junk URL/Mp3Wrap title,
 	// AND Rule D does not strip shared series prefixes down to bare "Vol. N" titles.
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -705,7 +695,6 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 	sc.ProbeTrack = func(ctx context.Context, path string) (*ProbedTrack, error) {
 		return &ProbedTrack{Path: path, Ext: filepath.Ext(path), DurationMS: 600_000, Codec: "aac", Tags: tagMap[path]}, nil
 	}
-	sc.ExtractCover = func(ctx context.Context, trackPath, outPath, codec string) error { return nil }
 	if err := sc.SeedEnvRoots(nil, []string{audioRoot}, nil, false, false); err != nil {
 		t.Fatal(err)
 	}

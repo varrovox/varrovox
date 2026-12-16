@@ -4,48 +4,14 @@ import assert from 'node:assert/strict';
 import {
   buildBookSharePayload,
   buildEntitySharePayload,
-  buildShareUrl,
   buildShelfSharePayload,
   preferNativeShare,
-  sanitizeShareShelfPath,
   shareActionIcon,
   shareActionLabel,
   shareLink,
 } from '../src/lib/share.ts';
 
 const LOC = { origin: 'https://books.example.com', pathname: '/' };
-
-test('buildShareUrl normalizes hash paths cleanly', () => {
-  assert.equal(buildShareUrl('/', LOC), 'https://books.example.com/#/');
-  assert.equal(buildShareUrl('#/books/unsouled/', LOC), 'https://books.example.com/#/books/unsouled');
-  assert.equal(
-    buildShareUrl('/?q=dune&format=synced', LOC),
-    'https://books.example.com/#/?q=dune&format=synced'
-  );
-  assert.equal(
-    buildShareUrl('/series/?q=cradle&sort=count', LOC),
-    'https://books.example.com/#/series?q=cradle&sort=count'
-  );
-});
-
-test('sanitizeShareShelfPath drops device-local offline=1 when paired with other filters but keeps it when alone', () => {
-  assert.deepEqual(sanitizeShareShelfPath('/?q=dune&offline=1&tag=sci-fi'), {
-    path: '/?q=dune&tag=sci-fi',
-    strippedOffline: true,
-  });
-  assert.deepEqual(sanitizeShareShelfPath('/?offline=1'), {
-    path: '/?offline=1',
-    strippedOffline: false,
-  });
-  assert.deepEqual(sanitizeShareShelfPath('/?format=synced&tag=fantasy'), {
-    path: '/?format=synced&tag=fantasy',
-    strippedOffline: false,
-  });
-  assert.deepEqual(sanitizeShareShelfPath('/series?q=cradle'), {
-    path: '/series?q=cradle',
-    strippedOffline: false,
-  });
-});
 
 test('buildBookSharePayload builds clean book and chapter share payloads', () => {
   assert.deepEqual(
@@ -137,11 +103,11 @@ test('buildEntitySharePayload and buildShelfSharePayload format descriptive titl
     }
   );
 
-  // Secondary tab share title
+  // Secondary tab share title (also normalizes trailing slash before query string)
   assert.deepEqual(
     buildShelfSharePayload(
       {
-        path: '/series?q=cradle&sort=count',
+        path: '/series/?q=cradle&sort=count',
         query: 'cradle',
         tabLabel: 'Series',
       },

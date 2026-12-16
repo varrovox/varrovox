@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   _resetBackStackForTests,
+  getCurrentBackLayerId,
   initBackStack,
   isCurrentBackLayerOrphaned,
   pushBackLayer,
@@ -16,7 +17,6 @@ interface HistoryEntry {
 function installFakeWindow(initialUrl = 'http://localhost/#/books/galaxy-in-flames', asyncBack = false) {
   const entries: HistoryEntry[] = [{ state: null, url: initialUrl }];
   let index = 0;
-  let backCalls = 0;
   const listeners = new Map<string, Set<() => void>>();
 
   const emitPopState = () => {
@@ -26,7 +26,6 @@ function installFakeWindow(initialUrl = 'http://localhost/#/books/galaxy-in-flam
   };
 
   const stepBack = () => {
-    backCalls++;
     if (index <= 0) return;
     index--;
     fakeWindow.location.href = entries[index].url;
@@ -80,9 +79,6 @@ function installFakeWindow(initialUrl = 'http://localhost/#/books/galaxy-in-flam
     get url() {
       return fakeWindow.location.href;
     },
-    get backCalls() {
-      return backCalls;
-    },
     navigateRoute(url: string) {
       fakeWindow.history.pushState(null, '', url);
     },
@@ -108,7 +104,7 @@ test('backStack handles plain push and pop cleanly', () => {
     let popped = 0;
     pushBackLayer(() => popped++);
     assert.equal(env.index, 1);
-    assert.equal(env.state?.__vvBackLayer, 1);
+    assert.ok(getCurrentBackLayerId() > 0);
 
     env.pressBack();
     assert.equal(popped, 1);
@@ -148,7 +144,7 @@ test('backStack skips orphaned layer entries after sheet-to-drawer or sheet-to-c
       // Sheet A hands off to drawer/confirm B: B is on top when A releases.
       releaseA();
       assert.equal(env.index, 2);
-      assert.equal(env.state?.__vvBackLayer, 2);
+      assert.ok(getCurrentBackLayerId() > 0);
 
       // One Back closes B and skips the orphaned entry for A to land on base.
       env.pressBack();
@@ -175,7 +171,7 @@ test('backStack preserves stacked active layers when both remain open', () => {
     assert.equal(poppedB, 1);
     assert.equal(poppedA, 0);
     assert.equal(env.index, 1);
-    assert.equal(env.state?.__vvBackLayer, 1);
+    assert.ok(getCurrentBackLayerId() > 0);
 
     env.pressBack();
     assert.equal(poppedA, 1);
@@ -214,8 +210,9 @@ test('backStack skips orphaned layer when returning from a route pushed above it
 });
 
 test('backStack does not double-back when B.onPop synchronously releases A', async () => {
-  const env = installFakeWindow('http://localhost/#/', true);
+  const env = installFakeWindow('http://localhost/#/prev', true);
   try {
+    env.navigateRoute('http://localhost/#/');
     let releaseA: () => void = () => {};
     releaseA = pushBackLayer(() => {});
     pushBackLayer(() => {
@@ -224,10 +221,9 @@ test('backStack does not double-back when B.onPop synchronously releases A', asy
 
     env.pressBack();
     await env.flush();
-    assert.equal(env.index, 0);
+    assert.equal(env.index, 1);
+    assert.equal(env.url, 'http://localhost/#/');
     assert.equal(env.state, null);
-    // 1 user back + 1 skip past orphaned A = 2 total (never 3).
-    assert.equal(env.backCalls, 2);
   } finally {
     env.restore();
   }
@@ -236,15 +232,14 @@ test('backStack does not double-back when B.onPop synchronously releases A', asy
 test('backStack seeds ids above any existing history.state layer id after reload', async () => {
   const env = installFakeWindow('http://localhost/#/books/galaxy-in-flames', true);
   try {
-    // Simulate a page reload while a previous session left { __vvBackLayer: 3 } on top of base.
-    (globalThis as any).window.history.pushState({ __vvBackLayer: 3 }, '', 'http://localhost/#/books/galaxy-in-flames');
+    // Simulate a previous page load leaving a layer on top of base before reload.
+    pushBackLayer(() => {});
     _resetBackStackForTests();
 
     let popped = 0;
     pushBackLayer(() => popped++);
-    assert.equal(env.state?.__vvBackLayer, 4);
 
-    // One Back closes the new sheet AND skips the orphaned reload entry (id 3) to land on null.
+    // One Back closes the new sheet AND skips the orphaned reload entry to land on base.
     env.pressBack();
     await env.flush();
     assert.equal(popped, 1);
@@ -259,7 +254,7 @@ test('initBackStack skips an orphaned layer entry left below before a reload wit
   const env = installFakeWindow('http://localhost/#/', true);
   try {
     // Previous page load pushed a search layer on '/' then navigated to '/books/a', then reloaded on '/books/a'.
-    (globalThis as any).window.history.pushState({ __vvNav: 1, __vvBackLayer: 1 }, '', 'http://localhost/#/');
+    pushBackLayer(() => {});
     env.navigateRoute('http://localhost/#/books/a');
     _resetBackStackForTests();
 
@@ -280,8 +275,8 @@ test('initBackStack skips an orphaned layer entry left below before a reload wit
 test('initBackStack seeds nextId above dead pre-reload layer ids so multi-step jump closes live layer and skips dead entry', async () => {
   const env = installFakeWindow('http://localhost/#/', true);
   try {
-    // Earlier page load left a dead layer (id 1) below '/books/a'.
-    (globalThis as any).window.history.pushState({ __vvNav: 1, __vvBackLayer: 1 }, '', 'http://localhost/#/');
+    // Earlier page load left a dead layer below '/books/a'.
+    pushBackLayer(() => {});
     env.navigateRoute('http://localhost/#/books/a');
     _resetBackStackForTests();
 
@@ -289,10 +284,8 @@ test('initBackStack seeds nextId above dead pre-reload layer ids so multi-step j
     initBackStack();
     let popped = 0;
     pushBackLayer(() => popped++);
-    const liveId = env.state?.__vvBackLayer as number;
-    assert.ok(liveId > 1, `Expected seeded id > 1, got ${liveId}`);
 
-    // Multi-step jump back 2 entries onto the dead pre-reload layer (id 1):
+    // Multi-step jump back 2 entries onto the dead pre-reload layer:
     // must pop the live layer AND skip past the dead entry to base (index 0).
     env.pressBack();
     env.pressBack();

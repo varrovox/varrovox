@@ -66,7 +66,6 @@ func setupMetadataTestServer(t *testing.T) (*api.Server, *db.DB, string) {
 	t.Cleanup(func() { jm.Close() })
 
 	srv := api.New(cfg, database, lib, w, jm, p, hub)
-	srv.MetadataEnrichDelay = -1 // instant in tests
 	jpeg := makeTestJPEG()
 	srv.Discover.HTTPClient = &http.Client{
 		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {

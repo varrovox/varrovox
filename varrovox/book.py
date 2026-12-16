@@ -135,7 +135,6 @@ class Book:
             "subheading": 0.8,
             "paragraph": 0.5,
             "section": 1.4,
-            "sentence": 0.0,
             "chapter_start": 0.5,
             "chapter_end": 2.0,
         }

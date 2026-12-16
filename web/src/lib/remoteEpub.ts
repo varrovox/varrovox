@@ -10,13 +10,13 @@ export interface RemoteEPUBLoader {
   getSize(name: string): number;
 }
 
-export function buildEPUBEntryUrl(slug: string, entryPath: string, version: string): string {
+function buildEPUBEntryUrl(slug: string, entryPath: string, version: string): string {
   const params = new URLSearchParams({ path: entryPath });
   if (version) params.set('v', version);
   return `/api/books/${encodeURIComponent(slug)}/epub/file?${params.toString()}`;
 }
 
-export function normalizeEPUBText(text: string): string {
+function normalizeEPUBText(text: string): string {
   // Match TextDecoder / Blob.text() BOM stripping: manifest.inline arrives via JSON.parse
   // (which preserves leading U+FEFF), and WebKit's DOMParser rejects U+FEFF or leading
   // whitespace before an <?xml ...?> declaration.

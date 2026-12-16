@@ -58,26 +58,6 @@ def _write_minimal_epub(path: Path, title: str = "External Test Book", author: s
 
 
 class TestExternalEPUBExtract(unittest.TestCase):
-    def test_extract_no_copy_epub_links_external_source(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ext_epub = root / "plex" / "Author" / "External.epub"
-            ext_epub.parent.mkdir(parents=True)
-            _write_minimal_epub(ext_epub)
-
-            books_dir = root / "books"
-            books_dir.mkdir()
-
-            with mock.patch.object(epub_mod, "BOOKS", books_dir), mock.patch.object(book_mod, "BOOKS", books_dir):
-                bdir = epub_mod.extract(ext_epub, slug="external-test", copy_epub=False)
-                self.assertFalse((bdir / "original.epub").exists(), "original.epub must not be duplicated")
-                self.assertTrue((bdir / "segments.json").exists())
-                self.assertTrue((bdir / "book.toml").exists())
-
-                loaded = book_mod.Book.load(str(bdir))
-                self.assertEqual(loaded.original_epub.resolve(), ext_epub.resolve())
-                self.assertTrue(loaded.has_epub)
-
     def test_extract_merges_chapters_into_existing_unextracted_book_toml(self):
         """Regression C2: editing settings before extraction creates a chapterless book.toml;
         lazy extract(force=False, copy_epub=False) must merge [[chapters]] & source_epub cleanly."""

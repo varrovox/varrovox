@@ -204,7 +204,7 @@ export function computeStackSelection(
  * Strict positive number parsing for "Start at" (supports decimals like 2.5).
  * Blank defaults to 1; rejects 0, negatives, trailing text, and malformed decimals.
  */
-export function parseBulkStartIndex(raw: string): number | null {
+function parseBulkStartIndex(raw: string): number | null {
   const t = raw.trim();
   if (!t) return 1;
   // A decimal keypad in a comma locale types "2,5".

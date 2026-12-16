@@ -10,7 +10,7 @@ const VALID_FORMAT_FILTERS = new Set<Exclude<FormatFilter, 'all'>>([
 
 const VALID_READ_FILTERS = new Set<Exclude<ReadFilter, 'all'>>(['unread', 'read']);
 
-export const SHELF_URL_DEBOUNCE_MS = 250;
+const SHELF_URL_DEBOUNCE_MS = 250;
 
 /**
  * Extract the raw query string (without leading `?`) from a route hash or path
