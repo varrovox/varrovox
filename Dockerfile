@@ -33,7 +33,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/varrovox-server"]
 
 # All-in-one self-hosted image: Go server + on-demand Python Kokoro varrovox worker + ffmpeg (CPU)
-FROM python:3.12-slim AS local-worker
+FROM python:3.15-slim AS local-worker
 ENV UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng ca-certificates && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 -U varrovox
