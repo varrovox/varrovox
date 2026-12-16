@@ -637,6 +637,30 @@ class TestHybridM4BPackaging(unittest.TestCase):
         self.assertEqual(tok, "secret-cli-tok")
         self.assertIn("--token-file", buf.getvalue())
 
+    def test_download_bundle_rejects_dot_segments_and_warns_on_world_readable_token_file(self):
+        client = AgentClient(
+            "http://homeserver:8080",
+            "tok",
+            "w1",
+            opener=lambda _req, _t: _FakeHTTPResponse(200, b"ok"),
+        )
+        for bad in ("/worker/../api/books", "/worker/..%2fapi", "/worker/a\\b", "/worker/lease\nX"):
+            with self.assertRaises(BundleSecurityError):
+                client.download_bundle(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import os
+
+            tf = Path(tmp) / "worker.token"
+            tf.write_text("file-tok\n", encoding="utf-8")
+            os.chmod(tf, 0o644)
+            buf = io.StringIO()
+            with mock.patch("sys.stderr", buf):
+                tok = agent_mod.resolve_agent_token(None, str(tf))
+            self.assertEqual(tok, "file-tok")
+            if os.name == "posix":
+                self.assertIn("chmod 600", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

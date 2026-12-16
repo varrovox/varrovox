@@ -87,4 +87,4 @@ deploy-site: build-site
 
 clean:
 	rm -rf bin/
-	find server/internal/api/dist -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
+	find server/internal/api/dist -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec rm -rf {} +

@@ -24,9 +24,11 @@ import re
 import shutil
 import struct
 import tempfile
+import threading
 import urllib.parse
 import warnings
 import zipfile
+import zlib
 from pathlib import Path
 
 from bs4 import BeautifulSoup, Comment, Declaration, Doctype, ProcessingInstruction
@@ -230,13 +232,18 @@ def _repair_epub_toc_if_needed(epub_path: Path, fallback_title: str, *, check_li
             zout.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
             seen_names: set[str] = set()
             for info in zin.infolist():
-                if info.filename in ("mimetype", nav_href) or info.filename in seen_names:
+                raw_name = info.filename
+                if info.is_dir() or "\\" in raw_name or "\x00" in raw_name or raw_name.startswith("/"):
                     continue
-                seen_names.add(info.filename)
-                if info.filename == opf_path:
-                    zout.writestr(info.filename, new_opf, compress_type=zipfile.ZIP_DEFLATED)
+                norm = posixpath.normpath(raw_name)
+                if not inside_container(norm) or norm in ("mimetype", nav_href) or norm in seen_names:
+                    continue
+                seen_names.add(norm)
+                if norm == opf_path:
+                    zout.writestr(norm, new_opf, compress_type=zipfile.ZIP_DEFLATED)
                 else:
-                    zout.writestr(info, safe_zip_read(zin, info, budget=copy_budget))
+                    comp = zipfile.ZIP_STORED if info.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
+                    zout.writestr(norm, safe_zip_read(zin, info, budget=copy_budget), compress_type=comp)
             zout.writestr(nav_href, nav_bytes, compress_type=zipfile.ZIP_DEFLATED)
         os.replace(tmp_path, epub_path)
         return True
@@ -332,6 +339,43 @@ def _safe_contained_file(root_dir: Path, raw_rel: str) -> Path | None:
     return resolved
 
 
+_MOBI_ZLIB_LOCK = threading.Lock()
+MAX_MOBI_FONT_BYTES = 32 * 1024 * 1024  # 32 MiB cap on zlib-compressed embedded fonts inside MOBI
+
+
+class _BoundedZlibProxy:
+    """Drop-in proxy for `zlib` inside `mobi.kindleunpack` that bounds `decompress()`."""
+
+    def __init__(self, max_bytes: int = MAX_MOBI_FONT_BYTES):
+        self._max_bytes = max_bytes
+
+    def decompress(self, data: bytes, wbits: int = zlib.MAX_WBITS, bufsize: int = zlib.DEF_BUF_SIZE) -> bytes:
+        dobj = zlib.decompressobj(wbits)
+        out = dobj.decompress(data, self._max_bytes + 1)
+        if len(out) > self._max_bytes or dobj.unconsumed_tail:
+            raise ValueError(f"MOBI embedded resource exceeds {self._max_bytes} byte decompression limit")
+        tail = dobj.flush(self._max_bytes - len(out) + 1)
+        if len(out) + len(tail) > self._max_bytes:
+            raise ValueError(f"MOBI embedded resource exceeds {self._max_bytes} byte decompression limit")
+        return out + tail
+
+    def __getattr__(self, name: str):
+        return getattr(zlib, name)
+
+
+@contextlib.contextmanager
+def _bounded_kindleunpack_zlib():
+    import mobi.kindleunpack as ku
+
+    with _MOBI_ZLIB_LOCK:
+        orig_zlib = getattr(ku, "zlib", zlib)
+        ku.zlib = _BoundedZlibProxy()
+        try:
+            yield
+        finally:
+            ku.zlib = orig_zlib
+
+
 def convert_mobi_to_epub(src_path: Path, out_epub: Path) -> ConversionResult:
     """Convert a DRM-free .azw3 / .kf8 / .mobi file into a valid EPUB3."""
     _check_file_size_limit(src_path)
@@ -343,7 +387,7 @@ def convert_mobi_to_epub(src_path: Path, out_epub: Path) -> ConversionResult:
     with tempfile.TemporaryDirectory(prefix="varrovox-mobi-") as td:
         td_path = Path(td)
         try:
-            with contextlib.redirect_stdout(io.StringIO()):
+            with _bounded_kindleunpack_zlib(), contextlib.redirect_stdout(io.StringIO()):
                 unpackBook(str(src_path), str(td_path), epubver="A")
         except Exception as ex:
             msg = str(ex).lower()

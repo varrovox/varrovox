@@ -3,13 +3,13 @@
 .gitignore
 .env
 .env.*
-*.token
+**/*.token
 release-dist
 modal
 .claude
 .cloudflare
 .impeccable
-.DS_Store
+**/.DS_Store
 .vscode
 .idea
 AGENTS.local.md
@@ -24,8 +24,9 @@ bin
 
 # Host dependencies & caches (must be built inside the target container OS/arch)
 .venv
-__pycache__
-*.py[cod]
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
 .pytest_cache
 .ruff_cache
 web/node_modules
@@ -37,8 +38,8 @@ site-worker.mjs
 cloudflare.config.ts
 docs
 tests
-*.epub
-*.m4b
-*.m4a
-*.mp3
-*.wav
+**/*.epub
+**/*.m4b
+**/*.m4a
+**/*.mp3
+**/*.wav

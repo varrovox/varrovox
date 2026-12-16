@@ -12,6 +12,7 @@ import (
 
 	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 // KoSync implements KOReader's Progress Sync Server REST API:
@@ -130,10 +131,11 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 		}
 		sentenceID = xpSegID
 	}
-	dev := strings.TrimSpace(req.Device)
+	dev := textnorm.TruncateRunes(strings.TrimSpace(req.Device), 128)
 	if dev == "" {
 		dev = "KOReader"
 	}
+	extProgress := textnorm.TruncateRunes(req.Progress, 4096)
 	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	if req.Timestamp > 0 {
 		updatedAt = time.Unix(req.Timestamp, 0).UTC().Format(time.RFC3339Nano)
@@ -146,7 +148,7 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 		SentenceID:       sentenceID,
 		PositionMS:       posMS,
 		Percentage:       pct,
-		ExternalProgress: req.Progress,
+		ExternalProgress: extProgress,
 		Device:           dev,
 		UpdatedAt:        updatedAt,
 	})

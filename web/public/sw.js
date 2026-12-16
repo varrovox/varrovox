@@ -36,6 +36,9 @@ function isSafeSameOriginResponse(res, expectedContentType, pathname) {
   const want = expectedContentType || expectedContentTypeForPath(resPath);
   if (want) {
     if (!ct.includes(want)) return false;
+    if (want === 'text/html' && res.headers.get('x-varrovox-shell') !== '1') {
+      return false;
+    }
   } else if (resPath && resPath.startsWith('/assets/') && ct.includes('text/html')) {
     return false;
   }
@@ -129,6 +132,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (
     url.origin !== self.location.origin ||
+    url.pathname === '/api' ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/cdn-cgi/') ||
     url.pathname.startsWith('/worker/') ||
@@ -136,6 +140,7 @@ self.addEventListener('fetch', (event) => {
     url.pathname.startsWith('/opds') ||
     url.pathname.startsWith('/kosync') ||
     url.pathname.startsWith('/kobo') ||
+    url.pathname.startsWith('/legal/') ||
     url.pathname === '/sw.js'
   ) {
     return;

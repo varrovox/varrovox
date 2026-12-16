@@ -1,3 +1,4 @@
+import { ApiError } from './api/client.ts';
 import type { EPUBManifest } from './api/types.ts';
 
 export type { EPUBManifest };
@@ -51,8 +52,12 @@ export function createRemoteEPUBLoader(
     const prom = (async (): Promise<string | null> => {
       const res = await fetchFn(buildEPUBEntryUrl(slug, name, manifest.version), { signal });
       if (res.status === 404) return null;
+      const ct = (res.headers?.get('content-type') || '').toLowerCase();
+      if (res.status === 401 || ct.includes('text/html')) {
+        throw new ApiError('Authentication session expired — please reload and sign in again.', 401);
+      }
       if (!res.ok) {
-        throw new Error(`Failed to load EPUB entry ${name} (HTTP ${res.status})`);
+        throw new ApiError(`Failed to load EPUB entry ${name} (HTTP ${res.status})`, res.status);
       }
       const txt = normalizeEPUBText(await res.text());
       if (!signal?.aborted) {
@@ -75,8 +80,12 @@ export function createRemoteEPUBLoader(
     const prom = (async (): Promise<Blob | null> => {
       const res = await fetchFn(buildEPUBEntryUrl(slug, name, manifest.version), { signal });
       if (res.status === 404) return null;
+      const ct = (res.headers?.get('content-type') || '').toLowerCase();
+      if (res.status === 401 || ct.includes('text/html')) {
+        throw new ApiError('Authentication session expired — please reload and sign in again.', 401);
+      }
       if (!res.ok) {
-        throw new Error(`Failed to load EPUB entry ${name} (HTTP ${res.status})`);
+        throw new ApiError(`Failed to load EPUB entry ${name} (HTTP ${res.status})`, res.status);
       }
       return res.blob();
     })().finally(() => {

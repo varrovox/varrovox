@@ -70,6 +70,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   let collectionsList = $state<CollectionSummary[]>([]);
   let authorsList = $state<AuthorSummary[]>([]);
   let booksLoaded = $state(false);
+  let authExpired = $state(false);
   let jobs = $state<JobRow[]>([]);
   let downloadingGutenbergIds = $state<Set<number>>(new Set());
   let downloadingRequestIds = $state<Set<string>>(new Set());
@@ -306,6 +307,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
         api.listCollections().catch(() => null),
         api.listAuthors().catch(() => null),
       ]);
+      authExpired = false;
       offline.setServerReachable(true);
       books = b.books;
       jobs = j.jobs;
@@ -325,7 +327,19 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       }
     } catch (e: any) {
       if (isAuthExpired(e)) {
+        authExpired = true;
+        disconnectSSE();
         offline.clearLastUserHint();
+        books = [];
+        jobs = [];
+        meta = null;
+        seriesList = [];
+        collectionsList = [];
+        authorsList = [];
+        pendingRequests = 0;
+        pendingMatches = 0;
+        evictAllDetailCache();
+        covers.invalidate();
         if (!silentOffline) {
           opts.onNotify(e.message || 'Sign-in required', true);
         }
@@ -411,7 +425,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   function scheduleSSEReconnect() {
-    if (sseRetryTimer || !navigator.onLine) return;
+    if (sseRetryTimer || !navigator.onLine || authExpired) return;
     const delay = sseBackoffMs;
     sseBackoffMs = Math.min(15000, Math.round(sseBackoffMs * 1.8));
     sseRetryTimer = setTimeout(() => {
@@ -421,7 +435,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   function connectSSE() {
-    if (!navigator.onLine) return;
+    if (!navigator.onLine || authExpired) return;
     if (es && es.readyState !== EventSource.CLOSED) return;
     if (es) {
       es.close();
@@ -652,6 +666,9 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     },
     get booksLoaded() {
       return booksLoaded;
+    },
+    get authExpired() {
+      return authExpired;
     },
     get jobs() {
       return jobs;

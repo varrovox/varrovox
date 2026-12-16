@@ -8,8 +8,9 @@ services:
     build:
       context: .
       target: local-worker
-    # Optional: override UID/GID or add media group IDs on NAS/Linux hosts whose files aren't owned by 1000:1000:
-    # user: "${UID:-1000}:${GID:-1000}"
+    # Optional: override UID/GID or add media group IDs on NAS/Linux hosts whose files aren't owned by 1000:1000
+    # (use explicit numeric IDs or set PUID/PGID in a .env file; bash/zsh $UID is not exported by default):
+    # user: "${PUID:-1000}:${PGID:-1000}"
     # group_add: ["100"]
     ports:
       # Loopback-only by default while VARROVOX_AUTH_MODE=none; use "${VARROVOX_PORT:-8080}:8080" on a trusted LAN
@@ -28,6 +29,8 @@ services:
       # Or trust a reverse-proxy header (e.g. Tailscale / Authelia / Authentik):
       # VARROVOX_TRUST_PROXY_USER_HEADER: "Tailscale-User-Login" # or "Remote-User"
       # VARROVOX_TRUSTED_PROXIES: "172.18.0.0/16" # required with the header above: your proxy's IP/CIDR as seen from this container
+      # Optional: pin canonical external origin for OPDS/Kobo/sync URLs behind reverse proxies
+      # VARROVOX_PUBLIC_URL: "https://books.example.com"
       # Optional: drop-in external libraries (Plex / Jellyfin / Audiobookshelf / Calibre)
       # Mount your existing media folders (read-only :ro, or :rw for audiobooks if auto-publishing M4Bs):
       # VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
@@ -49,8 +52,8 @@ services:
     volumes:
       # Bundled shared lexicons are seeded automatically into /data/lexicons on first boot.
       - varrovox_data:/data
-      # Or use a host bind mount instead (ensure ownership matches the container user, e.g. `chown -R 1000:1000 data`,
-      # or set `user: "${UID:-1000}:${GID:-1000}"` above):
+      # Or use a host bind mount instead (create & chown BEFORE first start so Docker doesn't create it as root,
+      # e.g. `mkdir -p data && chown -R 1000:1000 data`, or set `user: "${PUID:-1000}:${PGID:-1000}"` above):
       # - ./data:/data
     security_opt:
       - no-new-privileges:true

@@ -236,13 +236,15 @@ func (s *Server) Handler() http.Handler {
 		// Static SPA assets (/, manifest, icons, JS/CSS) stay accessible so iOS PWA icon/manifest
 		// fetches (which omit cookies) always succeed while Cloudflare Access gates the domain.
 		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" {
-			hasBearer := strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
-			if hasBearer && !s.checkAuthRateLimit(w, r) {
+			hasAuthHeader := strings.TrimSpace(r.Header.Get("Authorization")) != ""
+			hasCFJWT := s.Auth.Mode == "cloudflare" && (strings.TrimSpace(r.Header.Get("Cf-Access-Jwt-Assertion")) != "" || hasNonEmptyCookie(r, "CF_Authorization"))
+			rateLimitAuth := hasAuthHeader || hasCFJWT
+			if rateLimitAuth && !s.checkAuthRateLimit(w, r) {
 				return
 			}
 			user, err := s.Auth.Authenticate(r)
 			if err != nil {
-				if hasBearer {
+				if rateLimitAuth {
 					s.recordAuthFailure(r)
 				}
 				writeErr(w, http.StatusUnauthorized, err)
@@ -618,8 +620,17 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /worker/leases/{id}/result", s.handleWorkerResult)
 	m.HandleFunc("POST /worker/leases/{id}/fail", s.handleWorkerFail)
 
+	// Offline-accessible license & third-party notices (served locally for air-gapped/LAN deployments)
+	m.HandleFunc("GET /legal/license", s.handleLegalLicense)
+	m.HandleFunc("GET /legal/notices", s.handleLegalNotices)
+
 	// Embedded Svelte SPA fallback (never catches /api/* or /worker/*)
 	m.HandleFunc("/", s.handleSPA)
+}
+
+func hasNonEmptyCookie(r *http.Request, name string) bool {
+	c, err := r.Cookie(name)
+	return err == nil && strings.TrimSpace(c.Value) != ""
 }
 
 func acceptsGzip(r *http.Request) bool {

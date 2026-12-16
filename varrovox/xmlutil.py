@@ -78,14 +78,15 @@ class TocNode:
     children: list["TocNode"] = field(default_factory=list)
 
 
-def safe_xml_parser(*, recover: bool = False, remove_comments: bool = True) -> etree.XMLParser:
-    """Hardened lxml XML parser blocking external entities, network fetches, and XML bombs."""
+def safe_xml_parser(*, recover: bool = False, remove_comments: bool = True, remove_pis: bool = True) -> etree.XMLParser:
+    """Hardened lxml XML parser blocking external entities, network fetches, PIs, and XML bombs."""
     return etree.XMLParser(
         recover=recover,
         resolve_entities=False,
         no_network=True,
         huge_tree=False,
         remove_comments=remove_comments,
+        remove_pis=remove_pis,
     )
 
 

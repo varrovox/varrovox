@@ -64,7 +64,7 @@ ABBREV_ENDABLE = frozenset({
 _ROMAN_FOLLOW_RE = re.compile(r"^(?:[IVXLCDM]+)\b")
 
 ENTITY_RE = re.compile(r"&([A-Za-z][A-Za-z0-9]+);")
-LEADING_GARBAGE_BEFORE_XML = re.compile(r"^\s*(?:<[^>]+>\s*)+(?=<\?xml\b)", re.S)
+LEADING_GARBAGE_BEFORE_XML = re.compile(r"^\s*(?:<[^>]+>\s*)+(?=<\?xml(?:\s|\?>))", re.S)
 # Sentence boundary candidates: terminal punctuation + optional closing quotes/brackets + whitespace
 BOUNDARY_RE = re.compile(
     r"""
@@ -118,6 +118,36 @@ def _empty_xhtml_root() -> etree._Element:
     return safe_root
 
 
+_CSS_IMPORT_RE = re.compile(r"@import\b[^;]*(?:;|$)", re.I)
+_CSS_EXTERNAL_URL_RE = re.compile(
+    r"url\(\s*(?:\"[^\"]*\"|'[^']*'|[^)]*)\s*\)",
+    re.I,
+)
+
+
+def _sanitize_css_text(css: str) -> str:
+    """Strip CSS `@import` directives and external/protocol-relative/root-relative `url(...)` references."""
+    if not css:
+        return css
+    out = _CSS_IMPORT_RE.sub("", css)
+
+    def _clean_url(m: re.Match) -> str:
+        raw = m.group(0)
+        inner = raw[4:-1].strip()
+        if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+            inner = inner[1:-1].strip()
+        compact = re.sub(r"[\x00-\x20]+", "", inner).lower()
+        if not compact:
+            return raw
+        if compact.startswith(("/", "\\", "http:", "https:", "javascript:", "vbscript:", "file:", "ftp:")):
+            return "none"
+        if compact.startswith("data:") and not re.match(r"^data:image/(?:png|jpe?g|gif|webp);base64,", compact):
+            return "none"
+        return raw
+
+    return _CSS_EXTERNAL_URL_RE.sub(_clean_url, out)
+
+
 def _sanitize_relative_only_uri(raw_val: str) -> str:
     """Allow only fragment or container-relative URIs (no external http(s)://, mailto:, data:, or javascript:)."""
     from .xmlutil import clean_xml_text
@@ -131,7 +161,7 @@ def _sanitize_relative_only_uri(raw_val: str) -> str:
     if compact.startswith("#"):
         return val
     first_sep = min((i for i in (compact.find("/"), compact.find("?"), compact.find("#")) if i >= 0), default=len(compact))
-    if ":" not in compact[:first_sep] and not compact.startswith(("//", "\\")):
+    if ":" not in compact[:first_sep] and not compact.startswith(("/", "\\")):
         return val
     return ""
 
@@ -141,6 +171,9 @@ def _sanitize_xml_tree(root: etree._Element, *, allow_external_links: bool) -> e
 
     to_remove = []
     for n in root.iter():
+        if isinstance(n, etree._ProcessingInstruction):
+            to_remove.append(n)
+            continue
         tag = localname(n)
         if tag in _STRIP_TAGS:
             to_remove.append(n)
@@ -162,10 +195,15 @@ def _sanitize_xml_tree(root: etree._Element, *, allow_external_links: bool) -> e
         if not isinstance(el.tag, str):
             continue
         el_tag = localname(el)
+        if el_tag == "style" and el.text:
+            el.text = _sanitize_css_text(el.text)
         for attr_name in list(el.attrib):
             attr_local = attr_name.rsplit("}", 1)[-1].lower()
             if attr_local.startswith("on") or attr_local in _STRIP_ATTRS:
                 del el.attrib[attr_name]
+                continue
+            if attr_local == "style":
+                el.attrib[attr_name] = _sanitize_css_text(el.attrib.get(attr_name) or "")
                 continue
             if attr_local == "href":
                 raw_href = el.attrib.get(attr_name) or ""

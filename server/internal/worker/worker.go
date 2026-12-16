@@ -205,7 +205,7 @@ func (w *LocalWorker) ensureStarted(ctx context.Context) error {
 	cmd := exec.Command(w.PythonBin, "-m", "varrovox.cli", "worker")
 	cmd.Dir = w.RootDir
 	setProcessGroup(cmd)
-	cmd.Env = append(
+	cmd.Env = sanitizedWorkerEnv(
 		os.Environ(),
 		"VARROVOX_BOOKS_DIR="+w.BooksDir,
 		"VARROVOX_LEXICONS_DIR="+w.LexiconsDir,
@@ -727,4 +727,27 @@ func (w *LocalWorker) PackageWithOpts(ctx context.Context, slug string, opts Pac
 	}
 	var res PackageResult
 	return &res, json.Unmarshal(raw, &res)
+}
+
+var workerRedactedEnvKeys = map[string]bool{
+	"VARROVOX_WORKER_TOKEN": true,
+	"E2A_WORKER_TOKEN":      true,
+	"VARROVOX_LLM_API_KEY":  true,
+	"E2A_LLM_API_KEY":       true,
+	"ANTHROPIC_API_KEY":     true,
+	"OPENAI_API_KEY":        true,
+	"VARROVOX_CF_ACCESS_AUD": true,
+	"E2A_CF_ACCESS_AUD":      true,
+}
+
+func sanitizedWorkerEnv(base []string, extra ...string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && workerRedactedEnvKeys[strings.ToUpper(k)] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, extra...)
 }

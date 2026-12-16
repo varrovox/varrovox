@@ -450,4 +450,14 @@ class Book:
         return paths + ([own] if own.exists() else [])
 
     def pause(self, kind: str) -> float:
-        return float(self.meta.get("pauses", {}).get(kind, DEFAULT_PAUSES[kind]))
+        import math
+
+        default = float(DEFAULT_PAUSES[kind])
+        raw = self.meta.get("pauses", {}).get(kind, default)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(val):
+            return default
+        return max(0.0, min(val, 30.0))

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -965,5 +966,205 @@ func TestAuthFailureRateLimiting(t *testing.T) {
 	h.ServeHTTP(spoofRec, spoofReq)
 	if spoofRec.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected spoofed X-Forwarded-For from untrusted peer to stay 429, got %d", spoofRec.Code)
+	}
+}
+
+func TestRateLimiterCaseInsensitiveBearerAndCFHeaderGating(t *testing.T) {
+	// 1. Lowercase "bearer " and tab-separated "Bearer\t" must be rate-limited on /api/*,
+	//    and spoofed CF-Connecting-IP must be ignored when AuthMode != "cloudflare".
+	tmp := t.TempDir()
+	database, err := db.Open(filepath.Join(tmp, "rl2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(lexDir, 0o755)
+	cfg := config.Config{
+		BooksDir:        booksDir,
+		LexiconsDir:     lexDir,
+		AuthMode:        "proxy",
+		ProxyUserHeader: "Remote-User",
+		TrustedProxies:  []string{"10.0.0.1"},
+	}
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
+	srv := api.New(cfg, database, lib, nil, nil, nil, nil, nil)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// Send 30 invalid lowercase bearer attempts from trusted proxy with rotating spoofed CF-Connecting-IP
+	// but the SAME X-Forwarded-For client IP — must still accumulate into the same rate-limit bucket.
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest("GET", "/api/books", nil)
+		req.RemoteAddr = "10.0.0.1:50000"
+		req.Header.Set("X-Forwarded-For", "198.51.100.77")
+		req.Header.Set("CF-Connecting-IP", fmt.Sprintf("203.0.113.%d", i+1))
+		if i%2 == 0 {
+			req.Header.Set("Authorization", "bearer vv_invalid_token")
+		} else {
+			req.Header.Set("Authorization", "Bearer\tvv_invalid_token")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest("GET", "/api/books", nil)
+	req.RemoteAddr = "10.0.0.1:50001"
+	req.Header.Set("X-Forwarded-For", "198.51.100.77")
+	req.Header.Set("CF-Connecting-IP", "203.0.113.250")
+	req.Header.Set("Authorization", "bearer vv_invalid_token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for lowercase bearer with spoofed CF-Connecting-IP in proxy mode, got %d", rec.Code)
+	}
+}
+
+func TestRequestOriginRightMostProxyAndPublicURLAndLegalRoutes(t *testing.T) {
+	tmp := t.TempDir()
+	_ = os.WriteFile(filepath.Join(tmp, "LICENSE"), []byte("GNU AFFERO GENERAL PUBLIC LICENSE\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "THIRD_PARTY_NOTICES.md"), []byte("# Third-Party Notices\n"), 0o644)
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(lexDir, 0o755)
+	database, err := db.Open(filepath.Join(tmp, "origin.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := config.Config{
+		RootDir:     tmp,
+		BooksDir:    booksDir,
+		LexiconsDir: lexDir,
+		AuthMode:    "none",
+	}
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
+	srv := api.New(cfg, database, lib, nil, nil, nil, nil, nil)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// Right-most X-Forwarded-Host / X-Forwarded-Proto wins over spoofed left-most entry.
+	req := httptest.NewRequest("GET", "/api/me/sync", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("X-Forwarded-Proto", "http, https")
+	req.Header.Set("X-Forwarded-Host", "evil.example.com, books.example.com")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/me/sync: expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "https://books.example.com/opds/") || strings.Contains(rec.Body.String(), "evil.example.com") {
+		t.Fatalf("expected right-most trusted origin, got %s", rec.Body.String())
+	}
+
+	// Explicit PublicURL pins origin regardless of forwarded headers.
+	srv.Cfg.PublicURL = "https://pinned.example.org"
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req)
+	if !strings.Contains(rec2.Body.String(), "https://pinned.example.org/opds/") {
+		t.Fatalf("expected pinned PublicURL origin, got %s", rec2.Body.String())
+	}
+
+	// Offline legal routes serve text/plain with sandbox CSP.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/legal/license", "GNU AFFERO GENERAL PUBLIC LICENSE"},
+		{"/legal/notices", "Third-Party Notices"},
+	} {
+		lrec := httptest.NewRecorder()
+		h.ServeHTTP(lrec, httptest.NewRequest("GET", tc.path, nil))
+		if lrec.Code != http.StatusOK || !strings.Contains(lrec.Body.String(), tc.want) {
+			t.Fatalf("%s: status=%d body=%q", tc.path, lrec.Code, lrec.Body.String())
+		}
+		if got := lrec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "sandbox") {
+			t.Fatalf("%s: expected sandbox CSP, got %q", tc.path, got)
+		}
+	}
+}
+
+func TestNonAdminRenderRejectsUnextractedBookAndProgressValidation(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(lexDir, 0o755)
+	database, err := db.Open(filepath.Join(tmp, "unext.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// Insert an unextracted external EPUB (ChapterCount = 0, EpubExtracted = false).
+	if err := database.UpsertBook(db.BookRow{
+		Slug:          "unextracted-book",
+		Title:         "Unextracted Book",
+		Origin:        "external",
+		HasEPUB:       true,
+		EpubExtracted: false,
+		ChapterCount:  0,
+		Tags:          []string{"family"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
+	cfg := config.Config{
+		BooksDir:          booksDir,
+		LexiconsDir:       lexDir,
+		AuthMode:          "proxy",
+		ProxyUserHeader:   "Remote-User",
+		AdminUsers:        []string{"admin@example.com"},
+		DefaultReaderTags: []string{"family"},
+	}
+	srv := api.New(cfg, database, lib, nil, nil, nil, nil, nil)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// Non-admin cannot bypass handlePrepareBook via POST /render with out-of-range chapter on unextracted book.
+	req := httptest.NewRequest("POST", "/api/books/unextracted-book/render", strings.NewReader(`{"only":[999999],"priority":true}`))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Remote-User", "reader@example.com")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for non-admin render on unextracted book, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Malformed finished_at on PUT /progress returns 400; oversized strings are safely truncated.
+	badProg := httptest.NewRequest("PUT", "/api/books/unextracted-book/progress", strings.NewReader(`{"finished_at":"not-a-timestamp"}`))
+	badProg.RemoteAddr = "127.0.0.1:12345"
+	badProg.Header.Set("Remote-User", "reader@example.com")
+	badProg.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badProg)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid finished_at, got %d %s", badRec.Code, badRec.Body.String())
+	}
+
+	longVal := strings.Repeat("a", 2000)
+	okProg := httptest.NewRequest("PUT", "/api/books/unextracted-book/progress", strings.NewReader(
+		fmt.Sprintf(`{"chapter_file":%q,"sentence_id":%q,"position_ms":1000}`, longVal, longVal),
+	))
+	okProg.RemoteAddr = "127.0.0.1:12345"
+	okProg.Header.Set("Remote-User", "reader@example.com")
+	okProg.Header.Set("Content-Type", "application/json")
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okProg)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for bounded progress, got %d %s", okRec.Code, okRec.Body.String())
+	}
+	saved, _ := database.GetProgress("reader@example.com", "unextracted-book")
+	if saved == nil || len(saved.ChapterFile) > 512 || len(saved.SentenceID) > 512 {
+		t.Fatalf("expected progress fields truncated to <= 512 runes, got ch=%d seg=%d", len(saved.ChapterFile), len(saved.SentenceID))
 	}
 }

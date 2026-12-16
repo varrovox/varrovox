@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -28,6 +29,18 @@ from .prep import prep_book
 from .render import proof, render, say
 from .runtime import ModelPool
 from .scan import scan
+
+
+_SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+
+
+def _validate_model_id(raw: object) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return DEFAULT_CTC_MODEL
+    if ".." in val or not _SAFE_MODEL_ID_RE.match(val):
+        raise ValueError(f"Invalid alignment model identifier: {val!r}")
+    return val
 
 
 def _handle(req: dict, pool: ModelPool, send_progress, *, books_dir: Path | None = None):
@@ -82,14 +95,18 @@ def _handle(req: dict, pool: ModelPool, send_progress, *, books_dir: Path | None
         raw_track_ids = req.get("track_ids") or []
         track_ids = [str(x) for x in raw_track_ids if x] or None
         epub_raw = req.get("epub")
-        model_id = req.get("model") or DEFAULT_CTC_MODEL
+        model_id = _validate_model_id(req.get("model"))
+        book_ref_raw = req.get("book")
+        book_ref = validate_slug(str(book_ref_raw)) if book_ref_raw else None
+        slug_raw = req.get("slug")
+        align_slug = validate_slug(str(slug_raw)) if slug_raw else None
         batch_size = req.get("batch_size")
         transcriber = pool.acquire_ctc(model_id=model_id, device=req.get("device"), batch_size=batch_size)
         return pair_and_align(
-            book_ref=req.get("book") or None,
+            book_ref=book_ref,
             epub_path=Path(epub_raw) if epub_raw else None,
             audio_inputs=audio_paths,
-            slug=req.get("slug") or None,
+            slug=align_slug,
             force_extract=bool(req.get("force", False)),
             copy_epub=bool(req.get("copy_epub", True)),
             zero_copy=bool(req.get("zero_copy", False)),

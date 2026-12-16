@@ -135,3 +135,14 @@ func TestDefaultAddrIsLoopback(t *testing.T) {
 		t.Fatalf("default Addr = %q, want 127.0.0.1:8080", cfg.Addr)
 	}
 }
+
+func TestValidatePublicURL(t *testing.T) {
+	if err := (Config{AuthMode: "none", PublicURL: "https://books.example.com"}).Validate(); err != nil {
+		t.Fatalf("valid PublicURL rejected: %v", err)
+	}
+	for _, bad := range []string{"ftp://books.example.com", "https://books.example.com/sub", "https://user:pass@books.example.com", "https://*.example.com"} {
+		if err := (Config{AuthMode: "none", PublicURL: bad}).Validate(); err == nil {
+			t.Fatalf("expected invalid PublicURL %q to fail Validate()", bad)
+		}
+	}
+}

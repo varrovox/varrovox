@@ -372,7 +372,11 @@ def _patch_moov_itunes_freeform(moov: bytes, tags: dict[str, str], old_moov_end:
                 if typ in containers:
                     shift_offsets(pos + hdr, pos + sz)
                 elif typ == b"stco":
+                    if hdr + 8 > sz:
+                        raise RuntimeError("Malformed MP4 stco box while injecting provenance tags")
                     count = struct.unpack(">I", new_moov[pos + hdr + 4:pos + hdr + 8])[0]
+                    if hdr + 8 + count * 4 > sz:
+                        raise RuntimeError("Truncated MP4 stco table while injecting provenance tags")
                     for i in range(count):
                         off_pos = pos + hdr + 8 + i * 4
                         val = struct.unpack(">I", new_moov[off_pos:off_pos + 4])[0]
@@ -382,7 +386,11 @@ def _patch_moov_itunes_freeform(moov: bytes, tags: dict[str, str], old_moov_end:
                                 raise RuntimeError("MP4 stco offset overflow while injecting provenance tags")
                             struct.pack_into(">I", new_moov, off_pos, updated)
                 elif typ == b"co64":
+                    if hdr + 8 > sz:
+                        raise RuntimeError("Malformed MP4 co64 box while injecting provenance tags")
                     count = struct.unpack(">I", new_moov[pos + hdr + 4:pos + hdr + 8])[0]
+                    if hdr + 8 + count * 8 > sz:
+                        raise RuntimeError("Truncated MP4 co64 table while injecting provenance tags")
                     for i in range(count):
                         off_pos = pos + hdr + 8 + i * 8
                         val = struct.unpack(">Q", new_moov[off_pos:off_pos + 8])[0]

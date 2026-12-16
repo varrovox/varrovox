@@ -49,8 +49,9 @@ To mount existing Plex, Audiobookshelf, or Calibre libraries with zero audio dup
 ```yaml
 services:
   varrovox:
-    # On NAS/Linux hosts whose media or bind mounts aren't owned by UID/GID 1000:
-    # user: "${UID:-1000}:${GID:-1000}"
+    # On NAS/Linux hosts whose media or bind mounts aren't owned by UID/GID 1000
+    # (pass explicit numeric IDs or set PUID/PGID in .env — shell $UID isn't exported by default):
+    # user: "${PUID:-1000}:${PGID:-1000}"
     # group_add: ["100"]
     environment:
       VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
@@ -59,7 +60,7 @@ services:
     volumes:
       - /path/to/books:/media/books:ro
       - /path/to/audiobooks:/media/audiobooks:ro # or :rw if opting into M4B publishing
-      - varrovox_data:/data # or ./data:/data (ensure ownership matches container user, e.g. `chown -R 1000:1000 data`; bundled lexicons seed on boot)
+      - varrovox_data:/data # or ./data:/data (run `mkdir -p data && chown -R 1000:1000 data` before first start; bundled lexicons seed on boot)
 ```
 
 ### Build from Source
@@ -76,7 +77,7 @@ make build                       # compiles web/ SPA (embedded into Go) -> bin/v
 
 > **Network binding:** `varrovox-server` defaults to `VARROVOX_ADDR=127.0.0.1:8080` on bare metal (Docker images set `VARROVOX_ADDR=:8080` while `docker-compose.yml` publishes `127.0.0.1:8080:8080`). To serve a trusted LAN directly, pass `VARROVOX_ADDR=:8080` or configure auth behind a reverse proxy / Cloudflare Tunnel below.
 
-> **Linux CPU / Intel Arc source builds:** On Linux `x86_64`, `uv sync` installs PyPI's CUDA-enabled PyTorch wheels (~3.5+ GB). For a smaller CPU-only or Intel Arc XPU `.venv`, install `torch` from `https://download.pytorch.org/whl/cpu` (or `/whl/xpu`) as shown in [Dockerfile](Dockerfile).
+> **Linux CPU / Intel Arc source builds:** On Linux `x86_64`, `uv sync` installs PyPI's CUDA-enabled PyTorch wheels (~3.5+ GB). For a smaller CPU-only or Intel Arc XPU `.venv`, install `torch` from `https://download.pytorch.org/whl/cpu` (or `/whl/xpu`) as shown in [Dockerfile](Dockerfile), then invoke `.venv/bin/varrovox ...` or `uv run --no-sync varrovox ...` so `uv run` does not re-sync PyPI's CUDA wheel from `uv.lock`.
 
 > **Re-syncing Python dependencies:** `uv sync` removes unlisted packages (such as `en_core_web_sm` or `mlx`) by default; use `uv sync --inexact` after `git pull`, or re-run the spaCy download step.
 
@@ -153,6 +154,7 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `VARROVOX_ADDR` | `127.0.0.1:8080` (`:8080` in Docker) | HTTP listen address |
+| `VARROVOX_PUBLIC_URL` | `""` | Optional canonical `http(s)` origin (e.g. `https://books.example.com`) pinning OPDS/Kobo/sync URLs instead of relying on proxy `X-Forwarded-Host` |
 | `VARROVOX_DATA_DIR` | `""` (`/data` in Docker) | When set, stores SQLite DB, `books/`, `lexicons/`, and `cache/` together under one directory (otherwise repo root + `./data/varrovox.db`) |
 | `VARROVOX_LIBRARY_EBOOK_DIRS` | `""` | External read-only ebook library roots (Plex/Calibre) |
 | `VARROVOX_LIBRARY_AUDIOBOOK_DIRS` | `""` | External audiobook library roots (Plex/Audiobookshelf) |

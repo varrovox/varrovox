@@ -79,9 +79,10 @@ type AudioMetadata struct {
 
 type ffprobeOutput struct {
 	Format struct {
-		Duration string            `json:"duration"`
-		BitRate  string            `json:"bit_rate"`
-		Tags     map[string]string `json:"tags"`
+		FormatName string            `json:"format_name"`
+		Duration   string            `json:"duration"`
+		BitRate    string            `json:"bit_rate"`
+		Tags       map[string]string `json:"tags"`
 	} `json:"format"`
 	Streams []struct {
 		CodecType   string            `json:"codec_type"`
@@ -104,6 +105,7 @@ func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) 
 	cmd := exec.CommandContext(ctx,
 		"ffprobe", "-v", "quiet",
 		"-protocol_whitelist", "file",
+		"-format_whitelist", fsutil.AllowedAudioDemuxers,
 		"-print_format", "json",
 		"-show_format", "-show_streams", "-show_chapters",
 		"-i", filePath,
@@ -115,6 +117,9 @@ func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) 
 	var parsed ffprobeOutput
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		return nil, fmt.Errorf("parse ffprobe JSON for %s: %w", filepath.Base(filePath), err)
+	}
+	if !fsutil.IsAllowedAudioFormatName(parsed.Format.FormatName) {
+		return nil, fmt.Errorf("unsupported audio container %q in %s", parsed.Format.FormatName, filepath.Base(filePath))
 	}
 
 	audioIdx := -1
@@ -671,6 +676,7 @@ func ExtractEmbeddedCover(ctx context.Context, trackPath, outPath, picCodec stri
 	cmd := exec.CommandContext(ctx,
 		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
 		"-protocol_whitelist", "file",
+		"-format_whitelist", fsutil.AllowedAudioDemuxers,
 		"-i", trackPath,
 		"-an", "-map", "0:v:0", "-frames:v", "1", "-c:v", vcodec,
 		outPath,
@@ -701,7 +707,7 @@ func CacheAudiobookCover(
 		if err := extractFn(ctx, embeddedTrackPath, tmpPath, embeddedCodec); err != nil {
 			return nil
 		}
-		b, err := os.ReadFile(tmpPath)
+		b, err := fsutil.ReadFileBounded(tmpPath, 16<<20)
 		if err != nil {
 			return nil
 		}

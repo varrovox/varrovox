@@ -12,6 +12,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 )
 
 const (
@@ -108,6 +110,7 @@ func defaultTranscodeAAC(ctx context.Context, srcPath, dstTmp string, bitRate, c
 	cmd := exec.CommandContext(ctx,
 		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
 		"-protocol_whitelist", "file",
+		"-format_whitelist", fsutil.AllowedAudioDemuxers,
 		"-i", srcPath,
 		"-vn", "-sn", "-dn", "-map", "0:a:0",
 		"-c:a", "aac", "-b:a", targetBR,

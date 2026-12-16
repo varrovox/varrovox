@@ -1062,3 +1062,23 @@ func TestScanSameFolderFormatUpgradeInPlace(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeAudioFileRejectsDisguisedHLSPlaylist(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	tmp := t.TempDir()
+	// Create a valid tiny WAV target, then reference it via a disguised HLS playlist named .ogg.
+	target := filepath.Join(tmp, "secret.wav")
+	if _, err := exec.LookPath("ffmpeg"); err == nil {
+		_ = exec.Command("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "0.2", target).Run()
+	}
+	playlist := filepath.Join(tmp, "evil.ogg")
+	content := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.2,\nfile://" + target + "\n#EXT-X-ENDLIST\n"
+	if err := os.WriteFile(playlist, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.ProbeAudioFile(context.Background(), playlist); err == nil {
+		t.Fatal("expected ProbeAudioFile to reject disguised HLS playlist")
+	}
+}

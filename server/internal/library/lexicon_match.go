@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
@@ -162,7 +163,7 @@ func (s *Service) RecommendSharedLexicons(slug string) ([]SharedLexiconRecommend
 	var plainBuilder strings.Builder
 
 	for _, ch := range cfg.Chapters {
-		if ch.File == "" || excluded[ch.File] {
+		if ch.File == "" || excluded[ch.File] || fsutil.ValidateSlug(ch.File) != nil {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, "script", ch.File))

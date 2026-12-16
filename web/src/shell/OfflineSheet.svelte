@@ -188,10 +188,10 @@
       </div>
     {/if}
 
-    {#if savedList.length > 0 || downloadList.length > 0 || offline.pendingSyncCount > 0}
+    {#if offline.supported}
       <div class="off-sync-row">
         <p class="off-summary-sub">
-          Offline books are stored locally in this browser. Clear them on shared devices.
+          Offline books and cached metadata are stored locally in this browser. Clear them on shared devices.
         </p>
         <Button variant="ghost" onclick={() => (confirmClearAllOpen = true)}>
           Clear all offline data

@@ -63,6 +63,21 @@ function varrovoxServiceWorkerManifest(): Plugin {
       if (!fs.existsSync(keepPath)) {
         fs.writeFileSync(keepPath, '', 'utf8');
       }
+
+      // Copy LICENSE and THIRD_PARTY_NOTICES.md into dist/legal/ so the Go binary embeds
+      // them for offline/air-gapped deployments (served at /legal/license and /legal/notices).
+      const repoRoot = path.resolve(outDir, '../../../..');
+      const altRoot = path.resolve(process.cwd(), '..');
+      const legalDir = path.join(outDir, 'legal');
+      for (const fname of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
+        const src = [path.join(repoRoot, fname), path.join(altRoot, fname)].find((p) =>
+          fs.existsSync(p)
+        );
+        if (src) {
+          fs.mkdirSync(legalDir, { recursive: true });
+          fs.copyFileSync(src, path.join(legalDir, fname));
+        }
+      }
     },
   };
 }

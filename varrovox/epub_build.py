@@ -207,14 +207,14 @@ def sanitize_uri(attr: str, raw_val: str) -> str:
         if compact.startswith("#") or compact.startswith(("http://", "https://", "mailto:")):
             return val
         first_sep = min((i for i in (compact.find("/"), compact.find("?"), compact.find("#")) if i >= 0), default=len(compact))
-        if ":" not in compact[:first_sep] and not compact.startswith(("//", "\\")):
+        if ":" not in compact[:first_sep] and not compact.startswith(("/", "\\")):
             return val
         return ""
     if attr == "src":
         if _DATA_RASTER_RE.match(compact):
             return compact
         first_sep = min((i for i in (compact.find("/"), compact.find("?"), compact.find("#")) if i >= 0), default=len(compact))
-        if ":" not in compact[:first_sep] and not compact.startswith(("//", "\\")):
+        if ":" not in compact[:first_sep] and not compact.startswith(("/", "\\")):
             return val
         return ""
     return ""

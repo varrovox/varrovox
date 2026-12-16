@@ -882,5 +882,146 @@ class TestPackageReadaloudScanAndWorker(unittest.TestCase):
             self.assertTrue(prep_file.exists())
 
 
+class TestPreLaunchSecurityPass5(unittest.TestCase):
+    def test_readaloud_hostile_item_id_cannot_escape_and_drops_active_files(self):
+        import subprocess
+        from varrovox import readaloud as ra_mod
+        from varrovox.xmlutil import inside_container
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            books = tmp_p / "books"
+            books.mkdir()
+            ep = tmp_p / "hostile.epub"
+            with zipfile.ZipFile(ep, "w") as z:
+                z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/container.xml", """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+                z.writestr("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Hostile IDs</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    <dc:identifier id="uid">urn:uuid:hostile-ids</dc:identifier>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xht" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="../../../escape" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="/abs/path" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="eviljs" href="evil.js" media-type="application/javascript"/>
+    <item id="evilsvgz" href="pic.svgz" media-type="image/svg+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="../../../escape"/>
+    <itemref idref="/abs/path"/>
+  </spine>
+</package>""")
+                z.writestr("OEBPS/nav.xht", """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><script>alert(1)</script><nav epub:type="toc"><ol>
+  <li><a href="ch1.xhtml">One</a></li>
+  <li><a href="ch2.xhtml">Two</a></li>
+</ol></nav></body></html>""")
+                z.writestr("OEBPS/ch1.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>One</h1><p>First sentence here.</p></body></html>')
+                z.writestr("OEBPS/ch2.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Two</h1><p>Second sentence here.</p></body></html>')
+                z.writestr("OEBPS/evil.js", b"alert('xss');")
+                z.writestr("OEBPS/pic.svgz", b"\x1f\x8b\x08\x00fake")
+
+            bdir = epub_mod.extract(ep, slug="hostile-ids", force=True, books_dir=books)
+            book = Book.load(bdir)
+            seg_doc = json.loads(book.segments_path.read_text(encoding="utf-8"))
+            audio_dir = book.out / "audio"
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            chapters_align = []
+            for idx, ch in enumerate(book.chapters, 1):
+                stem = Path(ch["file"]).stem
+                m4a = audio_dir / f"{stem}.m4a"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "1.0", "-c:a", "aac", str(m4a)],
+                    check=True,
+                )
+                spine_href = seg_doc["spine"][idx - 1]["href"]
+                seg_id = next(s["id"] for s in seg_doc["segments"] if s["spine_href"] == spine_href)
+                chapters_align.append({
+                    "file": ch["file"],
+                    "stem": stem,
+                    "audio": f"audio/{stem}.m4a",
+                    "duration_ms": 1000,
+                    "segments": [{"id": seg_id, "spine_href": spine_href, "start_ms": 0, "end_ms": 900}],
+                })
+            book.alignment_path.write_text(json.dumps({"version": 2, "chapters": chapters_align}), encoding="utf-8")
+
+            out_epub = ra_mod.package_readaloud(book)
+            with zipfile.ZipFile(out_epub, "r") as zout:
+                names = zout.namelist()
+                for n in names:
+                    self.assertTrue(inside_container(n), f"unsafe archive member: {n!r}")
+                smils = [n for n in names if n.endswith(".smil")]
+                self.assertEqual(sorted(smils), ["OEBPS/varrovox-smil/ch0001.smil", "OEBPS/varrovox-smil/ch0002.smil"])
+                self.assertNotIn("OEBPS/evil.js", names)
+                self.assertNotIn("OEBPS/pic.svgz", names)
+                nav_text = zout.read("OEBPS/nav.xht").decode("utf-8")
+                self.assertNotIn("<script", nav_text.lower())
+
+    def test_uri_pi_css_pause_zlib_and_worker_model_hardening(self):
+        import zlib
+        from varrovox import convert as conv_mod
+        from varrovox import epub_build, segment as seg_mod, worker as worker_mod
+
+        # Protocol-relative `/\` and root-relative `/...` URIs are rejected.
+        self.assertEqual(epub_build.sanitize_uri("href", r"/\evil.example/x"), "")
+        self.assertEqual(epub_build.sanitize_uri("src", r"/\evil.example/x.png"), "")
+        self.assertEqual(epub_build.sanitize_uri("src", "/api/secret"), "")
+        self.assertEqual(seg_mod._sanitize_relative_only_uri(r"/\evil.example/x"), "")
+        self.assertEqual(seg_mod._sanitize_relative_only_uri("/api/secret"), "")
+        self.assertEqual(seg_mod._sanitize_relative_only_uri("images/cover.png"), "images/cover.png")
+
+        # Processing Instructions and external CSS @import/url() are stripped.
+        dirty_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><?xml-stylesheet href="https://evil.test/x.xsl"?><rect style="background:url(https://evil.test/p.png)"/></svg>'
+        clean_svg = seg_mod.sanitize_svg(dirty_svg).decode("utf-8")
+        self.assertNotIn("xml-stylesheet", clean_svg)
+        self.assertNotIn("https://evil.test", clean_svg)
+
+        dirty_xhtml = b'<html xmlns="http://www.w3.org/1999/xhtml"><head><style>@import url("https://evil.test/a.css"); body { background: url(https://evil.test/b.png); font-family: serif; }</style></head><body><?pi evil?><p>Hello.</p></body></html>'
+        clean_xhtml = seg_mod.serialize_xhtml(seg_mod.parse_xhtml(dirty_xhtml)).decode("utf-8")
+        self.assertNotIn("<?pi", clean_xhtml)
+        self.assertNotIn("@import", clean_xhtml)
+        self.assertNotIn("https://evil.test", clean_xhtml)
+        self.assertIn("font-family: serif", clean_xhtml)
+
+        # Book.pause() and tts.silence() clamp hostile/non-finite values safely.
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "pbook"
+            bdir.mkdir()
+            (bdir / "book.toml").write_text(
+                'title = "P"\nauthor = "A"\nvoice = "bm_lewis"\nlang = "b"\n'
+                '[pauses]\nheading = 1e9\nparagraph = -5.0\nsection = nan\n',
+                encoding="utf-8",
+            )
+            b = Book.load(bdir)
+            self.assertEqual(b.pause("heading"), 30.0)
+            self.assertEqual(b.pause("paragraph"), 0.0)
+            self.assertEqual(b.pause("section"), float(book_mod.DEFAULT_PAUSES["section"]))
+        self.assertEqual(len(tts_mod.silence(1e9)), 30 * tts_mod.SR)
+        self.assertEqual(len(tts_mod.silence(float("nan"))), 0)
+        self.assertEqual(len(tts_mod.silence(-3.0)), 0)
+
+        # Bounded zlib proxy rejects decompression bombs.
+        bomb = zlib.compress(b"A" * 2048)
+        proxy = conv_mod._BoundedZlibProxy(max_bytes=512)
+        with self.assertRaises(ValueError):
+            proxy.decompress(bomb)
+        self.assertEqual(proxy.decompress(zlib.compress(b"ok")), b"ok")
+
+        # Worker model ID validation blocks traversal/flags.
+        self.assertEqual(worker_mod._validate_model_id("facebook/wav2vec2-base-960h"), "facebook/wav2vec2-base-960h")
+        for bad in ("../evil", "-flag", "https://evil.test/model", "a/b/c"):
+            with self.assertRaises(ValueError):
+                worker_mod._validate_model_id(bad)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

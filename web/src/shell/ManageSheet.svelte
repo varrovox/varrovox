@@ -277,34 +277,35 @@
   {/if}
 
   <footer class="qs-sheet-about">
-    <span>Varrovox</span>
-    <span aria-hidden="true">·</span>
-    <a
-      class="qs-sheet-about-link"
-      href="https://github.com/varrovox/varrovox/blob/main/LICENSE"
-      target="_blank"
-      rel="noopener noreferrer"
-    >
-      GNU AGPL-3.0
-    </a>
-    <span aria-hidden="true">·</span>
-    <a
-      class="qs-sheet-about-link"
-      href="https://github.com/varrovox/varrovox/blob/main/THIRD_PARTY_NOTICES.md"
-      target="_blank"
-      rel="noopener noreferrer"
-    >
-      Notices
-    </a>
-    <span aria-hidden="true">·</span>
-    <a
-      class="qs-sheet-about-link"
-      href="https://github.com/varrovox/varrovox"
-      target="_blank"
-      rel="noopener noreferrer"
-    >
-      Source
-    </a>
+    <span class="qs-sheet-about-copy">Varrovox · © 2026 Varrovox contributors · No warranty</span>
+    <span class="qs-sheet-about-links">
+      <a
+        class="qs-sheet-about-link"
+        href="/legal/license"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        GNU AGPL-3.0
+      </a>
+      <span aria-hidden="true">·</span>
+      <a
+        class="qs-sheet-about-link"
+        href="/legal/notices"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        Notices
+      </a>
+      <span aria-hidden="true">·</span>
+      <a
+        class="qs-sheet-about-link"
+        href="https://github.com/varrovox/varrovox"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        Source
+      </a>
+    </span>
   </footer>
 </Dialog>
 
@@ -370,22 +371,33 @@
     padding-top: var(--space-3);
     border-top: var(--border-hairline) solid var(--color-line);
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
+    flex-direction: column;
+    gap: var(--space-1);
     font-family: var(--font-sans);
     font-size: var(--text-xs);
     color: var(--color-ink-tertiary);
   }
 
+  .qs-sheet-about-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
   .qs-sheet-about-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--tap-min);
     color: var(--color-ink-secondary);
     text-decoration: none;
   }
 
-  .qs-sheet-about-link:hover {
-    color: var(--color-ink);
-    text-decoration: underline;
-    text-underline-offset: 2px;
+  @media (hover: hover) and (pointer: fine) {
+    .qs-sheet-about-link:hover {
+      color: var(--color-ink);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
   }
 </style>

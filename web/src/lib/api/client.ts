@@ -499,14 +499,8 @@ export const api = {
             method: 'POST',
             body: slice,
           });
-          if (!res.ok) {
-            let msg = `${res.status} ${res.statusText}`;
-            try {
-              const j = await res.json();
-              if (j?.error) msg = j.error;
-            } catch {}
-            throw new ApiError(msg, res.status);
-          }
+          const text = await res.text();
+          parseApiResponse(res.status, res.ok, res.headers.get('content-type') || '', text);
           uploadedBytes += Math.max(size === 0 ? 1 : 0, end - offset);
           offset = end;
           onProgress?.({

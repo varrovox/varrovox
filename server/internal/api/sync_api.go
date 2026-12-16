@@ -79,6 +79,9 @@ func isValidOriginHost(host string) bool {
 }
 
 func (s *Server) requestOrigin(r *http.Request) string {
+	if pub := strings.TrimRight(strings.TrimSpace(s.Cfg.PublicURL), "/"); pub != "" {
+		return pub
+	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
@@ -86,16 +89,17 @@ func (s *Server) requestOrigin(r *http.Request) string {
 	host := strings.TrimSpace(r.Host)
 	if s.trustForwardedHeaders(r.RemoteAddr) {
 		if xfProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfProto != "" {
-			if i := strings.IndexByte(xfProto, ','); i >= 0 {
-				xfProto = strings.TrimSpace(xfProto[:i])
+			// Take the right-most value appended by the nearest trusted reverse proxy.
+			if i := strings.LastIndexByte(xfProto, ','); i >= 0 {
+				xfProto = strings.TrimSpace(xfProto[i+1:])
 			}
 			if xfProto == "https" || xfProto == "http" {
 				scheme = xfProto
 			}
 		}
 		if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
-			if i := strings.IndexByte(xfHost, ','); i >= 0 {
-				xfHost = strings.TrimSpace(xfHost[:i])
+			if i := strings.LastIndexByte(xfHost, ','); i >= 0 {
+				xfHost = strings.TrimSpace(xfHost[i+1:])
 			}
 			if isValidOriginHost(xfHost) {
 				host = xfHost

@@ -109,9 +109,13 @@ func pruneTimestamps(ts []time.Time, cutoff time.Time) []time.Time {
 func (s *Server) clientRateLimitKey(r *http.Request) string {
 	// Only inspect proxy-forwarded client IP headers when the direct TCP peer is trusted.
 	if s.Auth != nil && s.Auth.PeerTrusted(r.RemoteAddr) {
-		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
-			if addr, err := netip.ParseAddr(cfIP); err == nil {
-				return addr.Unmap().String()
+		// Only trust CF-Connecting-IP when running behind Cloudflare Access; generic reverse proxies
+		// (nginx, Caddy, Traefik, Tailscale) forward client-supplied CF-Connecting-IP headers untouched.
+		if s.Auth.Mode == "cloudflare" {
+			if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+				if addr, err := netip.ParseAddr(cfIP); err == nil {
+					return addr.Unmap().String()
+				}
 			}
 		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {

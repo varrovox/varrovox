@@ -677,4 +677,9 @@ def voice_for(book: Book) -> tuple[Kokoro, Lexicon]:
 
 
 def silence(seconds: float) -> np.ndarray:
-    return np.zeros(int(round(seconds * SR)), np.float32)
+    import math
+
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+        return np.zeros(0, np.float32)
+    samples = max(0, min(int(round(seconds * SR)), 30 * SR))
+    return np.zeros(samples, np.float32)

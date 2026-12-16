@@ -4,8 +4,49 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
+	"path/filepath"
 	"strings"
+
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 )
+
+func (s *Server) handleLegalLicense(w http.ResponseWriter, r *http.Request) {
+	s.serveLegalDoc(w, r, "legal/LICENSE", "LICENSE")
+}
+
+func (s *Server) handleLegalNotices(w http.ResponseWriter, r *http.Request) {
+	s.serveLegalDoc(w, r, "legal/THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md")
+}
+
+func (s *Server) serveLegalDoc(w http.ResponseWriter, r *http.Request, embeddedRel, rootName string) {
+	var raw []byte
+	sub := s.DistFS
+	if sub == nil {
+		if emb, err := fs.Sub(embeddedDist, "dist"); err == nil {
+			sub = emb
+		}
+	}
+	if sub != nil {
+		if b, err := fs.ReadFile(sub, embeddedRel); err == nil && len(b) > 0 {
+			raw = b
+		}
+	}
+	if len(raw) == 0 && s.Cfg.RootDir != "" {
+		if b, err := fsutil.ReadFileBounded(filepath.Join(s.Cfg.RootDir, rootName), 2<<20); err == nil && len(b) > 0 {
+			raw = b
+		}
+	}
+	if len(raw) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
 
 func isStaticAssetPath(cleanPath string) bool {
 	if strings.HasPrefix(cleanPath, "assets/") {
@@ -58,8 +99,11 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		st, _ := f.Stat()
 		f.Close()
 		if st != nil && !st.IsDir() {
-			if cleanPath == "sw.js" || cleanPath == "index.html" {
+			if cleanPath == "sw.js" {
 				w.Header().Set("Cache-Control", "no-cache")
+			} else if cleanPath == "index.html" {
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("X-Varrovox-Shell", "1")
 			} else if cleanPath == "manifest.webmanifest" {
 				w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
 			} else if strings.HasPrefix(cleanPath, "assets/") {
@@ -89,5 +133,6 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Varrovox-Shell", "1")
 	_, _ = w.Write(raw)
 }

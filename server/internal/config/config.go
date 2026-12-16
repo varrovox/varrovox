@@ -35,6 +35,7 @@ type Config struct {
 	WorkerLeaseTimeout  time.Duration
 	ParallelLocalAssist bool
 	DevOrigin           string
+	PublicURL           string // optional canonical http(s) origin for OPDS/Kobo/sync links (VARROVOX_PUBLIC_URL)
 
 	LLMProvider string
 	LLMAPIKey   string
@@ -103,6 +104,7 @@ func Load() Config {
 		WorkerLeaseTimeout:   60 * time.Second,
 		ParallelLocalAssist:  parseBoolEnv(getEnv("PARALLEL_LOCAL_ASSIST"), true),
 		DevOrigin:            strings.TrimSpace(getEnv("DEV_ORIGIN")),
+		PublicURL:            strings.TrimRight(strings.TrimSpace(getEnv("PUBLIC_URL")), "/"),
 		LLMProvider:          getEnv("LLM_PROVIDER"),
 		LLMAPIKey:          getEnv("LLM_API_KEY"),
 		LLMModel:           getEnv("LLM_MODEL"),
@@ -213,6 +215,14 @@ func (c Config) Validate() error {
 			u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
 			strings.Contains(u.Host, "*") {
 			return fmt.Errorf("VARROVOX_DEV_ORIGIN must be an exact http(s) origin (e.g. http://localhost:5173), got %q", c.DevOrigin)
+		}
+	}
+	if c.PublicURL != "" {
+		u, err := url.Parse(c.PublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+			strings.Contains(u.Host, "*") {
+			return fmt.Errorf("VARROVOX_PUBLIC_URL must be an exact http(s) origin (e.g. https://books.example.com), got %q", c.PublicURL)
 		}
 	}
 	return nil

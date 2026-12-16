@@ -302,18 +302,28 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	finishedAt := strings.TrimSpace(req.FinishedAt)
+	if finishedAt != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, finishedAt)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid finished_at timestamp (expected RFC3339)"))
+			return
+		}
+		finishedAt = parsed.UTC().Format(time.RFC3339Nano)
+	}
 	if req.Finished && finishedAt == "" {
 		finishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
+	clientID := textnorm.TruncateRunes(strings.TrimSpace(req.ClientID), 128)
+	req.ClientID = clientID
 	p := db.ProgressRow{
 		UserID:      user.ID,
 		BookSlug:    slug,
-		ChapterFile: req.ChapterFile,
-		SentenceID:  req.SentenceID,
+		ChapterFile: textnorm.TruncateRunes(strings.TrimSpace(req.ChapterFile), 512),
+		SentenceID:  textnorm.TruncateRunes(strings.TrimSpace(req.SentenceID), 512),
 		PositionMS:  req.PositionMS,
 		Device:      "varrovox",
 		FinishedAt:  finishedAt,
-		UpdatedAt:   req.UpdatedAt,
+		UpdatedAt:   textnorm.TruncateRunes(strings.TrimSpace(req.UpdatedAt), 64),
 	}
 	if book, err := s.DB.GetBook(slug); err == nil && book != nil {
 		if p.FinishedAt != "" {

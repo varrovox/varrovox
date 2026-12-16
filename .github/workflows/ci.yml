@@ -95,6 +95,15 @@ jobs:
           docker build --target server-only -t varrovox:ci-server-only .
           docker run --rm --entrypoint /usr/local/bin/varrovox-server varrovox:ci-server-only --version
           docker run --rm --entrypoint /usr/local/bin/vv varrovox:ci-server-only --version
+          cid=$(docker run -d varrovox:ci-server-only)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            if docker exec "$cid" /usr/local/bin/varrovox-server --healthcheck; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker exec "$cid" /usr/local/bin/varrovox-server --healthcheck
 
   docker-local-worker:
     name: Docker (local-worker default)
@@ -103,7 +112,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and smoke-test default local-worker image
         run: |
-          docker build --target local-worker -t varrovox:ci-local-worker .
+          docker build -t varrovox:ci-local-worker .
           docker run --rm --entrypoint /app/.venv/bin/python varrovox:ci-local-worker \
-            -c "import varrovox, torch, spacy; spacy.load('en_core_web_sm'); print('ok', torch.__version__)"
+            -c "import varrovox, torch, spacy, kokoro, soundfile, pypdfium2, lxml, mobi; spacy.load('en_core_web_sm'); print('ok', torch.__version__)"
+          docker run --rm --entrypoint /app/.venv/bin/varrovox varrovox:ci-local-worker --version
           docker run --rm --entrypoint /usr/local/bin/vv varrovox:ci-local-worker --version
+          cid=$(docker run -d varrovox:ci-local-worker)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            if docker exec "$cid" /usr/local/bin/varrovox-server --healthcheck; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker exec "$cid" /usr/local/bin/varrovox-server --healthcheck

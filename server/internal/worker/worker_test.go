@@ -107,3 +107,30 @@ for line in sys.stdin:
 		t.Fatalf("expected non-empty error when worker reports ok=false with empty error, got %v", err)
 	}
 }
+
+func TestSanitizedWorkerEnvStripsServerSecrets(t *testing.T) {
+	env := sanitizedWorkerEnv(
+		[]string{
+			"PATH=/usr/bin",
+			"VARROVOX_WORKER_TOKEN=supersecret",
+			"E2A_WORKER_TOKEN=legacysecret",
+			"VARROVOX_LLM_API_KEY=sk-1",
+			"ANTHROPIC_API_KEY=sk-ant-1",
+			"OPENAI_API_KEY=sk-openai-1",
+			"VARROVOX_CF_ACCESS_AUD=aud-123",
+			"VARROVOX_DEVICE=cpu",
+		},
+		"VARROVOX_BOOKS_DIR=/books",
+	)
+	joined := strings.Join(env, "\n")
+	for _, secret := range []string{"supersecret", "legacysecret", "sk-1", "sk-ant-1", "sk-openai-1", "aud-123"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("expected worker env to strip %q, got:\n%s", secret, joined)
+		}
+	}
+	for _, keep := range []string{"PATH=/usr/bin", "VARROVOX_DEVICE=cpu", "VARROVOX_BOOKS_DIR=/books"} {
+		if !strings.Contains(joined, keep) {
+			t.Fatalf("expected worker env to keep %q, got:\n%s", keep, joined)
+		}
+	}
+}

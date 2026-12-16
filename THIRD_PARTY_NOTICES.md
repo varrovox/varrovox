@@ -44,10 +44,16 @@ The compiled Svelte SPA embedded in `varrovox-server` bundles the following libr
 - **`kokoro`, `misaki`** — Apache-2.0
 - **`transformers`, `huggingface-hub`** — Apache-2.0
 - **`requests`** — Apache-2.0 — Required `NOTICE` attribution: *Requests, Copyright 2019 Kenneth Reitz*.
-- **`PyTorch`** — BSD-3-Clause
+- **`PyTorch`** — `Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND Zlib` (bundles LLVM OpenMP, oneDNN, XNNPACK, protobuf, and related components).
 - **`spacy`** — MIT
-- **`en_core_web_sm`** — MIT, incorporating **WordNet 3.0** (Princeton University; notice reproduced below).
-- **`beautifulsoup4`, `lxml`, `python-docx`, `markdown-it-py`, `striprtf`, `pdfminer.six`, `numpy`** — MIT / BSD-3-Clause / Apache-2.0
+- **`en_core_web_sm`** — MIT, incorporating **WordNet 3.0** (Princeton University; verbatim notice reproduced below).
+- **`beautifulsoup4`, `python-docx`, `markdown-it-py`, `striprtf`, `pdfminer.six`, `numpy`** — MIT / BSD-3-Clause / Apache-2.0
+- **`lxml`** — BSD-3-Clause (binary wheels bundle `libxml2`/`libxslt`/`libexslt` under MIT, `zlib` under Zlib, and where applicable `libiconv` under LGPL-2.1).
+- **`regex`** — Apache-2.0 AND CNRI-Python
+- **`cryptography`** *(via `pdfminer.six`)* — Apache-2.0 OR BSD-3-Clause
+- **`standard-imghdr`, `typing-extensions`** — PSF-2.0
+- **`uv`** *(in `local-worker` container)* — Apache-2.0 OR MIT
+- **`setuptools`** — MIT; includes `setuptools.schema.json` and `distutils.schema.json` from **`validate-pyproject`** (`https://github.com/abravalheri/validate-pyproject`) under **MPL-2.0**.
 - **`Pillow`** — MIT-CMU
 - **`pypdfium2`** — Apache-2.0 / BSD-3-Clause (bundles prebuilt **PDFium** native libraries under BSD-3-Clause, Apache-2.0, MIT, IJG, FreeType, OpenJPEG, LCMS2, zlib, libpng, and libtiff; documentation CC-BY-4.0).
 - **`soundfile`** — BSD-3-Clause (bundles **`libsndfile`** LGPL-2.1-or-later, **`libmp3lame`** LGPL-2.0-or-later, **`libmpg123`** LGPL-2.1-or-later, and **`libFLAC` / `libogg` / `libvorbis` / `libopus`** BSD-3-Clause).
@@ -58,12 +64,15 @@ The compiled Svelte SPA embedded in `varrovox-server` bundles the following libr
 - **`espeakng-loader`** — MIT Python wrapper bundling compiled **`libespeak-ng`** under GPL-3.0-or-later (`https://github.com/thewh1teagle/espeakng-loader`, upstream C source at `https://github.com/espeak-ng/espeak-ng`)
 - **`espeak-ng`** (system package in `local-worker` container) — GPL-3.0-or-later (`https://github.com/espeak-ng/espeak-ng`)
 - **`num2words`** — LGPL-2.1-or-later (`https://github.com/savoirfairelinux/num2words`)
-- **`FFmpeg`** (external CLI binary in container images) — LGPL-2.1-or-later / GPL-2.0-or-later (`https://ffmpeg.org`)
+- **`FFmpeg`** (external CLI binary in container images) — GPL-3.0-or-later (Debian `local-worker` build) / GPL-2.0-or-later & LGPL-2.1-or-later (Alpine `server-only` build) (`https://ffmpeg.org`)
+- **Container base OS packages (`alpine:3.21` / `python:3.12-slim` Debian):** Standard unmodified base OS packages (including `busybox` GPL-2.0-only in Alpine and GNU/Debian runtime packages).
 - **Optional Apple Silicon local backend (not bundled in containers):** `mlx` (MIT) and `mlx-audio` (MIT; optional dependencies include `pyarrow` Apache-2.0 and `praat-parselmouth` GPL-3.0-or-later).
 
-### Corresponding Source Availability (Published Container Images)
+### Corresponding Source Availability & Written Offer (Published Container Images)
 
-Published GHCR container images (`ghcr.io/varrovox/varrovox:latest` and `:lean`) distribute unmodified upstream Debian, Alpine, and PyPI binaries covered by GPL, LGPL, or MPL licenses (including `ffmpeg`, `espeak-ng`, `espeakng-loader`/`libespeak-ng`, `phonemizer-fork`, `mobi`, `num2words`, `soundfile`/`libsndfile`/`libmp3lame`/`libmpg123`, `certifi`, and `tqdm`). Complete source code for Varrovox is available at `https://github.com/varrovox/varrovox`. Upstream source packages for exact pinned Python versions in `uv.lock` and OS packages in `Dockerfile` are available from PyPI (`https://pypi.org`), Debian Snapshot (`https://snapshot.debian.org`), Alpine Linux (`https://git.alpinelinux.org/aports`), and the upstream repositories listed above. If you need corresponding source for any GPL/LGPL/MPL binary shipped in a Varrovox release container and an upstream mirror is unavailable, open an issue at `https://github.com/varrovox/varrovox/issues`.
+Published GHCR container images (`ghcr.io/varrovox/varrovox:latest` and `:lean`) distribute unmodified upstream Debian, Alpine, and PyPI binaries covered by GPL, LGPL, or MPL licenses (including `ffmpeg`, `busybox`, `espeak-ng`, `espeakng-loader`/`libespeak-ng`, `phonemizer-fork`, `mobi`, `num2words`, `soundfile`/`libsndfile`/`libmp3lame`/`libmpg123`, `setuptools`/`validate-pyproject`, `certifi`, and `tqdm`). Complete source code for Varrovox is available at `https://github.com/varrovox/varrovox`. Upstream source packages for exact pinned Python versions in `uv.lock` and OS packages in `Dockerfile` are available from PyPI (`https://pypi.org`), Debian Snapshot (`https://snapshot.debian.org`), Alpine Linux (`https://git.alpinelinux.org/aports`), and the upstream repositories listed above.
+
+**Written offer (GPLv2 §3(b) / LGPLv2.1 §6(b) / GPLv3 §6(b)):** For at least three (3) years from the date you receive any published Varrovox release container image, Varrovox will provide a complete machine-readable copy of the corresponding source code for any GPL/LGPL/MPL binary shipped in that image, for no more than the cost of physically performing source distribution (or at no charge via digital transfer), upon request via an issue at `https://github.com/varrovox/varrovox/issues`.
 
 ---
 
@@ -144,25 +153,33 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```text
 WordNet Release 3.0
 
-WordNet 3.0 Copyright 2006 by Princeton University. All rights reserved.
+This software and database is being provided to you, the LICENSEE, by
+Princeton University under the following license.  By obtaining, using
+and/or copying this software and database, you agree that you have
+read, understood, and will comply with these terms and conditions.:
 
-Permission to use, copy, modify and distribute this software and database and
-its documentation for any purpose and without fee or royalty is hereby granted,
-provided that you agree to comply with the following copyright notice and
-statements, including the disclaimer, and that the same appear on ALL copies
-of the software, database and documentation, including modifications that you
-make for internal use or for distribution.
+Permission to use, copy, modify and distribute this software and
+database and its documentation for any purpose and without fee or
+royalty is hereby granted, provided that you agree to comply with
+the following copyright notice and statements, including the disclaimer,
+and that the same appear on ALL copies of the software, database and
+documentation, including modifications that you make for internal
+use or for distribution.
 
-THIS SOFTWARE AND DATABASE IS PROVIDED "AS IS" AND PRINCETON UNIVERSITY MAKES
-NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR IMPLIED. BY WAY OF EXAMPLE, BUT
-NOT LIMITATION, PRINCETON UNIVERSITY MAKES NO REPRESENTATIONS OR WARRANTIES OF
-MERCHANTABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF THE
-LICENSED SOFTWARE, DATABASE OR DOCUMENTATION WILL NOT INFRINGE ANY THIRD PARTY
-PATENTS, COPYRIGHTS, TRADEMARKS OR OTHER RIGHTS.
+WordNet 3.0 Copyright 2006 by Princeton University.  All rights reserved.
 
-The name of Princeton University or Princeton may not be used in advertising
-or publicity pertaining to distribution of the software and/or database. Title
-to copyright in this software, database and any associated documentation shall
-at all times remain with Princeton University and LICENSEE agrees to preserve
-same.
+THIS SOFTWARE AND DATABASE IS PROVIDED "AS IS" AND PRINCETON
+UNIVERSITY MAKES NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR
+IMPLIED.  BY WAY OF EXAMPLE, BUT NOT LIMITATION, PRINCETON
+UNIVERSITY MAKES NO REPRESENTATIONS OR WARRANTIES OF MERCHANT-
+ABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT THE USE
+OF THE LICENSED SOFTWARE, DATABASE OR DOCUMENTATION WILL NOT
+INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS, TRADEMARKS OR
+OTHER RIGHTS.
+
+The name of Princeton University or Princeton may not be used in
+advertising or publicity pertaining to distribution of the software
+and/or database.  Title to copyright in this software, database and
+any associated documentation shall at all times remain with
+Princeton University and LICENSEE agrees to preserve same.
 ```

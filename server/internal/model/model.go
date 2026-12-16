@@ -535,7 +535,7 @@ type BookConfigPatch struct {
 	Genre          *string          `json:"genre"`
 	ISBN           *string          `json:"isbn"`
 	Description    *string          `json:"description"`
-	CoverPath      *string          `json:"cover_path"`
+	CoverPath      *string          `json:"-"`
 	Voice          *string          `json:"voice"`
 	Lang           *string          `json:"lang"`
 	Speed          *float64         `json:"speed"`

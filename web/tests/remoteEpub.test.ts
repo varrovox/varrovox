@@ -145,3 +145,25 @@ test('createRemoteEPUBLoader strips BOM and pre-prolog whitespace for WebKit XML
   assert.ok(opfBlob);
   assert.equal(await opfBlob.text(), '<?xml version="1.0" encoding="UTF-8"?><package/>');
 });
+
+test('createRemoteEPUBLoader rejects HTTP 200 text/html auth-proxy login pages with 401 without caching', async () => {
+  let calls = 0;
+  const fakeFetch: typeof fetch = async () => {
+    calls++;
+    return new Response('<!doctype html><html>Sign in</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    });
+  };
+  const manifest: EPUBManifest = {
+    version: 'v1',
+    sizes: { 'OEBPS/ch1.xhtml': 100, 'OEBPS/img.jpg': 200 },
+    inline: {},
+  };
+  const loader = createRemoteEPUBLoader('demo', manifest, { fetchFn: fakeFetch });
+  await assert.rejects(() => loader.loadText('OEBPS/ch1.xhtml'), (err: any) => err?.status === 401);
+  await assert.rejects(() => loader.loadBlob('OEBPS/img.jpg'), (err: any) => err?.status === 401);
+  // Confirm failed HTML response was not cached as valid chapter text.
+  await assert.rejects(() => loader.loadText('OEBPS/ch1.xhtml'), (err: any) => err?.status === 401);
+  assert.equal(calls, 3);
+});

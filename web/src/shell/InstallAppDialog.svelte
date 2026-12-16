@@ -5,12 +5,14 @@
   interface Props {
     open?: boolean;
     canNativeInstall?: boolean;
+    authMode?: string;
     onNativeInstall: () => Promise<void>;
   }
 
   let {
     open = $bindable(false),
     canNativeInstall = false,
+    authMode = 'none',
     onNativeInstall,
   }: Props = $props();
 
@@ -76,10 +78,11 @@
         </p>
       {/if}
 
-      <p class="install-note">
-        Home Screen apps keep their own sign-in. You’ll sign in once after opening it, and it stays
-        signed in for 30 days.
-      </p>
+      {#if authMode && authMode !== 'none'}
+        <p class="install-note">
+          Home Screen apps keep their own sign-in, so you may need to sign in once after opening it.
+        </p>
+      {/if}
     {:else}
       <ol class="install-steps">
         <li>Open the browser menu.</li>

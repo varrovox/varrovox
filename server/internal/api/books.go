@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/fsutil"
@@ -122,12 +121,13 @@ func (s *Server) handleImportBook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	dstPath := filepath.Join(uploadDir, fmt.Sprintf("%d-%s", time.Now().UnixNano(), filepath.Base(hdr.Filename)))
-	dst, err := os.Create(dstPath)
+	ext := strings.ToLower(filepath.Ext(hdr.Filename))
+	dst, err := os.CreateTemp(uploadDir, "upload-*"+ext)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	dstPath := dst.Name()
 	_, copyErr := io.Copy(dst, file)
 	closeErr := dst.Close()
 	if copyErr != nil {
@@ -436,7 +436,24 @@ func (s *Server) handleDownloadExport(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(target)}))
+	cd := mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(target)})
+	if cd == "" {
+		cd = mime.FormatMediaType("attachment", map[string]string{"filename": slug + strings.ToLower(filepath.Ext(target))})
+	}
+	if cd != "" {
+		w.Header().Set("Content-Disposition", cd)
+	}
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	switch strings.ToLower(filepath.Ext(target)) {
+	case ".epub":
+		w.Header().Set("Content-Type", "application/epub+zip")
+	case ".m4b", ".m4a":
+		w.Header().Set("Content-Type", "audio/mp4")
+	case ".mp3":
+		w.Header().Set("Content-Type", "audio/mpeg")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
 	http.ServeFile(w, r, target)
 }
 

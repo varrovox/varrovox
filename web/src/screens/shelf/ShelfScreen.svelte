@@ -133,6 +133,7 @@
     jobs?: JobRow[];
     activeGutenbergImports?: Record<number, ActiveImportState>;
     loading?: boolean;
+    authExpired?: boolean;
     isAdmin?: boolean;
     discoverEnabled?: boolean;
     requestsVersion?: number;
@@ -171,6 +172,7 @@
     jobs = [],
     activeGutenbergImports = {},
     loading = false,
+    authExpired = false,
     isAdmin = false,
     discoverEnabled = false,
     requestsVersion = 0,
@@ -1177,7 +1179,15 @@
         </div>
       {:else}
         <div class="empty-state">
-          {#if isFiltered}
+          {#if authExpired}
+            <h2 class="empty-title">Session expired</h2>
+            <p class="empty-copy">
+              Your sign-in session has expired. Reload to sign in again and access your library.
+            </p>
+            <Button variant="primary" onclick={() => window.location.reload()}>
+              Reload to sign in
+            </Button>
+          {:else if isFiltered}
             <p class="empty-copy">No books match your current search or filters.</p>
             <Button variant="secondary" onclick={clearAllFilters}>Clear filters</Button>
           {:else if offline.isOffline}

@@ -176,7 +176,7 @@ async function responseToTypedBlob(
       throw new Error(`Unexpected cover content type (${rawHeader})`);
     }
   } else if (rawHeader.includes('text/html')) {
-    throw new Error('Authentication session expired — please reload and sign in again.');
+    throw new ApiError('Authentication session expired — please reload and sign in again.', 401);
   }
   const contentType =
     opts?.expectImage

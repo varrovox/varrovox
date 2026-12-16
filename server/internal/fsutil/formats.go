@@ -61,6 +61,32 @@ var SidecarCoverNames = []string{"cover.jpg", "cover.jpeg", "cover.png", "cover.
 
 const SupportedUploadEbookHint = ".epub, .azw3, .kf8, .mobi, .fb2, .docx, .md, .txt, .html, .rtf, or .pdf"
 
+// AllowedAudioDemuxers restricts FFmpeg/FFprobe container auto-detection to single-file
+// audio containers (excluding playlist/segment demuxers like hls, concat, dash, and sdp).
+const AllowedAudioDemuxers = "mov,mp4,m4a,3gp,3g2,mj2,mp3,ogg,flac,wav,asf,aac,matroska,webm,aiff"
+
+var allowedAudioDemuxerSet = map[string]bool{
+	"mov": true, "mp4": true, "m4a": true, "3gp": true, "3g2": true, "mj2": true,
+	"mp3": true, "ogg": true, "flac": true, "wav": true, "asf": true,
+	"aac": true, "matroska": true, "webm": true, "aiff": true,
+}
+
+// IsAllowedAudioFormatName verifies that an ffprobe format.format_name string contains
+// only whitelisted single-file audio container names (defense-in-depth alongside -format_whitelist).
+func IsAllowedAudioFormatName(formatName string) bool {
+	trimmed := strings.TrimSpace(formatName)
+	if trimmed == "" {
+		return false
+	}
+	for _, tok := range strings.Split(trimmed, ",") {
+		name := strings.ToLower(strings.TrimSpace(tok))
+		if name == "" || !allowedAudioDemuxerSet[name] {
+			return false
+		}
+	}
+	return true
+}
+
 func IsEPUBExt(name string) bool {
 	return strings.EqualFold(filepath.Ext(name), ".epub")
 }

@@ -18,6 +18,7 @@ import datetime
 import json
 import os
 import posixpath
+import re
 import tempfile
 import urllib.parse
 import zipfile
@@ -279,23 +280,39 @@ def _collect_spine_overlays(
     spine_spoken_anchors: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
     spoken_counter = 0
 
-    for ch in alignment_doc.get("chapters", []):
+    from .xmlutil import inside_container
+
+    book_out_res = book.out.resolve()
+    clip_tmp_res = clip_tmp_path.resolve()
+
+    for idx_c, ch in enumerate(alignment_doc.get("chapters", []), 1):
         segs = ch.get("segments", [])
         if not segs:
             continue
-        stem = ch.get("stem") or Path(ch["file"]).stem
-        local_m4a = book.out / ch["audio"] if ch.get("audio") else (book.out / "audio" / f"{stem}.m4a")
+        raw_stem = ch.get("stem") or Path(ch["file"]).stem
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", str(raw_stem or "")).strip(".-") or f"ch{idx_c:03d}"
+        if ch.get("audio"):
+            cand_m4a = (book.out / ch["audio"]).resolve()
+            if not cand_m4a.is_relative_to(book_out_res):
+                raise ValueError(f"Chapter audio path escapes book out dir: {ch['audio']!r}")
+            local_m4a = cand_m4a
+        else:
+            local_m4a = (book.out / "audio" / f"{stem}.m4a").resolve()
+            if not local_m4a.is_relative_to(book_out_res):
+                raise ValueError(f"Chapter audio stem escapes book out dir: {raw_stem!r}")
         if not local_m4a.exists():
             clips = ch.get("clips") or []
             if clips:
                 if not ext_by_id:
                     raise RuntimeError("External audiobook tracks are offline or missing; cannot build Readaloud EPUB3.")
-                tmp_m4a = clip_tmp_path / f"{stem}.m4a"
+                tmp_m4a = (clip_tmp_path / f"{stem}.m4a").resolve()
+                if not tmp_m4a.is_relative_to(clip_tmp_res):
+                    raise ValueError(f"Temp clip path escapes temp dir: {raw_stem!r}")
                 duration_ms = _slice_clips_to_temp_m4a(clips, ext_tracks, ext_by_id, tmp_m4a)
                 local_m4a = tmp_m4a
             else:
-                wav_path = book.out / "wav" / f"{stem}.wav"
-                if not wav_path.exists():
+                wav_path = (book.out / "wav" / f"{stem}.wav").resolve()
+                if not wav_path.is_relative_to(book_out_res) or not wav_path.exists():
                     raise RuntimeError(f"Missing chapter audio {local_m4a} (and WAV {wav_path}); run `varrovox render` first.")
                 duration_ms = encode_chapter_m4a(wav_path, local_m4a)
         else:
@@ -304,6 +321,8 @@ def _collect_spine_overlays(
             continue
 
         audio_zip_path = posixpath.normpath(posixpath.join(audio_dir_zip, f"{stem}.m4a"))
+        if not inside_container(audio_zip_path):
+            raise ValueError(f"Unsafe audio archive path: {audio_zip_path!r}")
         chapter_audio_files[audio_zip_path] = local_m4a
 
         resolved: list[tuple[str, str, int, int, list[str]]] = []
@@ -365,11 +384,16 @@ def _prepare_overlay_files(
     smil_files: dict[str, bytes] = {}
     smil_meta_by_spine_id: dict[str, tuple[str, str, int]] = {}
 
-    for spine_entry in segments_doc["spine"]:
-        href = spine_entry["href"]
+    from .xmlutil import inside_container
+
+    xhtml_root_res = book.xhtml_dir.resolve()
+    for idx_sp, spine_entry in enumerate(segments_doc["spine"], 1):
+        href = posixpath.normpath(str(spine_entry["href"]))
         item_id = spine_entry["id"]
-        local_xhtml = book.xhtml_dir / href
-        if not local_xhtml.exists():
+        if not inside_container(href):
+            continue
+        local_xhtml = (book.xhtml_dir / href).resolve()
+        if not local_xhtml.is_relative_to(xhtml_root_res) or not local_xhtml.exists():
             continue
         raw_xhtml = local_xhtml.read_bytes()
         if href in spine_pars:
@@ -379,8 +403,11 @@ def _prepare_overlay_files(
             updated_xhtmls[href] = patched
             if has_svg:
                 svg_hrefs.add(href)
-            smil_id = f"varrovox-smil-{item_id}"
-            smil_zip_path = posixpath.normpath(posixpath.join(smil_dir_zip, f"{item_id}.smil"))
+            # Never derive XML IDs or ZIP archive paths from untrusted OPF `<item id="...">` values.
+            smil_id = f"varrovox-smil-{idx_sp:04d}"
+            smil_zip_path = posixpath.normpath(posixpath.join(smil_dir_zip, f"ch{idx_sp:04d}.smil"))
+            if not inside_container(smil_zip_path):
+                raise ValueError(f"Unsafe SMIL archive path: {smil_zip_path!r}")
             pars = spine_pars[href]
             smil_files[smil_zip_path] = _build_smil(smil_zip_path, href, pars)
             smil_dur_ms = sum(end - start for _, _, start, end in pars)
@@ -437,15 +464,26 @@ def _upgrade_opf_for_overlays(
     has_nav = False
     nav_orig_hrefs: set[str] = set()
     stale_overlay_hrefs: set[str] = set()
+    manifest_media_types: dict[str, str] = {}
     for item in list(manifest.findall("opf:item", ns)):
         iid = item.get("id", "")
         item_href = posixpath.normpath(posixpath.join(opf_base, urllib.parse.unquote(item.get("href", ""))))
+        media_type = (item.get("media-type") or "").strip().lower()
+        lower_href = item_href.lower()
+        if (
+            lower_href.endswith((".js", ".mjs", ".cjs", ".svgz"))
+            or media_type in ("application/javascript", "text/javascript", "application/ecmascript", "text/ecmascript")
+        ):
+            stale_overlay_hrefs.add(item_href)
+            manifest.remove(item)
+            continue
         if iid in ("varrovox-overlay-css", "e2a-overlay-css") or iid.startswith(
             ("varrovox-audio-", "varrovox-smil-", "e2a-audio-", "e2a-smil-")
         ):
             stale_overlay_hrefs.add(item_href)
             manifest.remove(item)
             continue
+        manifest_media_types[item_href] = media_type
         props = set(item.get("properties", "").split())
         if "nav" in props:
             has_nav = True
@@ -513,7 +551,7 @@ def _upgrade_opf_for_overlays(
     opf_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + etree.tostring(
         opf_root, encoding="utf-8", pretty_print=True, xml_declaration=False
     )
-    return opf_bytes, nav_zip_path, nav_bytes, stale_overlay_hrefs
+    return opf_bytes, nav_zip_path, nav_bytes, stale_overlay_hrefs, manifest_media_types
 
 
 def _write_readaloud_archive(
@@ -528,6 +566,7 @@ def _write_readaloud_archive(
     smil_files: dict[str, bytes],
     chapter_audio_files: dict[str, Path],
     stale_overlay_hrefs: set[str],
+    manifest_media_types: dict[str, str] | None = None,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=".varrovox-readaloud-", suffix=".tmp.epub")
@@ -565,15 +604,22 @@ def _write_readaloud_archive(
                 if not inside_container(norm) or norm in skip_from_orig or norm in seen_names:
                     continue
                 seen_names.add(norm)
-                data = safe_zip_read(src_zip, info, budget=copy_budget)
                 lower_name = norm.lower()
-                if lower_name.endswith(".svg"):
+                mtype = (manifest_media_types or {}).get(norm, "")
+                # Drop active script files and compressed SVGs rather than copying them into Readaloud exports.
+                if (
+                    lower_name.endswith((".js", ".mjs", ".cjs", ".svgz"))
+                    or mtype in ("application/javascript", "text/javascript", "application/ecmascript", "text/ecmascript")
+                ):
+                    continue
+                data = safe_zip_read(src_zip, info, budget=copy_budget)
+                if lower_name.endswith(".svg") or mtype == "image/svg+xml":
                     try:
                         data = sanitize_svg(data)
                     except (ValueError, etree.LxmlError):
                         # Fail closed: never copy raw unsanitized SVG bytes into exported EPUB3.
                         continue
-                elif lower_name.endswith((".xhtml", ".html", ".htm")):
+                elif lower_name.endswith((".xhtml", ".html", ".htm", ".xht")) or mtype in ("application/xhtml+xml", "text/html"):
                     try:
                         sanitized_root = parse_xhtml(data)
                         data = etree.tostring(sanitized_root, xml_declaration=True, encoding="utf-8")
@@ -586,15 +632,23 @@ def _write_readaloud_archive(
             dst_zip.writestr(opf_path, opf_bytes, compress_type=zipfile.ZIP_DEFLATED)
             dst_zip.writestr(css_zip_path, OVERLAY_CSS.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
             if nav_zip_path and nav_bytes:
+                if not inside_container(nav_zip_path):
+                    raise ValueError(f"Unsafe nav archive path: {nav_zip_path!r}")
                 dst_zip.writestr(nav_zip_path, nav_bytes, compress_type=zipfile.ZIP_DEFLATED)
 
             for href, data in updated_xhtmls.items():
+                if not inside_container(href):
+                    raise ValueError(f"Unsafe XHTML archive path: {href!r}")
                 dst_zip.writestr(href, data, compress_type=zipfile.ZIP_DEFLATED)
             for smil_path, data in smil_files.items():
+                if not inside_container(smil_path):
+                    raise ValueError(f"Unsafe SMIL archive path: {smil_path!r}")
                 dst_zip.writestr(smil_path, data, compress_type=zipfile.ZIP_DEFLATED)
 
             # Chapter audio (.m4a) stored UNCOMPRESSED for fast seeking & low memory
             for audio_zip_path, local_m4a in sorted(chapter_audio_files.items()):
+                if not inside_container(audio_zip_path):
+                    raise ValueError(f"Unsafe audio archive path: {audio_zip_path!r}")
                 dst_zip.write(local_m4a, arcname=audio_zip_path, compress_type=zipfile.ZIP_STORED)
 
         os.chmod(tmp_out, 0o644)
@@ -655,7 +709,7 @@ def package_readaloud(book: Book) -> Path:
 
         out_path = publish_output_dir(book, "readaloud") / f"{safe_name(book.meta['title'])}.epub"
         with zipfile.ZipFile(book.original_epub, "r") as src_zip:
-            opf_bytes, nav_zip_path, nav_bytes, stale_overlay_hrefs = _upgrade_opf_for_overlays(
+            opf_bytes, nav_zip_path, nav_bytes, stale_overlay_hrefs, manifest_media_types = _upgrade_opf_for_overlays(
                 src_zip,
                 opf_path,
                 opf_base,
@@ -679,5 +733,6 @@ def package_readaloud(book: Book) -> Path:
                 smil_files,
                 chapter_audio_files,
                 stale_overlay_hrefs,
+                manifest_media_types,
             )
         return out_path

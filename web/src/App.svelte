@@ -955,6 +955,7 @@
               jobs={library.jobs}
               activeGutenbergImports={library.activeGutenbergImports}
               loading={!library.booksLoaded}
+              authExpired={library.authExpired}
               isAdmin={library.isAdmin}
               discoverEnabled={Boolean(library.meta?.discover_enabled)}
               requestsVersion={library.requestsVersion}
@@ -1093,6 +1094,7 @@
 <InstallAppDialog
   bind:open={installOpen}
   canNativeInstall={!!deferredInstallPrompt}
+  authMode={library.meta?.auth_mode}
   onNativeInstall={triggerNativeInstall}
 />
 <EreaderSyncDialog bind:open={syncOpen} onNotify={notify} />

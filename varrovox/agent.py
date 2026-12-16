@@ -460,7 +460,7 @@ class AgentClient:
         except urllib.error.HTTPError as exc:
             body_text = ""
             try:
-                body_text = exc.read().decode("utf-8", errors="replace").strip()
+                body_text = exc.read(4096).decode("utf-8", errors="replace").strip()
             except Exception:
                 pass
             raise AgentHTTPError(exc.code, body_text or str(exc.reason)) from exc
@@ -485,12 +485,22 @@ class AgentClient:
         return json.loads(body.decode("utf-8"))
 
     def download_bundle(self, bundle_url: str) -> bytes:
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in bundle_url):
+            raise BundleSecurityError(f"refusing control chars in bundle_url: {bundle_url!r}")
         parsed = urllib.parse.urlparse(bundle_url)
         if parsed.scheme or parsed.netloc:
             raise BundleSecurityError(f"refusing cross-origin bundle_url: {bundle_url!r}")
-        if not parsed.path.startswith("/worker/"):
+        raw_path = parsed.path or ""
+        unquoted_path = urllib.parse.unquote(raw_path)
+        for cand in (raw_path, unquoted_path):
+            if "\\" in cand or any(ord(c) < 0x20 or ord(c) == 0x7F for c in cand):
+                raise BundleSecurityError(f"refusing unsafe bundle_url path: {bundle_url!r}")
+            if ".." in cand.split("/"):
+                raise BundleSecurityError(f"refusing dot-segment bundle_url path: {bundle_url!r}")
+        norm_path = posixpath.normpath(raw_path)
+        if not norm_path.startswith("/worker/") or not posixpath.normpath(unquoted_path).startswith("/worker/"):
             raise BundleSecurityError(f"refusing non-worker bundle_url path: {bundle_url!r}")
-        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        path = norm_path + (f"?{parsed.query}" if parsed.query else "")
         status, body = self._request("GET", path, timeout=60.0, max_bytes=MAX_BUNDLE_TOTAL_BYTES)
         if status != 200:
             raise AgentHTTPError(status, "unexpected bundle status")
@@ -912,14 +922,15 @@ def run_agent(
                 lease = client.claim(wname, caps, wait_sec=wait_sec)
                 backoff_s = 2.0
             except Exception as exc:
+                safe_exc = re.sub(r"(https?://)([^/\s@]+)@", r"\1***@", str(exc))
                 if isinstance(exc, AgentHTTPError) and exc.status in (401, 403, 404):
                     _log(
-                        f"server rejected /worker/claim ({exc}); check VARROVOX_WORKER_TOKEN "
+                        f"server rejected /worker/claim ({safe_exc}); check VARROVOX_WORKER_TOKEN "
                         f"on server and agent token — retrying in 30s"
                     )
                     wait_for = 30.0
                 else:
-                    label = f"claim HTTP error: {exc}" if isinstance(exc, AgentHTTPError) else f"server unreachable ({exc})"
+                    label = f"claim HTTP error: {safe_exc}" if isinstance(exc, AgentHTTPError) else f"server unreachable ({safe_exc})"
                     _log(f"{label}; retrying in {backoff_s:.0f}s")
                     wait_for = backoff_s
                     backoff_s = min(30.0, backoff_s * 2.0)
@@ -956,5 +967,16 @@ def resolve_agent_token(cli_token: str | None, token_file: str | None) -> str:
         )
         return cli_token.strip()
     if token_file:
-        return Path(token_file).expanduser().read_text(encoding="utf-8").strip()
+        tf = Path(token_file).expanduser()
+        if os.name == "posix":
+            try:
+                mode = tf.stat().st_mode & 0o777
+                if mode & 0o077:
+                    _log(
+                        f"WARNING: token file {tf} has permissive permissions ({oct(mode)}); "
+                        f"restrict with `chmod 600 {tf}`"
+                    )
+            except OSError:
+                pass
+        return tf.read_text(encoding="utf-8").strip()
     return env_get("WORKER_TOKEN", "").strip()

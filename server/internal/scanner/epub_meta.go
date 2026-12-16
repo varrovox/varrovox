@@ -376,8 +376,8 @@ func EnrichFromCalibreOPF(rootPath, bookDir string, meta *EPUBMeta) {
 	if ok, _ := fsutil.IsPathInsideDir(rootPath, opfPath); !ok {
 		return
 	}
-	raw, err := os.ReadFile(opfPath)
-	if err != nil || len(raw) == 0 || len(raw) > 4<<20 {
+	raw, err := fsutil.ReadFileBounded(opfPath, 4<<20)
+	if err != nil || len(raw) == 0 {
 		return
 	}
 	cal, err := parseOPFBytes(raw, "")
@@ -464,7 +464,7 @@ func cacheCoverImage(cacheDir, rootPath, fingerprint, sidecarFile string, loadFa
 
 	var imgBytes []byte
 	if sidecarFile != "" {
-		if b, err := os.ReadFile(sidecarFile); err == nil && len(b) > 0 && len(b) <= 16<<20 {
+		if b, err := fsutil.ReadFileBounded(sidecarFile, 16<<20); err == nil && len(b) > 0 {
 			imgBytes = b
 		}
 	}

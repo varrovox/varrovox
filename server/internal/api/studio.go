@@ -479,9 +479,16 @@ func (s *Server) handleStartRender(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("only admins can queue bulk book renders"))
 		return
 	}
+	if !user.IsAdmin && !s.requireExtractedEPUB(w, slug) {
+		return
+	}
 	maxChapter := 0
 	if row, _ := s.DB.GetBook(slug); row != nil && row.ChapterCount > 0 {
 		maxChapter = row.ChapterCount
+	}
+	if !user.IsAdmin && maxChapter == 0 {
+		writeErr(w, http.StatusConflict, fmt.Errorf("book has no extracted chapters ready to render yet"))
+		return
 	}
 	for _, idx := range req.Only {
 		if idx <= 0 || (maxChapter > 0 && idx > maxChapter) {

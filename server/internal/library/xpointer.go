@@ -1279,6 +1279,9 @@ func (s *Service) KoSyncXPointerToProgress(slug, xpointer string) (chapterFile, 
 	if dirErr == nil {
 		if cfg, err := ReadBookToml(filepath.Join(dir, "book.toml")); err == nil {
 			for _, ch := range cfg.Chapters {
+				if fsutil.ValidateSlug(ch.File) != nil {
+					continue
+				}
 				raw, err := os.ReadFile(filepath.Join(dir, "script", ch.File))
 				if err == nil && scriptContainsSentenceID(raw, sentenceID) {
 					return ch.File, sentenceID, 0, true

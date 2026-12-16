@@ -39,6 +39,29 @@ func IsSafeSubpath(root, rel string) bool {
 	return strings.HasPrefix(absTarget, absRoot+string(filepath.Separator))
 }
 
+// ReadFileBounded reads up to maxBytes from path, failing without buffering an oversized file into memory.
+func ReadFileBounded(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("invalid maxBytes %d", maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d byte limit", filepath.Base(path), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d byte limit", filepath.Base(path), maxBytes)
+	}
+	return data, nil
+}
+
 // SafePublishName mirrors varrovox/package.py's safe_name() so Go and Python compute
 // identical, traversal-safe directory and file names.
 func SafePublishName(s string) string {

@@ -13,6 +13,7 @@ import posixpath
 import re
 import shutil
 import tempfile
+import threading
 import tomllib
 import zipfile
 from collections import Counter
@@ -58,6 +59,7 @@ _SAFE_COVER_FORMAT_EXT = {
     "GIF": ".gif",
 }
 MAX_COVER_BYTES = 32 * 1024 * 1024
+_PIL_PIXEL_LIMIT_LOCK = threading.Lock()
 
 
 def _validate_raster_cover(raw: bytes) -> str | None:
@@ -67,18 +69,19 @@ def _validate_raster_cover(raw: bytes) -> str | None:
     try:
         from PIL import Image
 
-        prev_max = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = 40_000_000
-        try:
-            with Image.open(io.BytesIO(raw)) as img:
-                fmt = (img.format or "").upper()
-                ext = _SAFE_COVER_FORMAT_EXT.get(fmt)
-                if not ext:
-                    return None
-                img.verify()
-                return ext
-        finally:
-            Image.MAX_IMAGE_PIXELS = prev_max
+        with _PIL_PIXEL_LIMIT_LOCK:
+            prev_max = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = 40_000_000
+            try:
+                with Image.open(io.BytesIO(raw)) as img:
+                    fmt = (img.format or "").upper()
+                    ext = _SAFE_COVER_FORMAT_EXT.get(fmt)
+                    if not ext:
+                        return None
+                    img.verify()
+                    return ext
+            finally:
+                Image.MAX_IMAGE_PIXELS = prev_max
     except Exception:
         return None
 SKIP_TOC = re.compile(

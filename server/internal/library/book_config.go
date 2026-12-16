@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -275,7 +276,11 @@ func (s *Service) UpdateBookConfig(slug string, patch BookConfigPatch) (*BookDet
 		cur.Tags = textnorm.NormalizeTags(*patch.Tags)
 	}
 	if patch.Pauses != nil && *patch.Pauses != (PauseConfig{}) {
-		cur.Pauses = *patch.Pauses
+		p, err := sanitizePauseConfig(*patch.Pauses)
+		if err != nil {
+			return nil, err
+		}
+		cur.Pauses = p
 	}
 	if patch.Chapters != nil && len(*patch.Chapters) > 0 {
 		for _, ch := range *patch.Chapters {
@@ -513,4 +518,35 @@ func (s *Service) ClearExternalAlignmentOnDisk(slug string) error {
 		}
 	}
 	return nil
+}
+
+const maxPauseSeconds = 30.0
+
+func sanitizePauseConfig(p PauseConfig) (PauseConfig, error) {
+	check := func(name string, v float64) (float64, error) {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxPauseSeconds {
+			return 0, fmt.Errorf("invalid %s pause %.2f (must be between 0 and %.0f seconds)", name, v, maxPauseSeconds)
+		}
+		return v, nil
+	}
+	var err error
+	if p.Heading, err = check("heading", p.Heading); err != nil {
+		return PauseConfig{}, err
+	}
+	if p.Subheading, err = check("subheading", p.Subheading); err != nil {
+		return PauseConfig{}, err
+	}
+	if p.Paragraph, err = check("paragraph", p.Paragraph); err != nil {
+		return PauseConfig{}, err
+	}
+	if p.Section, err = check("section", p.Section); err != nil {
+		return PauseConfig{}, err
+	}
+	if p.ChapterStart, err = check("chapter_start", p.ChapterStart); err != nil {
+		return PauseConfig{}, err
+	}
+	if p.ChapterEnd, err = check("chapter_end", p.ChapterEnd); err != nil {
+		return PauseConfig{}, err
+	}
+	return p, nil
 }
