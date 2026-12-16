@@ -13,6 +13,7 @@ const PRECACHE_URLS = /*__VARROVOX_PRECACHE_URLS__*/ [];
 function expectedContentTypeForPath(pathname) {
   const lower = (pathname || '').toLowerCase();
   if (lower === '/' || lower === '/index.html') return 'text/html';
+  if (lower === '/legal/license' || lower === '/legal/notices') return 'text/plain';
   if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'javascript';
   if (lower.endsWith('.css')) return 'text/css';
   if (lower.endsWith('.svg')) return 'image/svg';
@@ -140,9 +141,35 @@ self.addEventListener('fetch', (event) => {
     url.pathname.startsWith('/opds') ||
     url.pathname.startsWith('/kosync') ||
     url.pathname.startsWith('/kobo') ||
-    url.pathname.startsWith('/legal/') ||
     url.pathname === '/sw.js'
   ) {
+    return;
+  }
+
+  // Offline-capable public legal documents (/legal/license, /legal/notices):
+  // network-first with strict text/plain check so auth redirects can never poison the cache.
+  if (url.pathname === '/legal/license' || url.pathname === '/legal/notices') {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        try {
+          const res = await fetch(req);
+          if (isSafeSameOriginResponse(res, 'text/plain', url.pathname)) {
+            cache.put(req, res.clone()).catch(() => {});
+          }
+          return res;
+        } catch {
+          const fallback = await cache.match(req);
+          if (fallback && isSafeSameOriginResponse(fallback, 'text/plain', url.pathname)) {
+            return fallback;
+          }
+          throw new Error('Offline and legal notice not cached');
+        }
+      })()
+    );
+    return;
+  }
+  if (url.pathname.startsWith('/legal/')) {
     return;
   }
 

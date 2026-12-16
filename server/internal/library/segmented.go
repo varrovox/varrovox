@@ -151,17 +151,19 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 		return "", fmt.Errorf("epub exceeds maximum entry count (%d > %d)", len(srcZip.File), maxSegmentedEntries)
 	}
 	var totalWritten int64
+	seenNames := map[string]bool{"mimetype": true}
 
 	for _, f := range srcZip.File {
 		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") {
 			continue
 		}
 		normName := path.Clean(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/"))
-		if normName == "." || normName == ".." || strings.HasPrefix(normName, "../") {
+		if normName == "." || normName == ".." || strings.HasPrefix(normName, "../") || seenNames[normName] {
 			continue
 		}
+		seenNames[normName] = true
 		hdr := &zip.FileHeader{
-			Name:   f.Name,
+			Name:   normName,
 			Method: zip.Deflate,
 		}
 		if f.Method == zip.Store {

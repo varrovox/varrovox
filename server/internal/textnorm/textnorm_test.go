@@ -40,3 +40,17 @@ func TestAuthorAndSeriesNormalization(t *testing.T) {
 		t.Fatalf("unexpected collective sort name: %q", sn)
 	}
 }
+
+func TestStripSeriesPrefixUnicodeCaseFoldingNoPanic(t *testing.T) {
+	// 'Ⱥ' (U+023A, 2 UTF-8 bytes) lowercases in Go to 'ⱥ' (U+2C65, 3 UTF-8 bytes),
+	// so len(s) > len(t) when comparing "ȺȺ" (4 bytes) against "ⱥⱥ" (6 bytes).
+	if got := textnorm.StripSeriesPrefixFromTitle("ȺȺ", "ⱥⱥ"); got != "ȺȺ" {
+		t.Fatalf("expected unchanged title on full match, got %q", got)
+	}
+	if got := textnorm.StripSeriesPrefixFromTitle("ȺȺ: Dawn", "ⱥⱥ"); got != "Dawn" {
+		t.Fatalf("expected stripped title 'Dawn', got %q", got)
+	}
+	if got := textnorm.StripSeriesPrefixFromTitle("ȺȺ Book 1 - Dawn", "ⱥⱥ"); got != "Dawn" {
+		t.Fatalf("expected stripped title 'Dawn', got %q", got)
+	}
+}

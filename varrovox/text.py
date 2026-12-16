@@ -69,7 +69,8 @@ class ScriptBlock:
 def _resolve_dialect_field(val, lang: str, file_lang: str | None) -> tuple[str | None, bool]:
     """Return `(resolved_value, mismatch)` for a string or `{a=..., b=...}` table field."""
     if isinstance(val, dict):
-        return val.get(lang), False
+        chosen = val.get(lang)
+        return (chosen if isinstance(chosen, str) else None), False
     if isinstance(val, str):
         mismatch = bool(file_lang and file_lang != lang)
         return val, mismatch
@@ -133,12 +134,15 @@ class Lexicon:
                     file=sys.stderr,
                 )
 
-        effective_say = raw_say if raw_say is not None else (raw_respell if not resolved_ph else None)
+        say_str = raw_say if isinstance(raw_say, str) else None
+        respell_str = raw_respell if isinstance(raw_respell, str) else None
+        example_str = v.get("example") if isinstance(v.get("example"), str) else None
+        effective_say = say_str if say_str is not None else (respell_str if not resolved_ph else None)
         entry = Entry(
             word=word,
             ph=resolved_ph,
             say=effective_say,
-            example=v.get("example"),
+            example=example_str,
             case=bool(v.get("case", False)),
         )
         norm_key = self.key(word)
@@ -161,7 +165,7 @@ class Lexicon:
     def _pattern(words, flags):
         if not words:
             return None
-        alts = "|".join(re.escape(w).replace("'", "['’]").replace("’", "['’]") for w in words)
+        alts = "|".join(re.sub(r"['’]", "['’]", re.escape(w)) for w in words)
         return re.compile(rf"(?<![\w'’])({alts})(['’]s(?![\w'’])|['’](?![\w'’])|(?![\w'’]))", flags)
 
     key = staticmethod(normalize_lexicon_key)

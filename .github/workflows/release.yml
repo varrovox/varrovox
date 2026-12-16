@@ -4,18 +4,90 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0; defaults to current ref)"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify Release (Web, Go, Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Install ffmpeg and espeak-ng
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Check and test web frontend
+        run: |
+          npm --prefix web ci
+          npm --prefix web run check
+          npm --prefix web test
+          npm --prefix web run build
+      - name: Vet and test Go server with race detector
+        working-directory: server
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: Test offline Python pipeline
+        run: |
+          uv venv .venv --python 3.12
+          TORCH_VER=$(uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header | sed -n 's/^torch==\([^ ;]*\).*/\1/p' | head -n 1)
+          test -n "${TORCH_VER}"
+          uv pip install --python .venv/bin/python --no-deps --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VER}"
+          uv export --frozen --no-dev --no-hashes --no-emit-project --no-annotate --no-header \
+            | grep -vE '^(torch|triton|nvidia-|cuda-)' > /tmp/release-requirements.txt
+          uv pip install --python .venv/bin/python --no-deps -r /tmp/release-requirements.txt
+          rm -f /tmp/release-requirements.txt
+          uv pip install --python .venv/bin/python --no-deps -e .
+          .venv/bin/python -m unittest \
+            tests.test_worker \
+            tests.test_agent \
+            tests.test_roman \
+            tests.test_prep \
+            tests.test_align \
+            tests.test_zero_copy_align \
+            tests.test_convert \
+            tests.test_external_extract \
+            tests.test_m4b_publish \
+            tests.test_pipeline_hardening \
+            tests.test_milestone1.TestPhonemesAndLexicon \
+            tests.test_milestone1.TestSegmentation \
+            tests.test_milestone1.TestScriptParsingAndLegacyCompat \
+            tests.test_milestone1.TestUntrustedEpubPaths -v
+
   binaries:
     name: Build & Publish Binaries
+    needs: verify
+    if: startsWith(inputs.tag || github.ref_name, 'v')
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
@@ -29,11 +101,11 @@ jobs:
       - name: Cross-compile varrovox-server and vv
         run: |
           mkdir -p release-dist
-          LDFLAGS="-s -w -X github.com/varrovox/varrovox/server/internal/version.Version=${GITHUB_REF_NAME}"
+          LDFLAGS="-s -w -X github.com/varrovox/varrovox/server/internal/version.Version=${RELEASE_TAG}"
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
-            pkg="varrovox-${GITHUB_REF_NAME}-${GOOS}-${GOARCH}"
+            pkg="varrovox-${RELEASE_TAG}-${GOOS}-${GOARCH}"
             stage="release-dist/${pkg}"
             mkdir -p "${stage}"
             (cd server && CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="${LDFLAGS}" -o "../${stage}/varrovox-server" ./cmd/varrovox-server)
@@ -47,7 +119,7 @@ jobs:
             tar -czf "release-dist/${pkg}.tar.gz" -C release-dist "${pkg}"
             rm -rf "${stage}"
           done
-          win_pkg="vv-${GITHUB_REF_NAME}-windows-amd64"
+          win_pkg="vv-${RELEASE_TAG}-windows-amd64"
           win_stage="release-dist/${win_pkg}"
           mkdir -p "${win_stage}"
           (cd server && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o "../${win_stage}/vv.exe" ./cmd/vv)
@@ -57,16 +129,22 @@ jobs:
           (cd release-dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           files: release-dist/*
 
   docker:
     name: Build & Publish Container (${{ matrix.name }})
+    needs: verify
+    if: startsWith(inputs.tag || github.ref_name, 'v')
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     permissions:
       contents: read
       packages: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -74,22 +152,25 @@ jobs:
           - name: local-worker
             target: local-worker
             platforms: linux/amd64,linux/arm64
-            flavor: latest=auto
+            flavor: latest=false
             description: "Varrovox self-hosted EPUB & synced audiobook library (Go server + local Kokoro Python worker)"
             tags: |
-              type=semver,pattern={{version}}
-              type=semver,pattern={{major}}.{{minor}}
+              type=semver,pattern={{version}},value=${{ inputs.tag || github.ref_name }}
+              type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag || github.ref_name }}
+              type=raw,value=latest,enable=${{ !contains(inputs.tag || github.ref_name, '-') }}
           - name: server-only
             target: server-only
             platforms: linux/amd64,linux/arm64
             flavor: latest=false
             description: "Varrovox lean Go-only server + ffmpeg (no local Python worker)"
             tags: |
-              type=semver,pattern={{version}},suffix=-lean
-              type=semver,pattern={{major}}.{{minor}},suffix=-lean
-              type=raw,value=lean,enable=${{ !contains(github.ref_name, '-') }}
+              type=semver,pattern={{version}},suffix=-lean,value=${{ inputs.tag || github.ref_name }}
+              type=semver,pattern={{major}}.{{minor}},suffix=-lean,value=${{ inputs.tag || github.ref_name }}
+              type=raw,value=lean,enable=${{ !contains(inputs.tag || github.ref_name, '-') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: contains(matrix.platforms, 'arm64')
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -115,8 +196,10 @@ jobs:
           target: ${{ matrix.target }}
           platforms: ${{ matrix.platforms }}
           push: true
+          sbom: true
+          provenance: mode=max
           build-args: |
-            VARROVOX_VERSION=${{ github.ref_name }}
+            VARROVOX_VERSION=${{ env.RELEASE_TAG }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.target }}

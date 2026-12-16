@@ -144,7 +144,7 @@
 
             <div class="reader-transport">
               <div class="scrubber-wrap">
-                <span class="narrator-mark" aria-hidden="true" title="Narrator position">
+                <span class="narrator-mark" aria-hidden="true">
                   <svg class="icon icon-md" viewBox="0 0 24 24">
                     <path d="M6 10v4" />
                     <path d="M12 5v14" />
@@ -506,7 +506,7 @@
 
           <div class="code-panel" id="panel-docker" role="tabpanel" aria-labelledby="tab-docker">
             <p class="code-note">
-              Clone the repo and start the all-in-one container, or run
+              Clone the repo, start the all-in-one container, and open <code>http://localhost:8080</code>—or run
               <code>docker compose --profile lean up --build varrovox-lean</code> for the Go-only server without the
               local Python worker.
             </p>
@@ -523,8 +523,7 @@
               </div>
               <pre class="code-pre"><code id="code-docker">git clone https://github.com/varrovox/varrovox.git
 cd varrovox
-docker compose up --build
-# Open http://localhost:8080</code></pre>
+docker compose up --build</code></pre>
             </div>
           </div>
 
@@ -561,8 +560,10 @@ docker compose up --build
           <div class="code-panel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent" hidden>
             <p class="code-note">
               Set <code>VARROVOX_WORKER_TOKEN</code> on your always-on server (and expose port 8080 on your LAN/Tailscale
-              IP or HTTPS reverse proxy), then run the agent on a Mac or GPU machine with Python 3.12 (<code>uv</code>),
-              <code>ffmpeg</code>, and <code>espeak-ng</code> installed (<code>--ac-only</code> pauses on battery).
+              IP or HTTPS reverse proxy), then set up Python 3.12 (<code>uv</code>), <code>ffmpeg</code>, and
+              <code>espeak-ng</code> on a Mac or GPU machine. On Apple Silicon, add
+              <code>uv pip install mlx mlx-audio</code> for ~65&times; RT Metal synthesis (<code>--ac-only</code> pauses
+              on battery on macOS).
             </p>
             <div class="code-shell">
               <div class="code-bar">
@@ -575,7 +576,11 @@ docker compose up --build
                   <span>Copy</span>
                 </button>
               </div>
-              <pre class="code-pre"><code id="code-agent">export VARROVOX_WORKER_TOKEN="your-shared-secret"
+              <pre class="code-pre"><code id="code-agent">git clone https://github.com/varrovox/varrovox.git
+cd varrovox
+uv sync
+uv run python -m spacy download en_core_web_sm
+export VARROVOX_WORKER_TOKEN="your-shared-secret"
 uv run varrovox agent \
   --url http://your-server:8080 \
   --ac-only</code></pre>

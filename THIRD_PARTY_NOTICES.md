@@ -54,7 +54,7 @@ The compiled Svelte SPA embedded in `varrovox-server` bundles the following libr
 - **`cryptography`** *(via `pdfminer.six`)* — Apache-2.0 OR BSD-3-Clause
 - **`standard-imghdr`, `typing-extensions`** — PSF-2.0
 - **`uv`** *(in `local-worker` container)* — Apache-2.0 OR MIT
-- **`setuptools`** — MIT; includes `setuptools.schema.json` and `distutils.schema.json` from **`validate-pyproject`** (`https://github.com/abravalheri/validate-pyproject`) under **MPL-2.0**.
+- **`setuptools`** — MIT; includes `setuptools.schema.json` and `distutils.schema.json` from **`validate-pyproject`** (`https://github.com/abravalheri/validate-pyproject`) under **MPL-2.0**, and **`fastjsonschema`** (Copyright (c) 2018 Michal Horejsek) under **BSD-3-Clause**.
 - **`Pillow`** — MIT-CMU
 - **`pypdfium2`** — Apache-2.0 / BSD-3-Clause (bundles prebuilt **PDFium** native libraries under BSD-3-Clause, Apache-2.0, MIT, IJG, FreeType, OpenJPEG, LCMS2, zlib, libpng, and libtiff; documentation CC-BY-4.0).
 - **`soundfile`** — BSD-3-Clause (bundles **`libsndfile`** LGPL-2.1-or-later, **`libmp3lame`** LGPL-2.0-or-later, **`libmpg123`** LGPL-2.1-or-later, and **`libFLAC` / `libogg` / `libvorbis` / `libopus`** BSD-3-Clause).
@@ -73,7 +73,9 @@ The compiled Svelte SPA embedded in `varrovox-server` bundles the following libr
 
 Published GHCR container images (`ghcr.io/varrovox/varrovox:latest` and `:lean`) distribute unmodified upstream Debian, Alpine, and PyPI binaries covered by GPL, LGPL, or MPL licenses (including `ffmpeg`, `busybox`, `espeak-ng`, `espeakng-loader`/`libespeak-ng`, `phonemizer-fork`, `mobi`, `num2words`, `soundfile`/`libsndfile`/`libmp3lame`/`libmpg123`, `setuptools`/`validate-pyproject`, `certifi`, and `tqdm`). Complete Corresponding Source for Varrovox (`GPLv3 §6(d) / AGPLv3 §6(d)`) is available at `https://github.com/varrovox/varrovox`. Upstream source packages for exact pinned Python versions in `uv.lock` and OS packages in `Dockerfile` are available from PyPI (`https://pypi.org`), Debian Snapshot (`https://snapshot.debian.org`), Alpine Linux (`https://git.alpinelinux.org/aports`), and the upstream repositories listed above.
 
-**Written offer (`GPLv2 §3(b) / LGPLv2.1 §6(b)`):** For at least three (3) years from the date you receive any published Varrovox release container image, Varrovox will provide a complete machine-readable copy of the corresponding source code for any GPL/LGPL/MPL binary shipped in that image, for no more than the cost of physically performing source distribution (or at no charge via digital transfer), upon request via an issue at `https://github.com/varrovox/varrovox/issues`.
+**Written offer (`GPLv2 §3(b) / LGPLv2.1 §6(b)`):** For at least three (3) years from the date you receive any published Varrovox release container image, Varrovox will provide a complete machine-readable copy of the corresponding source code for any GPL/LGPL/MPL binary shipped in that image, for no more than the cost of physically performing source distribution (or at no charge via digital transfer), upon request via the **License / Corresponding Source Request** issue template at `https://github.com/varrovox/varrovox/issues/new/choose`.
+
+Full upstream license texts and `NOTICE` files for Python and OS packages shipped inside the published Docker images are also retained in-image under `/app/.venv/lib/python3.12/site-packages/*.dist-info/` and `/usr/share/doc/`, alongside SPDX SBOM attestations attached to each GHCR release image.
 
 ---
 

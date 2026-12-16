@@ -51,7 +51,7 @@ func (s *Server) handleDiscoverSearch(w http.ResponseWriter, r *http.Request) {
 	visible, _ := s.visibleBooksForUser(user)
 	res, err := s.Discover.SearchWithSource(r.Context(), q, source, visible, user.ID, user.IsAdmin)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "search failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -93,7 +93,7 @@ func (s *Server) handleDiscoverDetail(w http.ResponseWriter, r *http.Request) {
 	visible, _ := s.visibleBooksForUser(user)
 	preview, err := s.Discover.Detail(r.Context(), dq, visible, user.ID, user.IsAdmin)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeSafeErr(w, http.StatusBadRequest, user, err, "failed to load book details")
 		return
 	}
 	writeJSON(w, http.StatusOK, preview)
@@ -271,7 +271,7 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
 	rows, err := s.DB.ListBookRequests(user.ID, user.IsAdmin)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to load book requests")
 		return
 	}
 	out := make([]bookRequestDTO, 0, len(rows))
@@ -352,7 +352,7 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusTooManyRequests, err)
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to create book request")
 		return
 	}
 	s.Hub.Publish("requests_updated", map[string]any{
@@ -427,7 +427,7 @@ func (s *Server) handleDeleteRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	deleted, err := s.DB.DeleteBookRequest(id, user.ID, user.IsAdmin)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to delete book request")
 		return
 	}
 	if !deleted {

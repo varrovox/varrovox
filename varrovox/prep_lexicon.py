@@ -90,7 +90,10 @@ def _http_get_text(url: str, *, headers: dict[str, str] | None = None, timeout: 
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https":
         raise ValueError(f"Refusing non-HTTPS URL: {url!r}")
-    req = urllib.request.Request(url, headers=headers or {})
+    req_headers = dict(headers or {})
+    if not any(k.lower() == "user-agent" for k in req_headers):
+        req_headers["User-Agent"] = _WIKI_USER_AGENT
+    req = urllib.request.Request(url, headers=req_headers)
     with _HTTPS_OPENER.open(req, timeout=timeout) as resp:
         raw = resp.read(MAX_HTTP_TEXT_BYTES + 1)
         if len(raw) > MAX_HTTP_TEXT_BYTES:

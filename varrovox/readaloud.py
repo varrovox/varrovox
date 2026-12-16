@@ -444,6 +444,8 @@ def _upgrade_opf_for_overlays(
 
     metadata = opf_root.find("opf:metadata", ns)
     manifest = opf_root.find("opf:manifest", ns)
+    if metadata is None or manifest is None:
+        raise ValueError("OPF package is missing <metadata> or <manifest>")
 
     # EPUB 3 requires a single UTC `dcterms:modified` timestamp
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -465,13 +467,16 @@ def _upgrade_opf_for_overlays(
     nav_orig_hrefs: set[str] = set()
     stale_overlay_hrefs: set[str] = set()
     manifest_media_types: dict[str, str] = {}
+    from .xmlutil import inside_container
+
     for item in list(manifest.findall("opf:item", ns)):
         iid = item.get("id", "")
         item_href = posixpath.normpath(posixpath.join(opf_base, urllib.parse.unquote(item.get("href", ""))))
-        media_type = (item.get("media-type") or "").strip().lower()
+        media_type = (item.get("media-type") or "").split(";", 1)[0].strip().lower()
         lower_href = item_href.lower()
         if (
-            lower_href.endswith((".js", ".mjs", ".cjs", ".svgz"))
+            not inside_container(item_href)
+            or lower_href.endswith((".js", ".mjs", ".cjs", ".svgz"))
             or media_type in ("application/javascript", "text/javascript", "application/ecmascript", "text/ecmascript")
         ):
             stale_overlay_hrefs.add(item_href)
@@ -485,6 +490,7 @@ def _upgrade_opf_for_overlays(
             continue
         manifest_media_types[item_href] = media_type
         props = set(item.get("properties", "").split())
+        props.discard("scripted")
         if "nav" in props:
             has_nav = True
             nav_orig_hrefs.add(item_href)
@@ -499,6 +505,8 @@ def _upgrade_opf_for_overlays(
             del item.attrib["media-overlay"]
         if props:
             item.set("properties", " ".join(sorted(props)))
+        else:
+            item.attrib.pop("properties", None)
 
     # Never overwrite an existing EPUB3 nav document unless it explicitly has a media overlay
     for nh in nav_orig_hrefs:
@@ -580,7 +588,7 @@ def _write_readaloud_archive(
     if nav_zip_path:
         skip_from_orig.add(nav_zip_path)
 
-    from .segment import sanitize_css_bytes, sanitize_svg
+    from .segment import _sanitize_xml_tree, sanitize_css_bytes, sanitize_svg
     from .xmlutil import MAX_ZIP_ENTRIES, inside_container
 
     skip_from_orig = {posixpath.normpath(p) for p in skip_from_orig}
@@ -605,7 +613,7 @@ def _write_readaloud_archive(
                     continue
                 seen_names.add(norm)
                 lower_name = norm.lower()
-                mtype = (manifest_media_types or {}).get(norm, "")
+                mtype = (manifest_media_types or {}).get(norm, "").split(";", 1)[0].strip().lower()
                 # Drop active script files and compressed SVGs rather than copying them into Readaloud exports.
                 if (
                     lower_name.endswith((".js", ".mjs", ".cjs", ".svgz"))
@@ -628,6 +636,15 @@ def _write_readaloud_archive(
                         continue
                 elif lower_name.endswith(".css") or mtype == "text/css":
                     data = sanitize_css_bytes(data)
+                elif lower_name.endswith(".xml") or mtype in ("application/xml", "text/xml"):
+                    try:
+                        xml_root = etree.fromstring(data, parser=safe_xml_parser())
+                        if not lower_name.startswith("meta-inf/"):
+                            _sanitize_xml_tree(xml_root, allow_external_links=False)
+                        data = etree.tostring(xml_root, xml_declaration=True, encoding="utf-8")
+                    except (ValueError, etree.LxmlError):
+                        # Fail closed on malformed/active XML outside standard metadata.
+                        continue
                 comp = zipfile.ZIP_STORED if info.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
                 dst_zip.writestr(norm, data, compress_type=comp)
 

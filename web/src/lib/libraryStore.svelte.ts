@@ -226,7 +226,27 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     }
   }
 
+  function handleAuthExpired(e: any, silent = false) {
+    authExpired = true;
+    disconnectSSE();
+    void offline.detachSession();
+    books = [];
+    jobs = [];
+    meta = null;
+    seriesList = [];
+    collectionsList = [];
+    authorsList = [];
+    pendingRequests = 0;
+    pendingMatches = 0;
+    evictAllDetailCache();
+    covers.invalidate();
+    if (!silent) {
+      opts.onNotify(e?.message || 'Sign-in required', true);
+    }
+  }
+
   async function loadOfflineFallback() {
+    if (authExpired) return;
     if (!meta) {
       const cachedMeta = await offline.getCachedServerMeta();
       if (cachedMeta) {
@@ -238,7 +258,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   async function refreshOrganization() {
-    if (offline.isOffline) return;
+    if (offline.isOffline || authExpired) return;
     const [sr, cr, ar] = await Promise.all([
       api.listSeries().catch(() => null),
       api.listCollections().catch(() => null),
@@ -250,15 +270,21 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   async function refreshBooks() {
+    if (authExpired) return;
     await offline.init();
     if (!offline.isOffline) {
       try {
         const res = await api.listBooks();
+        authExpired = false;
         offline.setServerReachable(true);
         books = res.books;
         refreshOrganization().catch(() => {});
         return;
       } catch (e: any) {
+        if (isAuthExpired(e)) {
+          handleAuthExpired(e, false);
+          return;
+        }
         if (!isNetworkError(e)) {
           opts.onNotify(e.message || 'Failed to load books', true);
           return;
@@ -327,22 +353,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       }
     } catch (e: any) {
       if (isAuthExpired(e)) {
-        authExpired = true;
-        disconnectSSE();
-        offline.clearLastUserHint();
-        books = [];
-        jobs = [];
-        meta = null;
-        seriesList = [];
-        collectionsList = [];
-        authorsList = [];
-        pendingRequests = 0;
-        pendingMatches = 0;
-        evictAllDetailCache();
-        covers.invalidate();
-        if (!silentOffline) {
-          opts.onNotify(e.message || 'Sign-in required', true);
-        }
+        handleAuthExpired(e, silentOffline);
         return;
       }
       if (isNetworkError(e)) {
@@ -601,7 +612,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       }
     };
     const onVisibility = () => {
-      if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+      if (document.visibilityState !== 'visible' || !navigator.onLine || authExpired) return;
       if (!es || es.readyState === EventSource.CLOSED) {
         connectSSE();
       }

@@ -15,12 +15,13 @@ import (
 const defaultEnrichRateDelay = 350 * time.Millisecond
 
 type EnrichMetadataResult struct {
-	Processed   int `json:"processed"`
-	Matched     int `json:"matched"`
-	Updated     int `json:"updated"`
-	CoversAdded int `json:"covers_added"`
-	Skipped     int `json:"skipped"`
-	NotFound    int `json:"not_found"`
+	Processed    int      `json:"processed"`
+	Matched      int      `json:"matched"`
+	Updated      int      `json:"updated"`
+	CoversAdded  int      `json:"covers_added"`
+	Skipped      int      `json:"skipped"`
+	NotFound     int      `json:"not_found"`
+	UpdatedSlugs []string `json:"-"`
 }
 
 func extractParamStrings(v any) []string {
@@ -311,6 +312,12 @@ func (s *Service) EnrichMetadataJob(
 
 		if bookChanged {
 			res.Updated++
+			res.UpdatedSlugs = append(res.UpdatedSlugs, b.Slug)
+			if s.DB != nil && lib != nil {
+				if pub, _ := s.DB.GetPublishedExport(b.Slug, "m4b"); pub != nil && lib.IsPathInsidePublishDir(pub.DestPath) {
+					_ = s.DB.MarkPublishedExportStale(b.Slug, "m4b", true)
+				}
+			}
 			dirtySinceBroadcast++
 			if dirtySinceBroadcast >= 5 {
 				broadcastDirty()

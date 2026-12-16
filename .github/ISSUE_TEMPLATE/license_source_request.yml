@@ -1,0 +1,25 @@
+name: License / Corresponding Source Request
+description: Request corresponding source code under the GPLv2/LGPLv2.1 written offer or ask a licensing question
+labels: ["licensing"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Use this template to request corresponding source code under the written offer in
+        [THIRD_PARTY_NOTICES.md](https://github.com/varrovox/varrovox/blob/main/THIRD_PARTY_NOTICES.md)
+        or to report a third-party license/attribution omission.
+  - type: input
+    id: image_or_release
+    attributes:
+      label: Container image tag / digest or release version
+      description: Exact GHCR image tag/digest (e.g. `ghcr.io/varrovox/varrovox:v0.1.0` or `sha256:...`) or release archive.
+      placeholder: "ghcr.io/varrovox/varrovox:v0.1.0 (sha256:...)"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Package(s) or details requested
+      description: Name the specific GPL/LGPL/MPL component(s) or describe the licensing/attribution question.
+    validations:
+      required: true

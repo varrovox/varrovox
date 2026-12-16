@@ -167,12 +167,12 @@ def package(
                 else (publish_output_dir(book, "m4b") / f"{safe_name(m['title'])}.m4b")
             )
             created_dirs = _mkdir_tracking(out.parent)
-            fd_raw, tmp_raw_name = tempfile.mkstemp(prefix=".varrovox-raw-", suffix=".tmp.m4b", dir=str(out.parent))
+            fd_raw, tmp_raw_name = tempfile.mkstemp(prefix=".varrovox-raw-", suffix=".tmp.m4b", dir=str(out.parent.resolve()))
             os.close(fd_raw)
-            tmp_raw = Path(tmp_raw_name)
-            fd_out, tmp_out_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.m4b", dir=str(out.parent))
+            tmp_raw = Path(tmp_raw_name).resolve()
+            fd_out, tmp_out_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.m4b", dir=str(out.parent.resolve()))
             os.close(fd_out)
-            tmp_out = Path(tmp_out_name)
+            tmp_out = Path(tmp_out_name).resolve()
             try:
                 m4b_sources = list(audio_sources)
                 all_wav = all(p.suffix.lower() == ".wav" for p in m4b_sources)
@@ -273,9 +273,9 @@ def package(
             mp3_dir.mkdir(parents=True, exist_ok=True)
             for i, (ch, src) in enumerate(zip(active_chapters, audio_sources), 1):
                 name = mp3_dir / f"{i:02d} - {safe_name(ch['title'])}.mp3"
-                fd_mp3, tmp_mp3_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.mp3", dir=str(mp3_dir))
+                fd_mp3, tmp_mp3_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.mp3", dir=str(mp3_dir.resolve()))
                 os.close(fd_mp3)
-                tmp_mp3 = Path(tmp_mp3_name)
+                tmp_mp3 = Path(tmp_mp3_name).resolve()
                 cmd = ["ffmpeg", "-y", "-hide_banner", "-protocol_whitelist", "file", "-i", str(src.resolve())]
                 if cover:
                     cmd += [

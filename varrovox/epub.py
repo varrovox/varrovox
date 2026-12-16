@@ -325,9 +325,18 @@ def display_title(toc_title: str) -> str:
     return title_case(toc_title)
 
 
+def _safe_md_comment(text: str) -> str:
+    """Make untrusted text safe inside a single-line HTML comment in script markdown."""
+    cleaned = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "—")
+    return cleaned.rstrip("-")
+
+
 def chapter_markdown(blocks: list[BlockResult], source_files: list[str]) -> str:
     """Format segmented blocks into ID-tagged chapter markdown (`# [pXXX-sYYYY] ...`)."""
-    chunks: list[str] = [f"<!-- source: {', '.join(source_files)} -->"]
+    safe_sources = ", ".join(_safe_md_comment(f) for f in source_files)
+    chunks: list[str] = [f"<!-- source: {safe_sources} -->"]
 
     # Collect leading heading blocks (and optional immediate byline) without merging separate DOM IDs
     lead_lines: list[str] = []
@@ -358,7 +367,7 @@ def chapter_markdown(blocks: list[BlockResult], source_files: list[str]) -> str:
             pending_break = True
             continue
         if b.kind == "image":
-            chunks.append(f"<!-- image: {b.image_alt} -->")
+            chunks.append(f"<!-- image: {_safe_md_comment(b.image_alt)} -->")
             after_image = True
             continue
         if pending_break and chunks[-1] != "---" and not chunks[-1].startswith("#"):
@@ -852,30 +861,48 @@ def _extract_open(
             existing_meta = {}
         existing_raw = toml_path.read_text(encoding="utf-8").rstrip()
         need_chapters = not existing_meta.get("chapters") and bool(chapters)
-        prepend_lines: list[str] = []
+        top_updates: list[tuple[str, str]] = []
         if not copy_epub and not existing_meta.get("source_epub"):
-            prepend_lines.append(f"source_epub = {toml_str(str(epub_path.resolve()))}")
+            top_updates.append(("source_epub", toml_str(str(epub_path.resolve()))))
         if source_format and source_format != "epub" and not existing_meta.get("source_format"):
-            prepend_lines.append(f"source_format = {toml_str(sanitize_toml_ctrl(source_format))}")
+            top_updates.append(("source_format", toml_str(sanitize_toml_ctrl(source_format))))
         if conversion_warnings and not existing_meta.get("conversion_warnings"):
             warns_toml = "[" + ", ".join(toml_str(sanitize_toml_ctrl(w)) for w in conversion_warnings) + "]"
-            prepend_lines.append(f"conversion_warnings = {warns_toml}")
+            top_updates.append(("conversion_warnings", warns_toml))
         if need_chapters:
             if not existing_meta.get("voice"):
-                prepend_lines.append(f"voice = {toml_str(DEFAULT_VOICE)}")
+                top_updates.append(("voice", toml_str(DEFAULT_VOICE)))
             if not existing_meta.get("lang"):
-                prepend_lines.append(f"lang = {toml_str(DEFAULT_LANG)}")
+                top_updates.append(("lang", toml_str(DEFAULT_LANG)))
             if not existing_meta.get("speed"):
-                prepend_lines.append(f"speed = {DEFAULT_SPEED}")
-        if prepend_lines or need_chapters:
+                top_updates.append(("speed", str(DEFAULT_SPEED)))
+        if top_updates or need_chapters:
+            # Split into top-level preamble and table sections so key upserts never duplicate or enter a table.
+            table_match = re.search(r"(?m)^\s*\[", existing_raw)
+            preamble = existing_raw[: table_match.start()] if table_match else existing_raw
+            rest_tables = existing_raw[table_match.start() :] if table_match else ""
             if need_chapters:
                 # Strip bare `chapters = []` line so appending `[[chapters]]` stays valid TOML
-                existing_raw = re.sub(r"(?m)^\s*chapters\s*=\s*\[\s*\]\s*$\n?", "", existing_raw).rstrip()
+                preamble = re.sub(r"(?m)^\s*chapters\s*=\s*\[\s*\]\s*$\n?", "", preamble)
+            prepend_lines: list[str] = []
+            for k, val_toml in top_updates:
+                key_pat = re.compile(rf"(?m)^(\s*){re.escape(k)}\s*=.*$")
+                if key_pat.search(preamble):
+                    preamble = key_pat.sub(lambda m, r=f"{k} = {val_toml}": f"{m.group(1)}{r}", preamble, count=1)
+                else:
+                    prepend_lines.append(f"{k} = {val_toml}")
             if prepend_lines:
-                existing_raw = "\n".join(prepend_lines) + "\n" + existing_raw
+                preamble = "\n".join(prepend_lines) + ("\n" + preamble if preamble.strip() else "")
+            if rest_tables:
+                existing_raw = (preamble.rstrip() + "\n\n" + rest_tables.lstrip()).rstrip() if preamble.strip() else rest_tables.rstrip()
+            else:
+                existing_raw = preamble.rstrip()
             append_lines: list[str] = []
             if need_chapters:
-                if not existing_meta.get("pauses"):
+                has_pauses_table = "pauses" in existing_meta or bool(
+                    re.search(r"(?m)^\s*\[pauses\]\s*(?:#.*)?$", existing_raw)
+                )
+                if not has_pauses_table:
                     append_lines.append("")
                     append_lines.extend(format_pauses_toml())
                 for name, fname in chapters:

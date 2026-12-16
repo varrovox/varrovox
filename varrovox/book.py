@@ -168,9 +168,19 @@ def emit_event(payload: dict) -> None:
 
 
 def resolve_book_dir(ref: str, *, books_dir: Path | None = None) -> Path:
+    if books_dir is not None:
+        p = Path(ref)
+        if p.is_absolute() and (p / "book.toml").exists():
+            return p
+        cand = books_dir / ref
+        if (cand / "book.toml").exists():
+            return cand
+        if (p / "book.toml").exists():
+            return p
+        return cand
     d = Path(ref)
     if not (d / "book.toml").exists():
-        d = (books_dir if books_dir is not None else BOOKS) / ref
+        d = BOOKS / ref
     return d
 
 
@@ -453,7 +463,8 @@ class Book:
         import math
 
         default = float(DEFAULT_PAUSES[kind])
-        raw = self.meta.get("pauses", {}).get(kind, default)
+        pauses = self.meta.get("pauses")
+        raw = pauses.get(kind, default) if isinstance(pauses, dict) else default
         try:
             val = float(raw)
         except (TypeError, ValueError):

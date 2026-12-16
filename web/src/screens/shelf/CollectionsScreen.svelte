@@ -24,6 +24,7 @@
     collectionsList: CollectionSummary[];
     books?: BookSummary[];
     loading?: boolean;
+    authExpired?: boolean;
     isAdmin?: boolean;
     navPos?: number;
     restoreViewState?: boolean;
@@ -38,6 +39,7 @@
     collectionsList,
     books = [],
     loading = false,
+    authExpired = false,
     isAdmin = false,
     navPos,
     restoreViewState = false,
@@ -51,7 +53,7 @@
   let shellRef = $state<EntityListShell | null>(null);
   let newCollectionOpen = $state(false);
 
-  let canCreate = $derived(!offline.isOffline);
+  let canCreate = $derived(!offline.isOffline && !authExpired);
   let booksBySlug = $derived(new Map(books.map((b) => [b.slug, b])));
 
   const list = createEntityListController<CollectionSortKey>({
@@ -114,7 +116,15 @@
     </div>
   {:else if filteredCollections.length === 0}
     <div class="empty-state">
-      {#if list.isFiltered}
+      {#if authExpired}
+        <h2 class="empty-title">Session expired</h2>
+        <p class="empty-copy">
+          Your sign-in session has expired. Reload to sign in again and access your library.
+        </p>
+        <Button variant="primary" onclick={() => window.location.reload()}>
+          Reload to sign in
+        </Button>
+      {:else if list.isFiltered}
         <p class="empty-copy">No collections match “{list.query.trim()}”.</p>
         <Button variant="secondary" onclick={() => (list.query = '')}>Clear search</Button>
       {:else}

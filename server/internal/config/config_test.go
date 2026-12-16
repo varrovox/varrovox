@@ -145,4 +145,12 @@ func TestValidatePublicURL(t *testing.T) {
 			t.Fatalf("expected invalid PublicURL %q to fail Validate()", bad)
 		}
 	}
+	if err := (Config{AuthMode: "none", SourceURL: "https://git.example.com/me/varrovox"}).Validate(); err != nil {
+		t.Fatalf("valid SourceURL rejected: %v", err)
+	}
+	for _, bad := range []string{"javascript:alert(1)", "ftp://example.com/src", "https://user:pass@example.com/src"} {
+		if err := (Config{AuthMode: "none", SourceURL: bad}).Validate(); err == nil {
+			t.Fatalf("expected invalid SourceURL %q to fail Validate()", bad)
+		}
+	}
 }

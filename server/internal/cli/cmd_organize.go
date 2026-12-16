@@ -230,7 +230,7 @@ func (a *App) cmdSeriesDelete(ctx context.Context, args []string) error {
 	}
 	slug := args[0]
 	if a.Global.DryRun {
-		return a.emitJSON(map[string]any{"dry_run": true, "method": http.MethodDelete, "path": "/api/series/" + slug})
+		return a.emitJSON(map[string]any{"dry_run": true, "method": http.MethodDelete, "path": "/api/series/" + url.PathEscape(slug)})
 	}
 	c, _, err := a.client()
 	if err != nil {
@@ -691,7 +691,7 @@ func (a *App) cmdCollectionsDelete(ctx context.Context, args []string) error {
 	}
 	slug := args[0]
 	if a.Global.DryRun {
-		return a.emitJSON(map[string]any{"dry_run": true, "method": http.MethodDelete, "path": "/api/collections/" + slug})
+		return a.emitJSON(map[string]any{"dry_run": true, "method": http.MethodDelete, "path": "/api/collections/" + url.PathEscape(slug)})
 	}
 	c, _, err := a.client()
 	if err != nil {

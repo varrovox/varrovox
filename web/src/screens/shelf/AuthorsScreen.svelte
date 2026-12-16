@@ -26,6 +26,7 @@
     authorsList: AuthorSummary[];
     books?: BookSummary[];
     loading?: boolean;
+    authExpired?: boolean;
     navPos?: number;
     restoreViewState?: boolean;
     initialQueryString?: string;
@@ -38,6 +39,7 @@
     authorsList,
     books = [],
     loading = false,
+    authExpired = false,
     navPos,
     restoreViewState = false,
     initialQueryString = '',
@@ -121,7 +123,15 @@
     </div>
   {:else if filteredAuthors.length === 0}
     <div class="empty-state">
-      {#if list.isFiltered}
+      {#if authExpired}
+        <h2 class="empty-title">Session expired</h2>
+        <p class="empty-copy">
+          Your sign-in session has expired. Reload to sign in again and access your library.
+        </p>
+        <Button variant="primary" onclick={() => window.location.reload()}>
+          Reload to sign in
+        </Button>
+      {:else if list.isFiltered}
         <p class="empty-copy">No authors match “{list.query.trim()}”.</p>
         <Button variant="secondary" onclick={() => (list.query = '')}>Clear search</Button>
       {:else}

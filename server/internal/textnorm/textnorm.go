@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type ParsedAuthor struct {
@@ -546,10 +547,27 @@ func StripSeriesPrefixFromTitle(title, series string) string {
 	if t == "" || len(s) < 3 {
 		return t
 	}
-	if !strings.HasPrefix(strings.ToLower(t), strings.ToLower(s)) {
+	lowerS := strings.ToLower(s)
+	if !strings.HasPrefix(strings.ToLower(t), lowerS) {
 		return t
 	}
-	rest := strings.TrimSpace(t[len(s):])
+	// Compute the exact UTF-8 byte boundary in t whose lowercased prefix equals lowerS,
+	// avoiding slice panics when Unicode case-folding changes byte length (e.g. 'İ' -> "i\u0307").
+	cut := -1
+	var acc strings.Builder
+	for idx, r := range t {
+		acc.WriteString(strings.ToLower(string(r)))
+		if acc.Len() >= len(lowerS) {
+			if acc.String() == lowerS {
+				cut = idx + utf8.RuneLen(r)
+			}
+			break
+		}
+	}
+	if cut < 0 || cut > len(t) {
+		return t
+	}
+	rest := strings.TrimSpace(t[cut:])
 	if rest == "" {
 		return t
 	}

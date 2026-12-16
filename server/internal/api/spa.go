@@ -71,7 +71,12 @@ func hasBuiltSPAAssets(sub fs.FS) bool {
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/worker/") || r.URL.Path == "/worker" {
+	p := r.URL.Path
+	if p == "/api" || strings.HasPrefix(p, "/api/") ||
+		p == "/worker" || strings.HasPrefix(p, "/worker/") ||
+		p == "/opds" || strings.HasPrefix(p, "/opds/") ||
+		p == "/kosync" || strings.HasPrefix(p, "/kosync/") ||
+		p == "/kobo" || strings.HasPrefix(p, "/kobo/") {
 		http.NotFound(w, r)
 		return
 	}

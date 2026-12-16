@@ -5,6 +5,8 @@
   interface Props {
     open?: boolean;
     isAdmin: boolean;
+    authExpired?: boolean;
+    sourceUrl?: string;
     showIdentity: boolean;
     userName: string;
     offlineSupported: boolean;
@@ -38,6 +40,8 @@
   let {
     open = $bindable(false),
     isAdmin,
+    authExpired = false,
+    sourceUrl = 'https://github.com/varrovox/varrovox',
     showIdentity,
     userName,
     offlineSupported,
@@ -74,9 +78,12 @@
   );
 
   let showReaderRequests = $derived(
-    !isAdmin && !isOffline && (discoverEnabled || pendingRequests > 0)
+    !isAdmin && !isOffline && !authExpired && (discoverEnabled || pendingRequests > 0)
   );
-  let showAdminSections = $derived(isAdmin && !isOffline);
+  let showAdminSections = $derived(isAdmin && !isOffline && !authExpired);
+  let resolvedSourceUrl = $derived(
+    /^https?:\/\//i.test(sourceUrl) ? sourceUrl : 'https://github.com/varrovox/varrovox'
+  );
 
   let primaryWorker = $derived(
     remoteWorkers.length > 0
@@ -122,32 +129,38 @@
   <section class="qs-sheet-group">
     <h3 class="qs-sheet-group-title">This device</h3>
     <div class="qs-sheet-rows">
-      {#if offlineSupported}
-        <ListRow title="Saved offline" onclick={() => run(onOpenOffline)}>
-          {#snippet leading()}<Icon name="download" size="md" />{/snippet}
-          {#snippet trailing()}{@render chevronMeta(savedMeta)}{/snippet}
-        </ListRow>
-      {/if}
-
-      {#if isOffline}
-        <ListRow title="Reconnect" onclick={() => run(onReconnect)}>
+      {#if authExpired}
+        <ListRow title="Reload to sign in" onclick={() => window.location.reload()}>
           {#snippet leading()}<Icon name="refresh" size="md" />{/snippet}
         </ListRow>
       {:else}
-        <ListRow
-          title="Connect an e-reader"
-          subtitle="OPDS · Kobo · KOReader"
-          onclick={() => run(onOpenSync)}
-        >
-          {#snippet leading()}<Icon name="device" size="md" />{/snippet}
-          {#snippet trailing()}{@render chevronMeta()}{/snippet}
-        </ListRow>
+        {#if offlineSupported}
+          <ListRow title="Saved offline" onclick={() => run(onOpenOffline)}>
+            {#snippet leading()}<Icon name="download" size="md" />{/snippet}
+            {#snippet trailing()}{@render chevronMeta(savedMeta)}{/snippet}
+          </ListRow>
+        {/if}
 
-        {#if !isStandalone}
-          <ListRow title="Install app" onclick={() => run(onInstall)}>
-            {#snippet leading()}<Icon name="install" size="md" />{/snippet}
+        {#if isOffline}
+          <ListRow title="Reconnect" onclick={() => run(onReconnect)}>
+            {#snippet leading()}<Icon name="refresh" size="md" />{/snippet}
+          </ListRow>
+        {:else}
+          <ListRow
+            title="Connect an e-reader"
+            subtitle="OPDS · Kobo · KOReader"
+            onclick={() => run(onOpenSync)}
+          >
+            {#snippet leading()}<Icon name="device" size="md" />{/snippet}
             {#snippet trailing()}{@render chevronMeta()}{/snippet}
           </ListRow>
+
+          {#if !isStandalone}
+            <ListRow title="Install app" onclick={() => run(onInstall)}>
+              {#snippet leading()}<Icon name="install" size="md" />{/snippet}
+              {#snippet trailing()}{@render chevronMeta()}{/snippet}
+            </ListRow>
+          {/if}
         {/if}
       {/if}
     </div>
@@ -299,7 +312,7 @@
       <span aria-hidden="true">·</span>
       <a
         class="qs-sheet-about-link"
-        href="https://github.com/varrovox/varrovox"
+        href={resolvedSourceUrl}
         target="_blank"
         rel="noopener noreferrer"
       >

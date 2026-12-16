@@ -22,6 +22,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/events"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/model"
@@ -1287,5 +1288,158 @@ func TestMultiLineForwardedHeadersCollectionCapsAndSSERevalidation(t *testing.T)
 	}
 	if strings.Contains(sseRec.Body.String(), "secret-worker") {
 		t.Fatalf("revoked SSE stream leaked post-revocation event: %s", sseRec.Body.String())
+	}
+}
+
+func TestPass7HardeningOraclesSlugsTokensAndOrgSync(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	lexDir := filepath.Join(tmp, "lexicons")
+	mediaRoot := filepath.Join(tmp, "media")
+	outsideDir := filepath.Join(tmp, "outside-dir")
+	outsideFile := filepath.Join(tmp, "outside-file.txt")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(lexDir, 0o755)
+	_ = os.MkdirAll(mediaRoot, 0o755)
+	_ = os.MkdirAll(outsideDir, 0o755)
+	_ = os.WriteFile(outsideFile, []byte("secret"), 0o600)
+
+	database, err := db.Open(filepath.Join(tmp, "pass7.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	hub := events.NewHub()
+	defer hub.Close()
+	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
+	cfg := config.Config{
+		BooksDir:        booksDir,
+		LexiconsDir:     lexDir,
+		MediaRoot:       mediaRoot,
+		SourceURL:       "https://git.example.com/custom/varrovox",
+		AuthMode:        "proxy",
+		ProxyUserHeader: "Remote-User",
+		AdminUsers:      []string{"admin@example.com"},
+		TrustedProxies:  []string{"10.0.0.1/32"},
+	}
+	srv := api.New(cfg, database, lib, nil, nil, nil, nil, hub)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. ValidateSlug rejects leading '.', '_', '-' and '..' so SyncAll can never prune imported slugs.
+	for _, bad := range []string{".hidden", "_draft", "-dash", "a..b"} {
+		if err := fsutil.ValidateSlug(bad); err == nil {
+			t.Fatalf("expected ValidateSlug(%q) to fail", bad)
+		}
+	}
+
+	// 2. VARROVOX_MEDIA_ROOT browse returns identical error for nonexistent, file, and dir outside root.
+	browse := func(p string) (int, string) {
+		req := httptest.NewRequest("GET", "/api/libraries/browse?path="+url.QueryEscape(p), nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Remote-User", "admin@example.com")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	c1, b1 := browse(filepath.Join(tmp, "does-not-exist"))
+	c2, b2 := browse(outsideFile)
+	c3, b3 := browse(outsideDir)
+	if c1 != http.StatusBadRequest || b1 != b2 || b2 != b3 {
+		t.Fatalf("expected uniform out-of-root error (no existence oracle), got (%d,%q) (%d,%q) (%d,%q)", c1, b1, c2, b2, c3, b3)
+	}
+
+	// 3. Hidden shared collection slug returns 404 (not 403) on PATCH/DELETE/items for shelf-restricted reader.
+	if _, err := database.EnsureUser("kid@example.com", "Kid", "reader", []string{"kids"}, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = database.UpsertBook(db.BookRow{Slug: "adult-book", Title: "Adult Book", Author: "Auth", Tags: []string{"adults"}})
+	_ = database.UpsertBook(db.BookRow{Slug: "kid-book", Title: "Kid Book", Author: "Auth", Tags: []string{"kids"}})
+	col, err := database.CreateCollection("Adults Only", "", "playlist", false, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if col.Kind != "playlist" {
+		t.Fatalf("expected collection kind 'playlist' preserved, got %q", col.Kind)
+	}
+	if err := database.AddCollectionItems(col.ID, []string{"adult-book"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"PATCH", "DELETE"} {
+		req := httptest.NewRequest(method, "/api/collections/"+col.Slug, strings.NewReader(`{"name":"X"}`))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Remote-User", "kid@example.com")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s hidden shared collection: expected 404, got %d %s", method, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. PUT /progress with only_if_newer:true rejects missing/malformed updated_at (400).
+	for _, body := range []string{
+		`{"chapter_file":"01.md","position_ms":100,"only_if_newer":true}`,
+		`{"chapter_file":"01.md","position_ms":100,"only_if_newer":true,"updated_at":"not-a-timestamp"}`,
+	} {
+		req := httptest.NewRequest("PUT", "/api/books/kid-book/progress", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Remote-User", "kid@example.com")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid only_if_newer updated_at, got %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Non-admin error on missing book EPUB does not leak internal filesystem paths.
+	epubReq := httptest.NewRequest("GET", "/api/books/kid-book/epub", nil)
+	epubReq.RemoteAddr = "127.0.0.1:12345"
+	epubReq.Header.Set("Remote-User", "kid@example.com")
+	epubRec := httptest.NewRecorder()
+	h.ServeHTTP(epubRec, epubReq)
+	if strings.Contains(epubRec.Body.String(), booksDir) {
+		t.Fatalf("non-admin /epub error leaked server path: %s", epubRec.Body.String())
+	}
+
+	// 6. Exact /api and unmatched /opds/, /kosync/, /kobo/ return 404 instead of SPA HTML.
+	for _, p := range []string{"/api", "/opds/unknown/extra", "/kosync/unknown", "/kobo/unknown"} {
+		req := httptest.NewRequest("GET", p, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Remote-User", "admin@example.com")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for unmatched %s, got %d", p, rec.Code)
+		}
+	}
+
+	// 7. GET /api/meta returns configured source_url for AGPLv3 §13 deployments.
+	metaReq := httptest.NewRequest("GET", "/api/meta", nil)
+	metaReq.RemoteAddr = "127.0.0.1:12345"
+	metaReq.Header.Set("Remote-User", "kid@example.com")
+	metaRec := httptest.NewRecorder()
+	h.ServeHTTP(metaRec, metaReq)
+	if metaRec.Code != http.StatusOK || !strings.Contains(metaRec.Body.String(), "https://git.example.com/custom/varrovox") {
+		t.Fatalf("expected /api/meta to include custom source_url, got %d %s", metaRec.Code, metaRec.Body.String())
+	}
+
+	// 8. Revoked API tokens are pruned on subsequent CreateAPIToken calls.
+	for i := 0; i < 3; i++ {
+		tok, _, err := database.CreateAPIToken("admin@example.com", fmt.Sprintf("t%d", i), "read", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.RevokeAPIToken("admin@example.com", tok.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := database.CreateAPIToken("admin@example.com", "active", "read", ""); err != nil {
+		t.Fatal(err)
+	}
+	if pruned, err := database.PruneInactiveAPITokens("admin@example.com"); err != nil || pruned != 0 {
+		t.Fatalf("expected revoked tokens already pruned on CreateAPIToken, got pruned=%d err=%v", pruned, err)
 	}
 }

@@ -140,7 +140,13 @@ func New(cfg config.Config, database *db.DB, lib *library.Service, w worker.Conv
 	}
 	if jm != nil {
 		jm.MetadataEnricher = func(ctx context.Context, params map[string]any, updateProgress func(int, string)) (any, error) {
-			return s.Discover.EnrichMetadataJob(ctx, s.Lib, s.Hub, params, updateProgress)
+			res, err := s.Discover.EnrichMetadataJob(ctx, s.Lib, s.Hub, params, updateProgress)
+			if er, ok := res.(discover.EnrichMetadataResult); ok {
+				for _, slug := range er.UpdatedSlugs {
+					s.markPublishedM4BStale(slug)
+				}
+			}
+			return res, err
 		}
 	}
 	s.routes()
@@ -721,4 +727,23 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+// writeSafeErr logs internal errors server-side and returns a sanitized message to non-admin users
+// so host filesystem paths or SQLite internals are never exposed to readers.
+func writeSafeErr(w http.ResponseWriter, status int, u auth.User, err error, publicMsg string) {
+	if err == nil {
+		return
+	}
+	if status >= 500 || !u.IsAdmin {
+		log.Printf("[api] status=%d user=%s err=%v", status, u.ID, err)
+	}
+	if u.IsAdmin {
+		writeErr(w, status, err)
+		return
+	}
+	if publicMsg == "" {
+		publicMsg = http.StatusText(status)
+	}
+	writeErr(w, status, errors.New(publicMsg))
 }

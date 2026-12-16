@@ -26,6 +26,7 @@
     seriesList: SeriesSummary[];
     books?: BookSummary[];
     loading?: boolean;
+    authExpired?: boolean;
     isAdmin?: boolean;
     navPos?: number;
     restoreViewState?: boolean;
@@ -40,6 +41,7 @@
     seriesList,
     books = [],
     loading = false,
+    authExpired = false,
     isAdmin = false,
     navPos,
     restoreViewState = false,
@@ -53,7 +55,7 @@
   let shellRef = $state<EntityListShell | null>(null);
   let newSeriesOpen = $state(false);
 
-  let canCreate = $derived(isAdmin && !offline.isOffline);
+  let canCreate = $derived(isAdmin && !offline.isOffline && !authExpired);
   let booksBySlug = $derived(new Map(books.map((b) => [b.slug, b])));
 
   const list: EntityListController<SeriesSortKey> = createEntityListController<SeriesSortKey>({
@@ -119,7 +121,15 @@
     </div>
   {:else if filteredSeries.length === 0}
     <div class="empty-state">
-      {#if list.isFiltered}
+      {#if authExpired}
+        <h2 class="empty-title">Session expired</h2>
+        <p class="empty-copy">
+          Your sign-in session has expired. Reload to sign in again and access your library.
+        </p>
+        <Button variant="primary" onclick={() => window.location.reload()}>
+          Reload to sign in
+        </Button>
+      {:else if list.isFiltered}
         <p class="empty-copy">No series match “{list.query.trim()}”.</p>
         <Button variant="secondary" onclick={() => (list.query = '')}>Clear search</Button>
       {:else}

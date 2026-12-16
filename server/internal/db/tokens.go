@@ -80,6 +80,9 @@ func (d *DB) CreateAPIToken(userID, name, scope, expiresAt string) (APITokenRow,
 		expiresAt = parsed.UTC().Format(time.RFC3339)
 	}
 
+	// Reclaim revoked or expired rows for this user so create/revoke loops cannot grow api_tokens unboundedly.
+	_, _ = d.PruneInactiveAPITokens(userID)
+
 	active, err := d.ListAPITokens(userID)
 	if err != nil {
 		return APITokenRow{}, "", err
@@ -231,4 +234,20 @@ func (d *DB) RevokeAPIToken(userID, tokenID string) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// PruneInactiveAPITokens deletes revoked or expired API token rows for a user so repeated
+// create/revoke cycles cannot grow api_tokens unboundedly.
+func (d *DB) PruneInactiveAPITokens(userID string) (int64, error) {
+	userID = normUserID(userID)
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := d.sql.Exec(`
+		DELETE FROM api_tokens
+		WHERE user_id = ?
+		  AND (revoked_at != '' OR (expires_at != '' AND expires_at <= ?))
+	`, userID, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

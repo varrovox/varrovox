@@ -453,15 +453,20 @@ func (a *App) cmdAudioAlign(ctx context.Context, args []string) error {
 		}
 		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/align", preview)
 	}
+	var uploadID string
 	if len(uploadFiles) > 0 {
 		uid, err := c.UploadChunkedSession(ctx, uploadFiles)
 		if err != nil {
 			return err
 		}
+		uploadID = uid
 		req["upload_id"] = uid
 	}
 	var job model.JobRow
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/align", req, &job); err != nil {
+		if uploadID != "" {
+			_ = c.DoJSON(context.Background(), http.MethodDelete, "/api/uploads/"+url.PathEscape(uploadID), nil, nil)
+		}
 		return err
 	}
 	return a.handleMaybeWaitJob(ctx, c, &job, wait)
@@ -650,7 +655,7 @@ func (a *App) cmdAudioRevertTTS(ctx context.Context, args []string) error {
 	}
 	slug := args[0]
 	if a.Global.DryRun {
-		return a.emitJSON(map[string]any{"dry_run": true, "method": http.MethodPost, "path": "/api/books/" + slug + "/revert-tts"})
+		return a.emitJSON(map[string]any{"dry_run": true, "method": http.MethodPost, "path": "/api/books/" + url.PathEscape(slug) + "/revert-tts"})
 	}
 	c, _, err := a.client()
 	if err != nil {

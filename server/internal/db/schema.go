@@ -504,6 +504,12 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("backfill organization: %w", err)
 	}
 	if path != "" && path != ":memory:" {
+		// Force a lightweight metadata write so SQLite materializes -wal/-shm sidecars right now,
+		// ensuring all database files are tightened to 0600 even on reopened clean-shutdown DBs.
+		var userVer int
+		if err := conn.QueryRow(`PRAGMA user_version;`).Scan(&userVer); err == nil {
+			_, _ = conn.Exec(fmt.Sprintf("PRAGMA user_version = %d;", userVer))
+		}
 		for _, p := range []string{path, path + "-wal", path + "-shm"} {
 			if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
 				// Best-effort on sidecar files; surface errors only on the main DB file if needed.

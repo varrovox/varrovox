@@ -184,7 +184,7 @@ func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request) {
 	}
 	detail, err := s.Lib.GetBookDetail(slug)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+		writeSafeErr(w, http.StatusNotFound, user, err, "book not found")
 		return
 	}
 	s.prepareBookDetailForUser(user, detail)

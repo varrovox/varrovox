@@ -305,6 +305,32 @@ func (s *Service) UpdateBookConfig(slug string, patch BookConfigPatch) (*BookDet
 	return s.GetBookDetail(slug)
 }
 
+// SyncBookTomlOrgFields updates author, narrator, series, and series_index in an existing book.toml
+// to stay in sync with SQLite after series/author organization mutations, without modifying DB tables.
+func (s *Service) SyncBookTomlOrgFields(slug, author, narrator, series string, seriesIndex float64) error {
+	dir, err := s.BookDir(slug)
+	if err != nil {
+		return err
+	}
+	tomlPath := filepath.Join(dir, "book.toml")
+	if _, err := os.Stat(tomlPath); err != nil {
+		return nil // external unextracted book without local book.toml
+	}
+	cur, err := ReadBookToml(tomlPath)
+	if err != nil {
+		return err
+	}
+	cur.Author = strings.TrimSpace(author)
+	cur.Narrator = strings.TrimSpace(narrator)
+	cur.Series = strings.TrimSpace(series)
+	if cur.Series == "" || seriesIndex < 0 {
+		cur.SeriesIndex = 0
+	} else {
+		cur.SeriesIndex = seriesIndex
+	}
+	return writeBookToml(tomlPath, cur)
+}
+
 // SaveBookCover stores validated image bytes for a book without ever modifying external library media.
 // Managed books (with a local book.toml) store their cover inside books/<slug>/; unenriched external
 // books store their cover under <CacheDir>/covers/ referenced as `@cache/covers/<file>`.

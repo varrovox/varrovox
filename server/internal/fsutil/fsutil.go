@@ -13,11 +13,11 @@ import (
 
 var (
 	unsafePublishCharsRe = regexp.MustCompile(`[\\/:*?"<>|\x00-\x1f]`)
-	safeSlugRe           = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	safeSlugRe           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 )
 
 func ValidateSlug(slug string) error {
-	if slug == "" || slug == "." || slug == ".." || !safeSlugRe.MatchString(slug) {
+	if slug == "" || len(slug) > 200 || strings.Contains(slug, "..") || !safeSlugRe.MatchString(slug) {
 		return fmt.Errorf("invalid slug %q", slug)
 	}
 	return nil

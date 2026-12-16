@@ -101,7 +101,7 @@ uv run varrovox agent \
   --ac-only
 ```
 
-- Uses `caffeinate -i` only while actively rendering on macOS, pauses on battery with `--ac-only`, and unloads Kokoro weights after `--idle-timeout` (default `300s`).
+- Uses `caffeinate -i` only while actively rendering on macOS, pauses on battery with `--ac-only` (macOS only; Linux hosts default to always-on), and unloads Kokoro weights after `--idle-timeout` (default `300s`).
 - A ready-to-edit macOS `launchd` template is included at [contrib/com.varrovox.agent.plist](contrib/com.varrovox.agent.plist).
 
 ---
@@ -157,6 +157,7 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 | --- | --- | --- |
 | `VARROVOX_ADDR` | `127.0.0.1:8080` (`:8080` in Docker) | HTTP listen address |
 | `VARROVOX_PUBLIC_URL` | `""` | Optional canonical `http(s)` origin (e.g. `https://books.example.com`) pinning OPDS/Kobo/sync URLs instead of relying on proxy `X-Forwarded-Host` |
+| `VARROVOX_SOURCE_URL` | `https://github.com/varrovox/varrovox` | Optional `http(s)` URL for the UI **Source** link (set this to your own repository if hosting a modified build under AGPLv3 §13) |
 | `VARROVOX_DATA_DIR` | `""` (`/data` in Docker) | When set, stores SQLite DB, `books/`, `lexicons/`, and `cache/` together under one directory (otherwise repo root + `./data/varrovox.db`) |
 | `VARROVOX_LIBRARY_EBOOK_DIRS` | `""` | External read-only ebook library roots (Plex/Calibre) |
 | `VARROVOX_LIBRARY_AUDIOBOOK_DIRS` | `""` | External audiobook library roots (Plex/Audiobookshelf) |
@@ -239,5 +240,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for setup, cri
 Copyright (C) 2026 Varrovox contributors.
 
 Varrovox is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`). See [LICENSE](LICENSE) for the full license text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party software, model, and container runtime notices.
+
+> **Hosting modified versions (AGPLv3 §13):** If you modify Varrovox and run it over a network for other users, AGPLv3 §13 requires prominently offering your modified Corresponding Source to those users. Set `VARROVOX_SOURCE_URL` to your public source repository URL (or update the footer link in `web/src/shell/ManageSheet.svelte`) so the web UI's **Source** link points to your modified source.
 
 Built with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), [Misaki](https://github.com/hexgrad/misaki), [espeak-ng](https://github.com/espeak-ng/espeak-ng), [FFmpeg](https://ffmpeg.org), [PyTorch](https://pytorch.org), [Hugging Face Transformers](https://github.com/huggingface/transformers) (`wav2vec2-base-960h`, `ModernBERT-base-zeroshot-v2.0`, optional [CharsiuG2P](https://huggingface.co/charsiu/g2p_multilingual_byT5_tiny_16_layers_100) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), [foliate-js](https://github.com/johnfactotum/foliate-js), [Svelte 5](https://svelte.dev), and [modernc.org/sqlite](https://gitlab.com/cznic/sqlite). Local Auto-Prep and discovery optionally retrieve data from [WikiPron](https://github.com/CUNY-CL/wikipron), [ipa-dict](https://github.com/open-dict-data/ipa-dict), [Wikipedia](https://www.wikipedia.org) & [Wiktionary](https://www.wiktionary.org) ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), [Project Gutenberg](https://www.gutenberg.org), and [Open Library](https://openlibrary.org).

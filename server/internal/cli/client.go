@@ -550,6 +550,12 @@ func (c *Client) WaitForLibraryScan(ctx context.Context, rootID string) (map[str
 		return rawRes, true, nil
 	}
 
+	// Perform an immediate poll after subscribing to SSE so scans that finished during
+	// the race window between POST /api/libraries/scan and SSE connect return right away.
+	if res, done, err := checkDone(); err == nil && done {
+		return res, nil
+	}
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 

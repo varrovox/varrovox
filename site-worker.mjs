@@ -104,8 +104,11 @@ export default {
       const headers = new Headers(assetRes.headers);
       headers.set("Accept-Ranges", "bytes");
       headers.set("Content-Range", `bytes */${total}`);
+      headers.set("Cache-Control", "no-store");
       headers.delete("Content-Length");
       headers.delete("Content-Encoding");
+      headers.delete("Content-Type");
+      headers.delete("ETag");
       return new Response(null, { status: 416, headers });
     }
 

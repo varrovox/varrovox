@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -52,6 +53,20 @@ func (m *Manager) runOne(id string, ctx context.Context, cancel context.CancelFu
 		log.Printf("[jobs] failed to persist running state for job %s: %v", shortID(j.ID), err)
 	}
 	m.Hub.Publish("job_updated", *j)
+
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[jobs] panic in job %s (%s): %v\n%s", shortID(j.ID), j.Kind, rec, debug.Stack())
+			j.Status = model.JobStatusFailed
+			j.Error = fmt.Sprintf("internal error: %v", rec)
+			j.ProgressMsg = "Failed"
+			j.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+			if err := m.DB.UpdateJob(*j); err != nil {
+				log.Printf("[jobs] failed to persist panic failure for job %s: %v", shortID(j.ID), err)
+			}
+			m.Hub.Publish("job_updated", *j)
+		}
+	}()
 
 	params := map[string]any{}
 	_ = json.Unmarshal([]byte(j.ParamsJSON), &params)

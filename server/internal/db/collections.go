@@ -29,6 +29,8 @@ func normalizeCollectionKind(kind string) string {
 		return "universe"
 	case "catalog":
 		return "catalog"
+	case "playlist":
+		return "playlist"
 	default:
 		return "manual"
 	}

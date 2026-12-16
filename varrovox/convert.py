@@ -364,17 +364,115 @@ class _BoundedZlibProxy:
         return getattr(zlib, name)
 
 
+MAX_UNCOMPRESSED_MOBI_BYTES = 128 * 1024 * 1024  # 128 MiB cumulative MOBI text/resource unpack cap
+MAX_HUFFCDIC_DEPTH = 64
+
+
 @contextlib.contextmanager
 def _bounded_kindleunpack_zlib():
     import mobi.kindleunpack as ku
+    import mobi.mobi_uncompress as mu
 
     with _MOBI_ZLIB_LOCK:
         orig_zlib = getattr(ku, "zlib", zlib)
+        orig_huff_unpack = mu.HuffcdicReader.unpack
+        orig_palm_unpack = mu.PalmdocReader.unpack
+        budget = [MAX_UNCOMPRESSED_MOBI_BYTES]
+
+        def _bounded_huff_unpack(self, data, _depth: int = 0):
+            if _depth > MAX_HUFFCDIC_DEPTH:
+                raise ValueError("MOBI HUFF/CDIC dictionary nesting exceeds limit")
+            q = mu.HuffcdicReader.q
+            bitsleft = len(data) * 8
+            padded = data + b"\x00\x00\x00\x00\x00\x00\x00\x00"
+            pos = 0
+            (x,) = q(padded, pos)
+            n = 32
+            out = bytearray()
+            while True:
+                if n <= 0:
+                    pos += 4
+                    (x,) = q(padded, pos)
+                    n += 32
+                code = (x >> n) & ((1 << 32) - 1)
+                codelen, term, maxcode = self.dict1[code >> 24]
+                if not term:
+                    while code < self.mincode[codelen]:
+                        codelen += 1
+                    maxcode = self.maxcode[codelen]
+                n -= codelen
+                bitsleft -= codelen
+                if bitsleft < 0:
+                    break
+                r = (maxcode - code) >> (32 - codelen)
+                if r < 0 or r >= len(self.dictionary):
+                    raise ValueError("MOBI HUFF/CDIC dictionary index out of range")
+                entry = self.dictionary[r]
+                if entry is None:
+                    raise ValueError("MOBI HUFF/CDIC cyclic dictionary reference")
+                piece, flag = entry
+                if not flag:
+                    self.dictionary[r] = None
+                    piece = _bounded_huff_unpack(self, piece, _depth + 1)
+                    self.dictionary[r] = (piece, 1)
+                budget[0] -= len(piece)
+                if budget[0] < 0 or len(out) + len(piece) > MAX_UNCOMPRESSED_MOBI_BYTES:
+                    raise ValueError(
+                        f"MOBI HUFF/CDIC decompressed content exceeds {MAX_UNCOMPRESSED_MOBI_BYTES} byte limit"
+                    )
+                out.extend(piece)
+            return bytes(out)
+
+        def _bounded_palmdoc_unpack(self, i):
+            out = bytearray()
+            p = 0
+            n_in = len(i)
+            while p < n_in:
+                c = i[p]
+                p += 1
+                if 1 <= c <= 8:
+                    chunk = i[p : p + c]
+                    p += c
+                    out.extend(chunk)
+                    added = len(chunk)
+                elif c < 128:
+                    out.append(c)
+                    added = 1
+                elif c >= 192:
+                    out.append(0x20)
+                    out.append(c ^ 128)
+                    added = 2
+                else:
+                    added = 0
+                    if p < n_in:
+                        c = (c << 8) | i[p]
+                        p += 1
+                        m = (c >> 3) & 0x07FF
+                        run = (c & 7) + 3
+                        if m == 0 or m > len(out):
+                            continue
+                        if m > run:
+                            out.extend(out[-m : run - m])
+                        else:
+                            for _ in range(run):
+                                out.append(out[-m])
+                        added = run
+                budget[0] -= added
+                if budget[0] < 0 or len(out) > MAX_UNCOMPRESSED_MOBI_BYTES:
+                    raise ValueError(
+                        f"MOBI PalmDOC decompressed content exceeds {MAX_UNCOMPRESSED_MOBI_BYTES} byte limit"
+                    )
+            return bytes(out)
+
         ku.zlib = _BoundedZlibProxy()
+        mu.HuffcdicReader.unpack = _bounded_huff_unpack
+        mu.PalmdocReader.unpack = _bounded_palmdoc_unpack
         try:
             yield
         finally:
             ku.zlib = orig_zlib
+            mu.HuffcdicReader.unpack = orig_huff_unpack
+            mu.PalmdocReader.unpack = orig_palm_unpack
 
 
 def convert_mobi_to_epub(src_path: Path, out_epub: Path) -> ConversionResult:

@@ -18,6 +18,7 @@ import { buildAudioStreamUrl, getChapterClips, needsCompatAAC } from './audioCli
 import {
   audioBlobKey,
   coverBlobKey,
+  detachOfflineDbSession,
   epubBlobKey,
   getOfflineDbUser,
   idbClearCurrentUserDatabase,
@@ -38,6 +39,7 @@ import {
   idbUpdateBook,
   idbUpdateSyncOp,
   isIndexedDBAvailable,
+  isOfflineDbDetached,
   normalizeOfflineUserId,
   setOfflineDbUser,
   type OfflineAudioEntry,
@@ -398,8 +400,7 @@ class OfflineManager {
         return true;
       } catch (e) {
         if (isAuthExpired(e)) {
-          this.clearLastUserHint();
-          this.userVerifiedOnline = false;
+          await this.detachSession();
         } else if (isNetworkError(e)) {
           this.setServerReachable(false);
         }
@@ -416,7 +417,7 @@ class OfflineManager {
     const run = this.userSwitchChain.then(async () => {
       this.userExplicitlySet = true;
       writeLastUserHint(norm);
-      if (this.currentUserId === norm && getOfflineDbUser() === norm) {
+      if (!isOfflineDbDetached() && this.currentUserId === norm && getOfflineDbUser() === norm) {
         return;
       }
       // Cancel all in-flight downloads from the previous user and wait for them to unwind
@@ -1084,6 +1085,38 @@ class OfflineManager {
 
   clearLastUserHint() {
     clearLastUserHintStorage();
+  }
+
+  /**
+   * Lock offline storage when a session expires (401) on a shared device: clears the
+   * user hint and in-memory offline summaries, cancels in-flight downloads, and detaches
+   * the IndexedDB handle without erasing the previous user's persisted offline data.
+   */
+  async detachSession(): Promise<void> {
+    clearLastUserHintStorage();
+    this.userVerifiedOnline = false;
+    this.userVerifyPromise = null;
+    this.userExplicitlySet = false;
+    this.savedBooks = {};
+    this.activeDownloads = {};
+    this.pendingSyncCount = 0;
+    this.storageStats = { usedOfflineBytes: 0, bookCount: 0 };
+    const run = this.userSwitchChain.then(async () => {
+      const pendingSettled = Array.from(this.downloadSettled.values());
+      for (const slug of Array.from(this.controllers.keys())) {
+        this.cancelDownload(slug);
+      }
+      if (pendingSettled.length > 0) {
+        await Promise.allSettled(pendingSettled);
+      }
+      this.savedBooks = {};
+      this.activeDownloads = {};
+      this.pendingSyncCount = 0;
+      this.storageStats = { usedOfflineBytes: 0, bookCount: 0 };
+      await detachOfflineDbSession();
+    });
+    this.userSwitchChain = run.catch(() => {});
+    return run;
   }
 
   async clearAllOfflineData(): Promise<void> {

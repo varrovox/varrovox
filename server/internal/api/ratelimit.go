@@ -80,10 +80,26 @@ func (l *authFailureLimiter) recordFailure(key string) {
 			}
 		}
 		if len(l.buckets) >= authFailureMaxTracked {
-			// Evict an arbitrary key if still full under an extreme IP-spray attack.
-			for k := range l.buckets {
-				delete(l.buckets, k)
-				break
+			// Evict the bucket with the oldest most-recent activity (LRU) so actively
+			// rate-limited attacker buckets aren't evicted randomly during an IP-spray.
+			var oldestKey string
+			var oldestAt time.Time
+			hasOldest := false
+			for k, v := range l.buckets {
+				if len(v) == 0 {
+					oldestKey = k
+					hasOldest = true
+					break
+				}
+				last := v[len(v)-1]
+				if !hasOldest || last.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = last
+					hasOldest = true
+				}
+			}
+			if hasOldest {
+				delete(l.buckets, oldestKey)
 			}
 		}
 	}
@@ -126,7 +142,9 @@ func (s *Server) clientRateLimitKey(r *http.Request) string {
 				cand := strings.TrimSpace(parts[i])
 				addr, err := netip.ParseAddr(cand)
 				if err != nil {
-					continue
+					// Fail closed on malformed/unparseable XFF hops rather than walking past them
+					// into attacker-supplied entries further left.
+					break
 				}
 				unmapped := addr.Unmap()
 				if !s.Auth.PeerTrusted(net.JoinHostPort(unmapped.String(), "0")) {

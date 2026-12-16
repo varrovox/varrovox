@@ -266,6 +266,28 @@ func (d *DB) CancelQueuedJobs(excludeIDs []string) (int64, error) {
 	return res.RowsAffected()
 }
 
+// TransitionJobForRetry atomically transitions a failed or cancelled job back to queued.
+// Returns (row, transitioned, err) where transitioned is true only for the winning caller.
+func (d *DB) TransitionJobForRetry(id string) (*JobRow, bool, error) {
+	res, err := d.sql.Exec(`
+		UPDATE jobs
+		SET status = 'queued', error = '', attempts = 0, started_at = '', finished_at = '', progress_msg = 'Retrying'
+		WHERE id = ? AND status IN ('failed', 'cancelled')
+	`, id)
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, err
+	}
+	j, err := d.GetJob(id)
+	if err != nil {
+		return nil, false, err
+	}
+	return j, n > 0, nil
+}
+
 func (d *DB) GetJob(id string) (*JobRow, error) {
 	j, err := scanJobRow(d.sql.QueryRow(`SELECT `+jobSelectColumns+` FROM jobs WHERE id = ?`, id))
 	if err == sql.ErrNoRows {

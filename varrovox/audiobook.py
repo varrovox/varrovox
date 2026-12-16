@@ -212,6 +212,39 @@ def discover_audio_files(inputs: list[Path]) -> list[Path]:
     return files
 
 
+def _parse_probe_float(*vals, default: float = 0.0) -> float:
+    for v in vals:
+        if v is None:
+            continue
+        s = str(v).strip()
+        if not s or s.upper() == "N/A":
+            continue
+        try:
+            f = float(s)
+            if f == f:  # reject NaN
+                return f
+        except (TypeError, ValueError):
+            continue
+    return default
+
+
+def _parse_probe_int(*vals, default: int = 0) -> int:
+    for v in vals:
+        if v is None:
+            continue
+        s = str(v).strip()
+        if not s or s.upper() == "N/A":
+            continue
+        try:
+            return int(s)
+        except (TypeError, ValueError):
+            try:
+                return int(float(s))
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
 def probe_track(path: Path) -> AudioTrack:
     """Inspect one audio file with `ffprobe` for streams, tags, duration, and embedded chapters."""
     cmd = [
@@ -221,7 +254,7 @@ def probe_track(path: Path) -> AudioTrack:
         "-show_format", "-show_streams", "-show_chapters",
         "-i", str(path.resolve()),
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if r.returncode != 0 or not r.stdout.strip():
         raise RuntimeError(f"ffprobe failed for {path}: {r.stderr.strip()}")
     info = json.loads(r.stdout)
@@ -246,8 +279,8 @@ def probe_track(path: Path) -> AudioTrack:
             if v is not None and str(v).strip():
                 tags[k.lower()] = str(v).strip()
 
-    dur_raw = fmt.get("duration") or audio_stream.get("duration") or 0
-    duration_ms = max(0, round(float(dur_raw) * 1000))
+    dur_sec = _parse_probe_float(fmt.get("duration"), audio_stream.get("duration"), default=0.0)
+    duration_ms = max(0, round(dur_sec * 1000))
 
     raw_chapters = info.get("chapters") or []
     chapters: list[EmbeddedChapter] = []
@@ -269,9 +302,9 @@ def probe_track(path: Path) -> AudioTrack:
         path=path,
         duration_ms=duration_ms,
         codec=(audio_stream.get("codec_name") or "").lower(),
-        sample_rate=int(audio_stream.get("sample_rate") or 0),
-        channels=int(audio_stream.get("channels") or 1),
-        bit_rate=int(fmt.get("bit_rate") or audio_stream.get("bit_rate") or 0),
+        sample_rate=max(0, _parse_probe_int(audio_stream.get("sample_rate"), default=0)),
+        channels=max(1, _parse_probe_int(audio_stream.get("channels"), default=1)),
+        bit_rate=max(0, _parse_probe_int(fmt.get("bit_rate"), audio_stream.get("bit_rate"), default=0)),
         tags=tags,
         chapters=chapters,
         has_attached_pic=pic_stream is not None,
@@ -513,9 +546,9 @@ def extract_cover(probe: AudiobookProbe, book_dir: Path) -> str:
 
         ext = ".png" if probe.embedded_cover_codec == "png" else ".jpg"
         book_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-cover-", suffix=ext, dir=str(book_dir))
+        fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-cover-", suffix=ext, dir=str(book_dir.resolve()))
         os.close(fd)
-        tmp = Path(tmp_name)
+        tmp = Path(tmp_name).resolve()
         codec = "copy" if probe.embedded_cover_codec in ("mjpeg", "png") else "mjpeg"
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -597,9 +630,9 @@ def materialize_chapter_m4a(
 ) -> int:
     """Create a faststart `.m4a` chapter file by lossless remux/slice (AAC in MP4/M4B) or fast AAC encode."""
     dst_m4a.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-ch-", suffix=".tmp.m4a", dir=str(dst_m4a.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-ch-", suffix=".tmp.m4a", dir=str(dst_m4a.parent.resolve()))
     os.close(fd)
-    tmp_path = Path(tmp_name)
+    tmp_path = Path(tmp_name).resolve()
     src_resolved = str(src_path.resolve())
     can_copy = codec.lower() == "aac" and src_path.suffix.lower() in AAC_CONTAINER_EXTS
     try:
@@ -689,9 +722,9 @@ def materialize_timeline_span_m4a(
 
     # Spans multiple tracks: trim & concatenate cleanly in one ffmpeg filter graph
     dst_m4a.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-span-", suffix=".tmp.m4a", dir=str(dst_m4a.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-span-", suffix=".tmp.m4a", dir=str(dst_m4a.parent.resolve()))
     os.close(fd)
-    tmp_path = Path(tmp_name)
+    tmp_path = Path(tmp_name).resolve()
     target_sr = max((tr.sample_rate for tr, _, _ in pieces if tr.sample_rate > 0), default=24000)
     target_ch = 2 if any(tr.channels >= 2 for tr, _, _ in pieces) else 1
     target_br = _target_aac_bitrate(max((tr.bit_rate for tr, _, _ in pieces), default=0), target_ch)

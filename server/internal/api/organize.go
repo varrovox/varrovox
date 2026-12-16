@@ -473,7 +473,7 @@ func (s *Server) handleListSeries(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
 	snap, err := s.buildOrgSnapshot(user)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to list series")
 		return
 	}
 	out := make([]model.SeriesSummary, 0, len(snap.seriesSummaries))
@@ -490,7 +490,7 @@ func (s *Server) handleGetSeries(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	snap, err := s.buildOrgSnapshot(user)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to load series")
 		return
 	}
 	sr, ok := snap.seriesBySlug[slug]
@@ -544,6 +544,69 @@ func (s *Server) handleCreateSeries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, row)
 }
 
+func (s *Server) seriesBookSlugs(seriesSlugs ...string) []string {
+	ids := map[string]bool{}
+	for _, sl := range seriesSlugs {
+		sl = strings.TrimSpace(sl)
+		if sl == "" {
+			continue
+		}
+		if sr, err := s.DB.GetSeriesBySlug(sl); err == nil && sr != nil {
+			ids[sr.ID] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	links, err := s.DB.ListAllBookSeriesLinks()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range links {
+		if ids[l.SeriesID] {
+			out = append(out, l.BookSlug)
+		}
+	}
+	return dedupStrings(out)
+}
+
+func (s *Server) authorBookSlugs(authorSlugs ...string) []string {
+	want := map[string]bool{}
+	for _, sl := range authorSlugs {
+		if sl = strings.TrimSpace(sl); sl != "" {
+			want[sl] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	links, err := s.DB.ListAllBookAuthors()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range links {
+		if want[l.AuthorSlug] {
+			out = append(out, l.BookSlug)
+		}
+	}
+	return dedupStrings(out)
+}
+
+func (s *Server) syncAffectedBooksOrgState(slugs []string) {
+	for _, sl := range dedupStrings(slugs) {
+		b, err := s.DB.GetBook(sl)
+		if err != nil || b == nil {
+			continue
+		}
+		if s.Lib != nil {
+			_ = s.Lib.SyncBookTomlOrgFields(sl, b.Author, b.Narrator, b.Series, b.SeriesIndex)
+		}
+		s.markPublishedM4BStale(sl)
+	}
+}
+
 func (s *Server) handleUpdateSeries(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -558,6 +621,10 @@ func (s *Server) handleUpdateSeries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	var affected []string
+	if req.Name != nil {
+		affected = s.seriesBookSlugs(slug)
+	}
 	row, err := s.DB.UpdateSeries(slug, req.Name, req.Description, req.CoverPath)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -566,6 +633,9 @@ func (s *Server) handleUpdateSeries(w http.ResponseWriter, r *http.Request) {
 	if row == nil {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("series %q not found", slug))
 		return
+	}
+	if req.Name != nil {
+		s.syncAffectedBooksOrgState(affected)
 	}
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusOK, row)
@@ -576,10 +646,12 @@ func (s *Server) handleDeleteSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
+	affected := s.seriesBookSlugs(slug)
 	if err := s.DB.DeleteSeries(slug); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.syncAffectedBooksOrgState(affected)
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -596,11 +668,14 @@ func (s *Server) handleMergeSeries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	merged, err := s.DB.MergeSeries(targetSlug, strings.TrimSpace(req.SourceSlug))
+	sourceSlug := strings.TrimSpace(req.SourceSlug)
+	affected := s.seriesBookSlugs(targetSlug, sourceSlug)
+	merged, err := s.DB.MergeSeries(targetSlug, sourceSlug)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.syncAffectedBooksOrgState(affected)
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusOK, merged)
 }
@@ -618,10 +693,15 @@ func (s *Server) handleSetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	affected := s.seriesBookSlugs(slug)
+	for _, b := range req.Books {
+		affected = append(affected, b.BookSlug)
+	}
 	if err := s.DB.SetSeriesBooks(slug, req.Books, req.ReplaceAll); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.syncAffectedBooksOrgState(affected)
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -723,6 +803,7 @@ func (s *Server) handleSetBookSeries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.syncAffectedBooksOrgState([]string{slug})
 	s.Hub.Publish("library_updated", map[string]string{"slug": slug})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -731,7 +812,7 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
 	snap, err := s.buildOrgSnapshot(user)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to list collections")
 		return
 	}
 	out := make([]model.CollectionSummary, 0, len(snap.collectionsList))
@@ -749,7 +830,7 @@ func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	snap, err := s.buildOrgSnapshot(user)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to load collection")
 		return
 	}
 	found, exists := snap.collectionBySlug[slug]
@@ -779,7 +860,20 @@ func (s *Server) canViewCollectionMeta(user auth.User, c *db.CollectionRow) bool
 	if c == nil {
 		return false
 	}
-	return c.OwnerUserID == "" || c.OwnerUserID == user.ID
+	if user.IsAdmin || c.OwnerUserID == user.ID {
+		return true
+	}
+	if c.OwnerUserID != "" {
+		return false
+	}
+	// For shelf-restricted readers, match GET /api/collections/{slug} visibility so mutating
+	// endpoints cannot be used as a 403-vs-404 slug existence oracle on hidden shared collections.
+	snap, err := s.buildOrgSnapshot(user)
+	if err != nil {
+		return false
+	}
+	_, _, _, visible := snap.buildCollectionSummary(*c, user)
+	return visible
 }
 
 func (s *Server) canEditCollection(user auth.User, c *db.CollectionRow) bool {
@@ -955,7 +1049,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 	validBooks := s.resolveCollectionBookSlugs(user, req.BookSlugs)
 	if len(validBooks) > 0 || len(seriesIDs) > 0 {
 		if err := s.DB.AddCollectionItems(col.ID, validBooks, seriesIDs); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+			writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to add collection items")
 			return
 		}
 	}
@@ -975,6 +1069,7 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusForbidden, fmt.Errorf("not permitted to edit this collection"))
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxCollectionBodyBytes)
 	var req struct {
 		Name            *string `json:"name"`
 		Description     *string `json:"description"`
@@ -1031,7 +1126,7 @@ func (s *Server) handleDeleteCollection(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.DB.DeleteCollection(slug); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to delete collection")
 		return
 	}
 	s.publishCollectionUpdated(cur.OwnerUserID)
@@ -1071,19 +1166,19 @@ func (s *Server) handleModifyCollectionItems(w http.ResponseWriter, r *http.Requ
 
 	if r.Method == http.MethodDelete {
 		if err := s.DB.RemoveCollectionItems(cur.ID, dedupStrings(req.Books), s.resolveCollectionSeriesIDs(req.Series, true)); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+			writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to update collection items")
 			return
 		}
 	} else {
 		allowedBooks := s.resolveCollectionBookSlugs(user, req.Books)
 		seriesIDs := s.filterVisibleSeriesIDs(user, s.resolveCollectionSeriesIDs(req.Series, true))
 		if err := s.DB.AddCollectionItems(cur.ID, allowedBooks, seriesIDs); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+			writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to update collection items")
 			return
 		}
 		if removeBooks := dedupStrings(req.RemoveBooks); len(removeBooks) > 0 {
 			if err := s.DB.RemoveCollectionItems(cur.ID, removeBooks, nil); err != nil {
-				writeErr(w, http.StatusInternalServerError, err)
+				writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to update collection items")
 				return
 			}
 		}
@@ -1130,7 +1225,7 @@ func (s *Server) handleListAuthors(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
 	snap, err := s.buildOrgSnapshot(user)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to list authors")
 		return
 	}
 	out := make([]model.AuthorSummary, 0, len(snap.authorsList))
@@ -1148,7 +1243,7 @@ func (s *Server) handleGetAuthor(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	snap, err := s.buildOrgSnapshot(user)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to load author")
 		return
 	}
 	found, exists := snap.authorBySlug[slug]
@@ -1191,6 +1286,10 @@ func (s *Server) handleUpdateAuthor(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	var affected []string
+	if req.Name != nil {
+		affected = s.authorBookSlugs(slug)
+	}
 	updated, err := s.DB.UpdateAuthor(slug, req.Name, req.Bio)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1199,6 +1298,9 @@ func (s *Server) handleUpdateAuthor(w http.ResponseWriter, r *http.Request) {
 	if updated == nil {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("author %q not found", slug))
 		return
+	}
+	if req.Name != nil {
+		s.syncAffectedBooksOrgState(affected)
 	}
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusOK, updated)
@@ -1216,11 +1318,14 @@ func (s *Server) handleMergeAuthor(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	merged, err := s.DB.MergeAuthors(targetSlug, strings.TrimSpace(req.SourceSlug))
+	sourceSlug := strings.TrimSpace(req.SourceSlug)
+	affected := s.authorBookSlugs(targetSlug, sourceSlug)
+	merged, err := s.DB.MergeAuthors(targetSlug, sourceSlug)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.syncAffectedBooksOrgState(affected)
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusOK, merged)
 }
@@ -1237,11 +1342,13 @@ func (s *Server) handleSwapAuthorToNarrator(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	affected := s.authorBookSlugs(slug)
 	n, err := s.DB.SwapAuthorToNarrator(slug, req.ReplacementAuthor)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.syncAffectedBooksOrgState(affected)
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": n})
 }

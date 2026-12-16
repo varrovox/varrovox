@@ -134,7 +134,7 @@ func (s *Server) handleGetMySync(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := s.DB.EnsureUserSyncToken(u.ID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to load sync credentials")
 		return
 	}
 	writeJSON(w, http.StatusOK, s.buildSyncConfigResponse(r, u.ID, tok))
@@ -149,7 +149,7 @@ func (s *Server) handleRotateMySync(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := s.DB.RotateUserSyncToken(u.ID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to rotate sync credentials")
 		return
 	}
 	writeJSON(w, http.StatusOK, s.buildSyncConfigResponse(r, u.ID, tok))
@@ -163,7 +163,7 @@ func (s *Server) handleGetBookKobo(w http.ResponseWriter, r *http.Request) {
 	}
 	onKobo, err := s.DB.IsKoboBook(u.ID, slug)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to check Kobo sync status")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"on_kobo": onKobo})
@@ -183,7 +183,7 @@ func (s *Server) handlePutBookKobo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.SetKoboBook(u.ID, slug, req.OnKobo); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to update Kobo sync status")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"on_kobo": req.OnKobo})

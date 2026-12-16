@@ -12,6 +12,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/textnorm"
+	"github.com/varrovox/varrovox/server/internal/worker"
 )
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +68,10 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	workerStatus := s.Worker.Status()
+	var workerStatus worker.WorkerStatus
+	if s.Worker != nil {
+		workerStatus = s.Worker.Status()
+	}
 	externalLibCount := 0
 	pendingMatchesCount := 0
 	missingBooksCount := 0
@@ -87,13 +91,19 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	llmProvider := ""
-	if user.IsAdmin {
+	llmEnabled := false
+	if user.IsAdmin && s.Prep != nil {
 		llmProvider = s.Prep.Provider()
+		llmEnabled = s.Prep.Enabled()
+	}
+	sourceURL := s.Cfg.SourceURL
+	if sourceURL == "" {
+		sourceURL = "https://github.com/varrovox/varrovox"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"voices":                   kokoroVoices,
 		"shared_lexicons":          lexs,
-		"llm_enabled":              user.IsAdmin && s.Prep.Enabled(),
+		"llm_enabled":              llmEnabled,
 		"llm_provider":             llmProvider,
 		"watch_dir_enabled":        user.IsAdmin && s.Cfg.WatchDir != "",
 		"export_m4b_enabled":       user.IsAdmin && s.Cfg.ExportM4BDir != "",
@@ -110,6 +120,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"all_tags":                 allTags,
 		"all_genres":               allGenres,
 		"worker":                   workerStatus,
+		"source_url":               sourceURL,
 	})
 }
 

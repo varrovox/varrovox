@@ -28,7 +28,7 @@ func (s *Server) handleListMyTokens(w http.ResponseWriter, r *http.Request) {
 	u := auth.FromContext(r.Context())
 	tokens, err := s.DB.ListAPITokens(u.ID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to list API tokens")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tokens": tokens})
@@ -64,7 +64,7 @@ func (s *Server) handleCreateMyToken(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to create API token")
 		return
 	}
 	writeJSON(w, http.StatusCreated, createAPITokenResponse{
@@ -87,7 +87,7 @@ func (s *Server) handleRevokeMyToken(w http.ResponseWriter, r *http.Request) {
 	}
 	revoked, err := s.DB.RevokeAPIToken(u.ID, id)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to revoke API token")
 		return
 	}
 	if !revoked {

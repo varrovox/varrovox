@@ -40,12 +40,36 @@ function varrovoxServiceWorkerManifest(): Plugin {
         }
       };
       walk(outDir);
+
+      // Copy LICENSE and THIRD_PARTY_NOTICES.md into dist/legal/ so the Go binary embeds
+      // them for offline/air-gapped deployments (served at /legal/license and /legal/notices),
+      // and include those public routes in the SW precache list for offline PWA clients.
+      const repoRoot = path.resolve(outDir, '../../../..');
+      const altRoot = path.resolve(process.cwd(), '..');
+      const legalDir = path.join(outDir, 'legal');
+      const legalFileByRoute: Record<string, string> = {};
+      const legalPairs: [string, string][] = [
+        ['LICENSE', '/legal/license'],
+        ['THIRD_PARTY_NOTICES.md', '/legal/notices'],
+      ];
+      for (const [fname, route] of legalPairs) {
+        const src = [path.join(repoRoot, fname), path.join(altRoot, fname)].find((p) =>
+          fs.existsSync(p)
+        );
+        if (src) {
+          fs.mkdirSync(legalDir, { recursive: true });
+          const dst = path.join(legalDir, fname);
+          fs.copyFileSync(src, dst);
+          urls.push(route);
+          legalFileByRoute[route] = dst;
+        }
+      }
       urls.sort();
 
       const hash = createHash('sha256');
       for (const u of urls) {
         hash.update(u);
-        const fpath = path.join(outDir, u === '/' ? 'index.html' : u.slice(1));
+        const fpath = legalFileByRoute[u] || path.join(outDir, u === '/' ? 'index.html' : u.slice(1));
         if (fs.existsSync(fpath)) hash.update(fs.readFileSync(fpath));
       }
       const version = hash.digest('hex').slice(0, 12);
@@ -60,21 +84,6 @@ function varrovoxServiceWorkerManifest(): Plugin {
       const keepPath = path.join(outDir, '.gitkeep');
       if (!fs.existsSync(keepPath)) {
         fs.writeFileSync(keepPath, '', 'utf8');
-      }
-
-      // Copy LICENSE and THIRD_PARTY_NOTICES.md into dist/legal/ so the Go binary embeds
-      // them for offline/air-gapped deployments (served at /legal/license and /legal/notices).
-      const repoRoot = path.resolve(outDir, '../../../..');
-      const altRoot = path.resolve(process.cwd(), '..');
-      const legalDir = path.join(outDir, 'legal');
-      for (const fname of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
-        const src = [path.join(repoRoot, fname), path.join(altRoot, fname)].find((p) =>
-          fs.existsSync(p)
-        );
-        if (src) {
-          fs.mkdirSync(legalDir, { recursive: true });
-          fs.copyFileSync(src, path.join(legalDir, fname));
-        }
       }
     },
   };

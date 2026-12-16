@@ -64,7 +64,6 @@ def run_ffmpeg_aac(
     enc = aac_encoder()
     r = subprocess.run(build_cmd(enc), capture_output=True, text=True)
     if r.returncode != 0 and enc != "aac":
-        tmp_path.unlink(missing_ok=True)
         r = subprocess.run(build_cmd("aac"), capture_output=True, text=True)
     if r.returncode != 0:
         tmp_path.unlink(missing_ok=True)
@@ -89,18 +88,22 @@ def wav_duration_ms(path: Path) -> int:
 
 
 def probe_duration_ms(audio_path: Path, wav_fallback: Path | None = None) -> int:
-    r = subprocess.run(
-        [
-            "ffprobe", "-v", "error",
-            "-protocol_whitelist", "file",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            "-i", str(audio_path.resolve()),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if r.returncode == 0 and r.stdout.strip():
+    try:
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-protocol_whitelist", "file",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                "-i", str(audio_path.resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        r = None
+    if r is not None and r.returncode == 0 and r.stdout.strip():
         try:
             return round(float(r.stdout.strip()) * 1000)
         except ValueError:
@@ -118,17 +121,21 @@ def source_duration_ms(path: Path) -> int:
 
 def audio_stream_sig(p: Path) -> tuple[str, int, int] | None:
     """Return `(codec_name, sample_rate, channels)` for `p` via ffprobe, or None."""
-    r = subprocess.run(
-        [
-            "ffprobe", "-v", "error",
-            "-protocol_whitelist", "file",
-            "-select_streams", "a:0",
-            "-show_entries", "stream=codec_name,sample_rate,channels",
-            "-of", "json", "-i", str(p.resolve()),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-protocol_whitelist", "file",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_name,sample_rate,channels",
+                "-of", "json", "-i", str(p.resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if r.returncode != 0 or not r.stdout.strip():
         return None
     try:
@@ -144,9 +151,9 @@ def audio_stream_sig(p: Path) -> tuple[str, int, int] | None:
 def encode_chapter_m4a(wav_path: Path, m4a_path: Path) -> int:
     """Encode a chapter WAV to 64kbps mono AAC (.m4a) with `-movflags +faststart`."""
     m4a_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.m4a", dir=str(m4a_path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.m4a", dir=str(m4a_path.parent.resolve()))
     os.close(fd)
-    tmp_path = Path(tmp_name)
+    tmp_path = Path(tmp_name).resolve()
 
     def _build(codec: str) -> list[str]:
         return [
@@ -231,14 +238,13 @@ def encode_pcm_to_m4a(audio, m4a_path: Path, *, sample_rate: int = 24000) -> int
     avoiding writing hundreds of MB of temporary uncompressed WAV audio to disk.
     """
     m4a_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.m4a", dir=str(m4a_path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.m4a", dir=str(m4a_path.parent.resolve()))
     os.close(fd)
-    tmp_path = Path(tmp_name)
+    tmp_path = Path(tmp_name).resolve()
     try:
         codec = aac_encoder()
         rc, broken_pipe, err_text = _stream_pcm_encode(audio, tmp_path, codec, sample_rate)
         if (rc != 0 or broken_pipe) and codec != "aac":
-            tmp_path.unlink(missing_ok=True)
             rc, broken_pipe, err_text = _stream_pcm_encode(audio, tmp_path, "aac", sample_rate)
         if rc != 0 or broken_pipe:
             tmp_path.unlink(missing_ok=True)

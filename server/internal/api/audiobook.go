@@ -86,7 +86,7 @@ func sanitizeUploadFilename(raw string) (string, error) {
 		return "", fmt.Errorf("invalid filename %q", raw)
 	}
 	base := filepath.Base(raw)
-	if base == "" || base == "." || base == ".." || strings.HasPrefix(base, ".") {
+	if base == "" || base == "." || base == ".." || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "-") {
 		return "", fmt.Errorf("invalid filename %q", raw)
 	}
 	ext := strings.ToLower(filepath.Ext(base))

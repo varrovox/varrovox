@@ -138,10 +138,11 @@ func ResolveConfig(configPath string, opts GlobalOpts, getenv func(string) strin
 		cf = ConfigFile{Profiles: map[string]Profile{}}
 	}
 
-	profileName := strings.TrimSpace(opts.Profile)
-	if profileName == "" {
-		profileName = strings.TrimSpace(getenv("VARROVOX_PROFILE"))
+	explicitProfile := strings.TrimSpace(opts.Profile)
+	if explicitProfile == "" {
+		explicitProfile = strings.TrimSpace(getenv("VARROVOX_PROFILE"))
 	}
+	profileName := explicitProfile
 	if profileName == "" {
 		profileName = strings.TrimSpace(cf.DefaultProfile)
 	}
@@ -150,7 +151,7 @@ func ResolveConfig(configPath string, opts GlobalOpts, getenv func(string) strin
 	}
 
 	prof := cf.Profiles[profileName]
-	if opts.Profile != "" {
+	if explicitProfile != "" {
 		if _, exists := cf.Profiles[profileName]; !exists {
 			return ResolvedConfig{}, &CLIError{
 				Code:    ExitUsage,

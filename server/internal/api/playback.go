@@ -73,12 +73,13 @@ func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSegmentedEPUB(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
-	if _, ok := s.authorizeBook(w, r, slug); !ok {
+	user, ok := s.authorizeBook(w, r, slug)
+	if !ok {
 		return
 	}
 	epubPath, err := s.Lib.EnsureSegmentedEPUB(slug)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+		writeSafeErr(w, http.StatusNotFound, user, err, "EPUB file not available")
 		return
 	}
 	w.Header().Set("Content-Type", "application/epub+zip")
@@ -88,12 +89,13 @@ func (s *Server) handleSegmentedEPUB(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEPUBManifest(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
-	if _, ok := s.authorizeBook(w, r, slug); !ok {
+	user, ok := s.authorizeBook(w, r, slug)
+	if !ok {
 		return
 	}
 	manifest, err := s.Lib.BuildEPUBManifest(slug)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+		writeSafeErr(w, http.StatusNotFound, user, err, "EPUB manifest not available")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-cache")
@@ -102,7 +104,8 @@ func (s *Server) handleEPUBManifest(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEPUBFile(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
-	if _, ok := s.authorizeBook(w, r, slug); !ok {
+	user, ok := s.authorizeBook(w, r, slug)
+	if !ok {
 		return
 	}
 	entryPath := r.URL.Query().Get("path")
@@ -116,7 +119,7 @@ func (s *Server) handleEPUBFile(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		writeErr(w, http.StatusNotFound, err)
+		writeSafeErr(w, http.StatusNotFound, user, err, "EPUB entry not found")
 		return
 	}
 	// Raw EPUB entries are fetched by foliate-js as bytes/text and wrapped in blob: URLs.
@@ -275,7 +278,7 @@ func (s *Server) handleGetProgress(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.DB.GetProgress(user.ID, slug)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to load progress")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"progress": p})
@@ -313,6 +316,18 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 	if req.Finished && finishedAt == "" {
 		finishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
+	updatedAt := strings.TrimSpace(req.UpdatedAt)
+	if updatedAt != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, updatedAt)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid updated_at timestamp (expected RFC3339)"))
+			return
+		}
+		updatedAt = parsed.UTC().Format(time.RFC3339Nano)
+	} else if req.OnlyIfNewer {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("updated_at is required when only_if_newer is true"))
+		return
+	}
 	clientID := textnorm.TruncateRunes(strings.TrimSpace(req.ClientID), 128)
 	req.ClientID = clientID
 	p := db.ProgressRow{
@@ -323,7 +338,7 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		PositionMS:  req.PositionMS,
 		Device:      "varrovox",
 		FinishedAt:  finishedAt,
-		UpdatedAt:   textnorm.TruncateRunes(strings.TrimSpace(req.UpdatedAt), 64),
+		UpdatedAt:   updatedAt,
 	}
 	if book, err := s.DB.GetBook(slug); err == nil && book != nil {
 		if p.FinishedAt != "" {
@@ -342,7 +357,7 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 	if req.OnlyIfNewer {
 		updated, cur, err := s.DB.UpsertProgressIfNewer(p)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+			writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to save progress")
 			return
 		}
 		if updated && cur != nil && s.Hub != nil {
@@ -361,7 +376,7 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.UpsertProgress(p); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to save progress")
 		return
 	}
 	cur, _ := s.DB.GetProgress(user.ID, slug)
@@ -383,7 +398,7 @@ func (s *Server) handleDeleteProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.DeleteProgress(user.ID, slug); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to delete progress")
 		return
 	}
 	if s.Hub != nil {
@@ -406,7 +421,7 @@ func (s *Server) handleListAnnotations(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.DB.ListAnnotations(slug, user.ID, user.IsAdmin)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to list annotations")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"annotations": items})
@@ -472,7 +487,7 @@ func (s *Server) handleCreateAnnotation(w http.ResponseWriter, r *http.Request) 
 		UpdatedAt:   now,
 	}
 	if err := s.DB.CreateAnnotation(row); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to create annotation")
 		return
 	}
 	writeJSON(w, http.StatusCreated, row)
@@ -504,7 +519,7 @@ func (s *Server) handleUpdateAnnotation(w http.ResponseWriter, r *http.Request) 
 	}
 	updated, err := s.DB.UpdateAnnotation(slug, id, user.ID, user.IsAdmin, req.Note, req.Color, req.Resolved)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to update annotation")
 		return
 	}
 	if updated == nil {
@@ -521,7 +536,7 @@ func (s *Server) handleDeleteAnnotation(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.DB.DeleteAnnotation(slug, r.PathValue("id"), user.ID, user.IsAdmin); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to delete annotation")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -535,12 +550,12 @@ func (s *Server) handleExportAnnotationsMD(w http.ResponseWriter, r *http.Reques
 	}
 	detail, err := s.Lib.GetBookDetail(slug)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+		writeSafeErr(w, http.StatusNotFound, user, err, "book not found")
 		return
 	}
 	items, err := s.DB.ListAnnotations(slug, user.ID, user.IsAdmin)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to list annotations")
 		return
 	}
 	chTitle := map[string]string{}

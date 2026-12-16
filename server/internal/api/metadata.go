@@ -322,27 +322,47 @@ func (s *Server) handleStartMetadataEnrich(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	seriesSlug := strings.TrimSpace(req.SeriesSlug)
+	if seriesSlug != "" {
+		if err := fsutil.ValidateSlug(seriesSlug); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid series_slug: %w", err))
+			return
+		}
+	}
+	cleanSlugs := make([]string, 0, len(req.Slugs))
+	for _, sl := range req.Slugs {
+		sl = strings.TrimSpace(sl)
+		if sl == "" {
+			continue
+		}
+		if err := fsutil.ValidateSlug(sl); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid book slug: %w", err))
+			return
+		}
+		cleanSlugs = append(cleanSlugs, sl)
+	}
+
 	jobSlug := "library"
 	sourceTitle := "Library metadata"
-	if seriesSlug := strings.TrimSpace(req.SeriesSlug); seriesSlug != "" {
+	if seriesSlug != "" {
 		jobSlug = "series:" + seriesSlug
 		if sr, err := s.DB.GetSeriesBySlug(seriesSlug); err == nil && sr != nil {
 			sourceTitle = sr.Name
 		}
-	} else if len(req.Slugs) == 1 {
-		jobSlug = req.Slugs[0]
+	} else if len(cleanSlugs) == 1 {
+		jobSlug = cleanSlugs[0]
 		if b, err := s.DB.GetBook(jobSlug); err == nil && b != nil {
 			sourceTitle = b.Title
 		}
-	} else if len(req.Slugs) > 1 {
-		sourceTitle = fmt.Sprintf("%d selected books", len(req.Slugs))
+	} else if len(cleanSlugs) > 1 {
+		sourceTitle = fmt.Sprintf("%d selected books", len(cleanSlugs))
 	} else if req.Scope == "missing_cover" {
 		sourceTitle = "Missing book covers"
 	}
 
 	params := map[string]any{
-		"slugs":        req.Slugs,
-		"series_slug":  strings.TrimSpace(req.SeriesSlug),
+		"slugs":        cleanSlugs,
+		"series_slug":  seriesSlug,
 		"scope":        req.Scope,
 		"provider":     req.Provider,
 		"overwrite":    req.Overwrite,

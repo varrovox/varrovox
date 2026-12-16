@@ -154,7 +154,7 @@ func (a *App) cmdUsers(ctx context.Context, args []string) error {
 		}
 		id := strings.TrimSpace(rest[0])
 		if a.Global.DryRun {
-			return a.emitJSON(map[string]any{"dry_run": true, "method": http.MethodDelete, "path": "/api/users/" + id})
+			return a.emitJSON(map[string]any{"dry_run": true, "method": http.MethodDelete, "path": "/api/users/" + url.PathEscape(id)})
 		}
 		c, _, err := a.client()
 		if err != nil {

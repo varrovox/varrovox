@@ -1760,8 +1760,12 @@ type discoveredUnits struct {
 	paired       []pairedUnit
 }
 
-func readIgnorePatterns(dir string) []string {
-	f, err := os.Open(filepath.Join(dir, ".varrovoxignore"))
+func readIgnorePatterns(rootPath, dir string) []string {
+	ignorePath := filepath.Join(dir, ".varrovoxignore")
+	if ok, _ := fsutil.IsPathInsideDir(rootPath, ignorePath); !ok {
+		return nil
+	}
+	f, err := os.Open(ignorePath)
 	if err != nil {
 		return nil
 	}
@@ -1811,7 +1815,7 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 			return nil
 		}
 		ignores := inheritedIgnores
-		if local := readIgnorePatterns(dir); len(local) > 0 {
+		if local := readIgnorePatterns(rootPath, dir); len(local) > 0 {
 			ignores = append(append([]string(nil), inheritedIgnores...), local...)
 		}
 
@@ -1847,11 +1851,13 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 			if fsutil.IsExternalEbookExt(name) {
 				if wantEPUB {
 					if ok, _ := fsutil.IsPathInsideDir(rootPath, full); ok {
-						directEPUBs = append(directEPUBs, epubUnit{
-							path:    full,
-							size:    info.Size(),
-							mtimeNS: info.ModTime().UnixNano(),
-						})
+						if st, sErr := os.Stat(full); sErr == nil && !st.IsDir() && st.Size() > 0 {
+							directEPUBs = append(directEPUBs, epubUnit{
+								path:    full,
+								size:    st.Size(),
+								mtimeNS: st.ModTime().UnixNano(),
+							})
+						}
 					}
 				} else {
 					skippedByExt[ext]++
@@ -1861,10 +1867,12 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 			if fsutil.IsAudioExt(name) {
 				if wantAudio {
 					if ok, _ := fsutil.IsPathInsideDir(rootPath, full); ok {
-						directAudioFiles = append(directAudioFiles, full)
-						directAudioSize += info.Size()
-						if mt := info.ModTime().UnixNano(); mt > directAudioMtime {
-							directAudioMtime = mt
+						if st, sErr := os.Stat(full); sErr == nil && !st.IsDir() && st.Size() > 0 {
+							directAudioFiles = append(directAudioFiles, full)
+							directAudioSize += st.Size()
+							if mt := st.ModTime().UnixNano(); mt > directAudioMtime {
+								directAudioMtime = mt
+							}
 						}
 					}
 				} else {
@@ -1904,6 +1912,10 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 			if len(discDirs) > 0 && len(nonDiscAudioDirs) == 0 {
 				sort.Slice(discDirs, func(i, j int) bool { return NaturalLess(discDirs[i], discDirs[j]) })
 				for _, sd := range discDirs {
+					discIgnores := ignores
+					if localDisc := readIgnorePatterns(rootPath, sd); len(localDisc) > 0 {
+						discIgnores = append(append([]string(nil), ignores...), localDisc...)
+					}
 					_ = filepath.WalkDir(sd, func(p string, d fs.DirEntry, err error) error {
 						if err != nil {
 							return nil
@@ -1914,12 +1926,21 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 							}
 							return nil
 						}
+						if p != sd {
+							relP, _ := filepath.Rel(rootPath, p)
+							if matchesAnyGlob(d.Name(), relP, discIgnores) {
+								if d.IsDir() {
+									return filepath.SkipDir
+								}
+								return nil
+							}
+						}
 						if d.IsDir() {
 							return nil
 						}
 						if fsutil.IsAudioExt(d.Name()) {
 							if ok, _ := fsutil.IsPathInsideDir(rootPath, p); ok {
-								if info, iErr := d.Info(); iErr == nil && info.Size() > 0 {
+								if st, sErr := os.Stat(p); sErr == nil && !st.IsDir() && st.Size() > 0 {
 									collapsedAudio = append(collapsedAudio, p)
 								}
 							}

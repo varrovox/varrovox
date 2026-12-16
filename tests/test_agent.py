@@ -661,6 +661,12 @@ class TestHybridM4BPackaging(unittest.TestCase):
             if os.name == "posix":
                 self.assertIn("chmod 600", buf.getvalue())
 
+    def test_malformed_lease_payload_returns_false_without_crashing(self):
+        client = AgentClient("http://127.0.0.1:8080", "tok", "w1")
+        pool = mock.MagicMock()
+        self.assertFalse(agent_mod.process_lease(client, pool, {}))
+        self.assertFalse(agent_mod.process_lease(client, pool, {"lease_id": "   "}))
+
 
 if __name__ == "__main__":
     unittest.main()

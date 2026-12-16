@@ -107,9 +107,13 @@ _SVG_NS = "http://www.w3.org/2000/svg"
 _STRIP_TAGS = frozenset({
     "script", "iframe", "frame", "frameset", "object", "embed", "applet",
     "base", "form", "input", "button", "textarea", "select",
-    "set", "animate", "animatetransform", "animatemotion", "handler", "foreignobject",
+    "set", "animate", "animatecolor", "animatetransform", "animatemotion", "handler", "foreignobject",
 })
-_STRIP_ATTRS = frozenset({"srcset", "ping", "background", "action", "formaction"})
+_STRIP_ATTRS = frozenset({"srcset", "imagesrcset", "ping", "background", "action", "formaction", "base"})
+_SVG_URL_ATTRS = frozenset({
+    "fill", "stroke", "filter", "clip-path", "mask",
+    "marker-start", "marker-mid", "marker-end", "cursor",
+})
 
 
 def _empty_xhtml_root() -> etree._Element:
@@ -119,17 +123,21 @@ def _empty_xhtml_root() -> etree._Element:
 
 
 _CSS_COMMENT_RE = re.compile(r"/\*[\s\S]*?(?:\*/|$)")
+_CSS_LINE_CONT_RE = re.compile(r"\\(?:\r\n|[\r\n\f])")
 _CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f]))")
-_CSS_IMPORT_RE = re.compile(r"@import\b(?:[^;\"']|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')*(?:;|$)", re.I)
+_CSS_IMPORT_RE = re.compile(r"@import\b(?:[^;\"']|\"(?:\\[\s\S]|[^\"\\])*\"|'(?:\\[\s\S]|[^'\\])*')*(?:;|$)", re.I)
 _CSS_EXTERNAL_URL_RE = re.compile(
-    r"\b(?:url|src)\(\s*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)",
+    r"\b(?:url|src)\(\s*(?:\"(?:\\[\s\S]|[^\"\\])*\"|'(?:\\[\s\S]|[^'\\])*'|[^)]*)\s*\)",
     re.I,
 )
 _CSS_IMAGE_SET_START_RE = re.compile(r"(?<![a-zA-Z0-9_-])(?:-[a-z]+-)?image-set\(", re.I)
-_CSS_QUOTED_STR_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
+_CSS_QUOTED_STR_RE = re.compile(r"\"(?:\\[\s\S]|[^\"\\])*\"|'(?:\\[\s\S]|[^'\\])*'")
 
 
 def _unescape_css(text: str, *, preserve_quotes: bool) -> str:
+    # CSS Syntax §4.3.5: a backslash followed by a newline inside strings is a line continuation.
+    text = _CSS_LINE_CONT_RE.sub("", text)
+
     def _sub(m: re.Match) -> str:
         hex_part = m.group(1)
         if hex_part is not None:
@@ -190,7 +198,17 @@ def _sanitize_css_image_sets(css: str) -> str:
                     depth -= 1
             i += 1
         inner = css[m.end() : i - 1 if depth == 0 else i]
-        unsafe = any(not _is_safe_css_uri(qm.group(0)) for qm in _CSS_QUOTED_STR_RE.finditer(inner))
+        if quote:
+            parts.append("none")
+            pos = i
+            continue
+        matched = list(_CSS_QUOTED_STR_RE.finditer(inner))
+        remainder = _CSS_QUOTED_STR_RE.sub("", inner)
+        unsafe = (
+            '"' in remainder
+            or "'" in remainder
+            or any(not _is_safe_css_uri(qm.group(0)) for qm in matched)
+        )
         parts.append("none" if unsafe else css[m.start() : i])
         pos = i
     return "".join(parts)
@@ -278,6 +296,11 @@ def _sanitize_xml_tree(root: etree._Element, *, allow_external_links: bool) -> e
                 continue
             if attr_local == "style":
                 el.attrib[attr_name] = _sanitize_css_text(el.attrib.get(attr_name) or "")
+                continue
+            if attr_local in _SVG_URL_ATTRS:
+                raw_svg_val = el.attrib.get(attr_name) or ""
+                if "(" in raw_svg_val or "\\" in raw_svg_val:
+                    el.attrib[attr_name] = _sanitize_css_text(raw_svg_val)
                 continue
             if attr_local == "href":
                 raw_href = el.attrib.get(attr_name) or ""
@@ -378,7 +401,7 @@ def _html_to_xhtml(node: etree._Element) -> etree._Element:
                         new_el.set(f"{{{EPUB_NS}}}{attr_name}", clean_v)
                 elif k.startswith("xml:"):
                     attr_name = clean_xml_text(k[4:])
-                    if re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", attr_name):
+                    if attr_name.lower() != "base" and re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", attr_name):
                         new_el.set(f"{{http://www.w3.org/XML/1998/namespace}}{attr_name}", clean_v)
                 continue
             clean_k = clean_xml_text(k)

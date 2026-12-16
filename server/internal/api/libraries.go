@@ -69,22 +69,32 @@ func (s *Server) isConfinedToMediaRoot(targetPath string) (string, error) {
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
 		return "", fmt.Errorf("library path must be an absolute path")
 	}
+	var rootRes string
+	if s.Cfg.MediaRoot != "" {
+		var err error
+		rootRes, err = filepath.EvalSymlinks(s.Cfg.MediaRoot)
+		if err != nil {
+			return "", fmt.Errorf("media root unavailable")
+		}
+		// Reject lexically out-of-root paths BEFORE touching the filesystem so callers cannot
+		// use error messages as an existence or file-vs-directory oracle outside VARROVOX_MEDIA_ROOT.
+		if !fsutil.PathAtOrInsideDir(s.Cfg.MediaRoot, cleaned) && !fsutil.PathAtOrInsideDir(rootRes, cleaned) {
+			return "", fmt.Errorf("path must stay inside VARROVOX_MEDIA_ROOT (%s)", s.Cfg.MediaRoot)
+		}
+	}
 	resolved, err := filepath.EvalSymlinks(cleaned)
 	if err != nil {
+		if s.Cfg.MediaRoot != "" {
+			return "", fmt.Errorf("path must stay inside VARROVOX_MEDIA_ROOT (%s) and be an accessible directory", s.Cfg.MediaRoot)
+		}
 		return "", fmt.Errorf("path not accessible: %w", err)
+	}
+	if rootRes != "" && !fsutil.PathAtOrInsideDir(rootRes, resolved) {
+		return "", fmt.Errorf("path must stay inside VARROVOX_MEDIA_ROOT (%s)", s.Cfg.MediaRoot)
 	}
 	st, err := os.Stat(resolved)
 	if err != nil || !st.IsDir() {
 		return "", fmt.Errorf("path is not a directory")
-	}
-	if s.Cfg.MediaRoot != "" {
-		rootRes, err := filepath.EvalSymlinks(s.Cfg.MediaRoot)
-		if err != nil {
-			return "", fmt.Errorf("media root unavailable")
-		}
-		if !fsutil.PathAtOrInsideDir(rootRes, resolved) {
-			return "", fmt.Errorf("path must stay inside VARROVOX_MEDIA_ROOT (%s)", s.Cfg.MediaRoot)
-		}
 	}
 	return resolved, nil
 }

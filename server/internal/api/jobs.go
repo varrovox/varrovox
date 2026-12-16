@@ -46,7 +46,7 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		list, err = s.DB.ListJobsWithRecent(fetchLimit)
 	}
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to list jobs")
 		return
 	}
 	if !user.IsAdmin {
@@ -82,7 +82,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	}
 	j, err := s.DB.GetJob(id)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to load job")
 		return
 	}
 	if j == nil {

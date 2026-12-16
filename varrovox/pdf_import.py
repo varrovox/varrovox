@@ -12,11 +12,14 @@ and non-fiction books) into clean, TTS-friendly reflowable EPUB3:
 """
 from __future__ import annotations
 
+import contextlib
 import html
 import io
 import logging
 import re
 import sys
+import threading
+import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,8 +41,101 @@ from .xmlutil import (
     title_from_filename,
 )
 
-# Safety cap preventing multi-thousand-page PDFs from wedging the single-threaded worker
+# Safety caps preventing huge or decompression-bomb PDFs from wedging/OOMing the worker
 MAX_PDF_PAGES = 2000
+MAX_PDF_STREAM_BYTES = 64 * 1024 * 1024         # 64 MiB per decoded PDF stream
+MAX_PDF_TOTAL_DECODED_BYTES = 256 * 1024 * 1024 # 256 MiB cumulative decoded streams per PDF
+MAX_PDF_FILTER_CHAIN = 8
+_PDF_DECODE_LOCK = threading.Lock()
+
+
+class _BoundedPdfZlib:
+    """Drop-in zlib proxy enforcing per-stream and cumulative decompression caps inside pdfminer."""
+
+    def __init__(self, budget: list[int], max_stream: int = MAX_PDF_STREAM_BYTES):
+        self._budget = budget
+        self._max_stream = max_stream
+
+    def decompress(self, data: bytes, wbits: int = zlib.MAX_WBITS, bufsize: int = zlib.DEF_BUF_SIZE) -> bytes:
+        dobj = zlib.decompressobj(wbits)
+        limit = min(self._max_stream, max(0, self._budget[0]))
+        out = dobj.decompress(data, limit + 1)
+        if len(out) > limit or dobj.unconsumed_tail:
+            raise ValueError(f"PDF FlateDecode stream exceeds decompression limit ({self._max_stream} bytes)")
+        tail = dobj.flush(limit - len(out) + 1)
+        total = len(out) + len(tail)
+        if total > limit:
+            raise ValueError(f"PDF FlateDecode stream exceeds decompression limit ({self._max_stream} bytes)")
+        self._budget[0] -= total
+        return out + tail
+
+    def __getattr__(self, name: str):
+        return getattr(zlib, name)
+
+
+@contextlib.contextmanager
+def _bounded_pdfminer_decode(
+    max_stream: int = MAX_PDF_STREAM_BYTES,
+    max_total: int = MAX_PDF_TOTAL_DECODED_BYTES,
+):
+    """Bound pdfminer FlateDecode, corrupted-stream fallback, and chained filters against OOM bombs."""
+    import pdfminer.pdftypes as pt
+
+    with _PDF_DECODE_LOCK:
+        orig_zlib = pt.zlib
+        orig_corrupted = pt.decompress_corrupted
+        orig_decode = pt.PDFStream.decode
+        budget = [max_total]
+
+        def _bounded_corrupted(data: bytes) -> bytes:
+            dobj = zlib.decompressobj()
+            limit = min(max_stream, max(0, budget[0]))
+            out = bytearray()
+            mv = memoryview(data)
+            i = 0
+            n = len(mv)
+            try:
+                while i < n:
+                    step = 4096 if (n - i) > 4100 else 1
+                    rem = limit - len(out)
+                    chunk = dobj.decompress(mv[i : i + step], rem + 1)
+                    if len(out) + len(chunk) > limit or dobj.unconsumed_tail:
+                        raise ValueError(f"PDF FlateDecode stream exceeds decompression limit ({max_stream} bytes)")
+                    out.extend(chunk)
+                    i += step
+            except zlib.error:
+                if i < n - 3:
+                    raise
+            budget[0] -= len(out)
+            return bytes(out)
+
+        def _bounded_stream_decode(self) -> None:
+            filters = self.get_filters()
+            if len(filters) > MAX_PDF_FILTER_CHAIN:
+                raise ValueError(f"PDF stream filter chain too deep ({len(filters)} > {MAX_PDF_FILTER_CHAIN})")
+            orig_decode(self)
+            decoded = self.data
+            if decoded is not None:
+                if len(decoded) > max_stream:
+                    self.data = None
+                    raise ValueError(f"PDF decoded stream exceeds {max_stream} byte limit")
+                # Non-Flate filters (LZW/RunLength/etc.) aren't charged through _BoundedPdfZlib.
+                has_flate = any(f in pt.LITERALS_FLATE_DECODE for f, _ in filters)
+                if not has_flate:
+                    budget[0] -= len(decoded)
+                    if budget[0] < 0:
+                        self.data = None
+                        raise ValueError(f"PDF cumulative decoded streams exceed {max_total} byte limit")
+
+        pt.zlib = _BoundedPdfZlib(budget, max_stream=max_stream)
+        pt.decompress_corrupted = _bounded_corrupted
+        pt.PDFStream.decode = _bounded_stream_decode
+        try:
+            yield
+        finally:
+            pt.zlib = orig_zlib
+            pt.decompress_corrupted = orig_corrupted
+            pt.PDFStream.decode = orig_decode
 
 _LIGATURES = str.maketrans({**LIGATURES, "\u00a0": " "})
 
@@ -203,7 +299,7 @@ def _extract_pdf_document(src_path: Path) -> tuple[dict, list[tuple[int, str, in
     pages: list[_PdfPageData] = []
     laparams = LAParams(line_margin=0.4, char_margin=2.0, word_margin=0.1, boxes_flow=0.5)
 
-    with src_path.open("rb") as f:
+    with _bounded_pdfminer_decode(), src_path.open("rb") as f:
         parser = PDFParser(f)
         try:
             doc = PDFDocument(parser)

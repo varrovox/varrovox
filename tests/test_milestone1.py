@@ -716,6 +716,133 @@ class TestUntrustedEpubPaths(unittest.TestCase):
                 self.assertIn(b"http://www.w3.org/2000/svg", good_svg)
                 self.assertNotIn(b"<script", good_svg)
 
+    def test_pass7_css_continuations_svg_attrs_lexicon_apostrophe_toml_and_bombs(self):
+        import tomllib
+        import zlib
+        from unittest import mock
+
+        from varrovox import audiobook as ab_mod
+        from varrovox.convert import _bounded_kindleunpack_zlib
+        from varrovox.pdf_import import _bounded_pdfminer_decode
+        from varrovox.segment import _sanitize_css_text, parse_xhtml, sanitize_svg
+        from varrovox.text import Lexicon
+
+        # 1. CSS line continuations inside @import and image-set() must not bypass sanitizer.
+        css_attack = '@import "\\\nhttps://evil.example/a.css"; .x { background: image-set("\\\nhttps://evil.example/t.png" 1x); }'
+        sanitized_css = _sanitize_css_text(css_attack)
+        self.assertNotIn("evil.example", sanitized_css)
+        self.assertNotIn("@import", sanitized_css.lower())
+
+        # 2. SVG URL presentation attrs, <link imagesrcset>, xml:base, and <animateColor> are neutralized.
+        svg_raw = (
+            b'<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/">'
+            b'<animateColor attributeName="fill" values="red;blue"/>'
+            b'<rect fill="url(https://evil.example/p.svg#g)" filter="url(#local)" width="1" height="1"/>'
+            b'</svg>'
+        )
+        svg_out = sanitize_svg(svg_raw).decode("utf-8")
+        self.assertNotIn("evil.example", svg_out)
+        self.assertNotIn("animateColor", svg_out)
+        self.assertNotIn("xml:base", svg_out)
+        self.assertIn("url(#local)", svg_out)
+
+        xhtml_raw = (
+            b'<html xmlns="http://www.w3.org/1999/xhtml" xml:base="https://evil.example/">'
+            b'<head><link rel="preload" as="image" imagesrcset="https://evil.example/px.png 1x"/></head>'
+            b'<body><p>Hello.</p></body></html>'
+        )
+        xhtml_out = etree.tostring(parse_xhtml(xhtml_raw), encoding="unicode")
+        self.assertNotIn("evil.example", xhtml_out)
+        self.assertNotIn("imagesrcset", xhtml_out)
+
+        # 3. Straight-apostrophe lexicon entries match both straight and curly apostrophes without KeyError.
+        with tempfile.TemporaryDirectory() as tmp:
+            lex_path = Path(tmp) / "lexicon.toml"
+            lex_path.write_text(
+                'lang = "a"\n'
+                '["O\'Neill"]\n'
+                'say = "Oh Neel"\n'
+                '[BadNum]\n'
+                'ph = { a = 123 }\n'
+                'say = 456\n',
+                encoding="utf-8",
+            )
+            lex = Lexicon([lex_path], "a")
+            self.assertIn("Oh Neel", lex.apply("Meet O'Neill and O’Neill."))
+            self.assertEqual(lex.apply("Literal O']Neill stays safe."), "Literal O']Neill stays safe.")
+
+            # 4. Lazy extraction with force=False and pre-existing empty voice / [pauses] stays valid TOML.
+            epub_p = Path(tmp) / "src.epub"
+            with zipfile.ZipFile(epub_p, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr(
+                    "META-INF/container.xml",
+                    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+                )
+                zf.writestr(
+                    "OEBPS/content.opf",
+                    '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Lazy</dc:title><dc:identifier id="uid">1</dc:identifier></metadata>'
+                    '<manifest>'
+                    '<item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>'
+                    '<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+                    '</manifest>'
+                    '<spine><itemref idref="c1"/></spine></package>',
+                )
+                zf.writestr(
+                    "OEBPS/nav.xhtml",
+                    '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+                    '<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Chapter 1</a></li></ol></nav></body></html>',
+                )
+                zf.writestr("OEBPS/ch1.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Body text.</p></body></html>')
+
+            books_dir = Path(tmp) / "books"
+            bdir = books_dir / "lazy-book"
+            bdir.mkdir(parents=True)
+            (bdir / "book.toml").write_text(
+                'title = "Lazy"\nauthor = "Author"\nvoice = ""\nlang = ""\nchapters = []\n\n[pauses]\n',
+                encoding="utf-8",
+            )
+            extract(epub_p, slug="lazy-book", force=False, copy_epub=False, books_dir=books_dir)
+            parsed = tomllib.loads((bdir / "book.toml").read_text(encoding="utf-8"))
+            self.assertTrue(parsed.get("voice"))
+            self.assertTrue(parsed.get("source_epub"))
+            self.assertEqual(len(parsed.get("chapters") or []), 1)
+
+        # 5. probe_track tolerates ffprobe "N/A" strings for duration/bit_rate/sample_rate.
+        fake_probe = json.dumps({
+            "format": {"duration": "N/A", "bit_rate": "N/A"},
+            "streams": [{"codec_type": "audio", "codec_name": "opus", "duration": "12.5", "sample_rate": "N/A", "channels": 2, "bit_rate": "N/A"}],
+            "chapters": [],
+        })
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=fake_probe, stderr="")):
+            tr = ab_mod.probe_track(Path("/tmp/demo.opus"))
+            self.assertEqual(tr.duration_ms, 12500)
+            self.assertEqual(tr.bit_rate, 0)
+            self.assertEqual(tr.sample_rate, 0)
+            self.assertEqual(tr.channels, 2)
+
+        # 6. Bounded PDF FlateDecode rejects decompression bombs before allocating unbounded RAM.
+        import pdfminer.pdftypes as pt
+
+        bomb = zlib.compress(b"A" * (2 * 1024 * 1024))
+        with _bounded_pdfminer_decode(max_stream=64 * 1024, max_total=64 * 1024):
+            with self.assertRaises(ValueError):
+                pt.zlib.decompress(bomb)
+
+        # 7. Bounded MOBI HUFF/CDIC rejects cyclic dictionary references cleanly.
+        import mobi.mobi_uncompress as mu
+
+        with _bounded_kindleunpack_zlib():
+            reader = mu.HuffcdicReader.__new__(mu.HuffcdicReader)
+            reader.dict1 = [(1, 1, 1 << 31)] * 256
+            reader.mincode = [0] * 33
+            reader.maxcode = [1 << 31] * 33
+            reader.dictionary = [(b"\x00", 0)]
+            with self.assertRaises(ValueError):
+                reader.unpack(b"\x00")
+
 
 class TestRealEpubEndToEnd(unittest.TestCase):
     def test_epub2_multi_spine_and_epub3_readaloud_builds(self):

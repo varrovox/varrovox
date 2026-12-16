@@ -73,6 +73,7 @@ type Manager struct {
 	ProbeM4BSlug          func(ctx context.Context, path string) (string, error)
 	HotfixPublishDebounce time.Duration
 
+	queueOpMu        sync.Mutex // serializes queue DB/memory transitions (Enqueue, Retry, CancelQueued); always acquired before mu
 	mu               sync.Mutex
 	highQ            []string
 	lowQ             []string
@@ -182,42 +183,47 @@ func (m *Manager) EnqueueWithPriority(bookSlug, kind string, params any, priorit
 	if priority {
 		j.ProgressMsg = "Priority queued"
 	}
+	m.queueOpMu.Lock()
 	if err := m.DB.CreateJob(j); err != nil {
+		m.queueOpMu.Unlock()
 		return nil, err
 	}
 	m.pushQueue(j.ID, priority)
+	m.queueOpMu.Unlock()
 	m.Hub.Publish("job_updated", j)
 	return &j, nil
 }
 
 // Retry re-queues a failed or cancelled job, preserving any checkpointed completed chapters.
 func (m *Manager) Retry(jobID string) (*db.JobRow, error) {
+	m.queueOpMu.Lock()
 	m.mu.Lock()
 	_, running := m.cancels[jobID]
 	alreadyQueued := m.queued[jobID]
 	m.mu.Unlock()
 	if alreadyQueued || running {
+		m.queueOpMu.Unlock()
 		return m.DB.GetJob(jobID)
 	}
 
-	j, err := m.DB.GetJob(jobID)
-	if err != nil || j == nil {
+	j, transitioned, err := m.DB.TransitionJobForRetry(jobID)
+	if err != nil {
+		m.queueOpMu.Unlock()
+		return nil, err
+	}
+	if j == nil {
+		m.queueOpMu.Unlock()
 		return nil, fmt.Errorf("job %q not found", jobID)
 	}
-	if j.Status == model.JobStatusRunning || j.Status == model.JobStatusQueued {
+	if !transitioned {
+		m.queueOpMu.Unlock()
+		if j.Status == model.JobStatusRunning || j.Status == model.JobStatusQueued {
+			return j, nil
+		}
+		if j.Status == model.JobStatusDone {
+			return nil, fmt.Errorf("job %q is already complete", jobID)
+		}
 		return j, nil
-	}
-	if j.Status == model.JobStatusDone {
-		return nil, fmt.Errorf("job %q is already complete", jobID)
-	}
-	j.Status = model.JobStatusQueued
-	j.Error = ""
-	j.Attempts = 0
-	j.StartedAt = ""
-	j.FinishedAt = ""
-	j.ProgressMsg = "Retrying"
-	if err := m.DB.UpdateJob(*j); err != nil {
-		return nil, err
 	}
 
 	m.mu.Lock()
@@ -232,6 +238,7 @@ func (m *Manager) Retry(jobID string) (*db.JobRow, error) {
 		}
 	}
 	m.mu.Unlock()
+	m.queueOpMu.Unlock()
 	select {
 	case m.wakeCh <- struct{}{}:
 	default:
@@ -296,8 +303,9 @@ func (m *Manager) Cancel(jobID string) error {
 }
 
 // CancelQueued drains all waiting (queued) jobs and marks them cancelled in SQLite
-// without interrupting any currently running job.
+// without interrupting any currently running job or racing with concurrent Enqueue/Retry calls.
 func (m *Manager) CancelQueued() (int64, error) {
+	m.queueOpMu.Lock()
 	m.mu.Lock()
 	m.highQ = nil
 	m.lowQ = nil
@@ -309,6 +317,7 @@ func (m *Manager) CancelQueued() (int64, error) {
 	m.mu.Unlock()
 
 	cancelled, err := m.DB.CancelQueuedJobs(runningIDs)
+	m.queueOpMu.Unlock()
 	if err != nil {
 		return 0, err
 	}

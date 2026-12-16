@@ -503,6 +503,7 @@ export interface ServerMeta {
   all_tags: string[];
   all_genres?: string[];
   worker: { running: boolean; pid?: number; idle_sec?: number; mode: string; remote?: RemoteWorkerInfo[] };
+  source_url?: string;
 }
 
 export interface DiscoverItem {

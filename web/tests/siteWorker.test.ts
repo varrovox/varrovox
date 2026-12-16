@@ -62,13 +62,16 @@ test('site worker serves Safari-compatible 206 Partial Content and preserves hea
   assert.equal(res206.headers.get('X-Content-Type-Options'), 'nosniff');
   assert.deepEqual(new Uint8Array(await res206.arrayBuffer()), new Uint8Array([0, 1]));
 
-  // Unsatisfiable range returns 416 with Content-Range: bytes */total
+  // Unsatisfiable range returns 416 with Content-Range: bytes */total and non-cacheable headers
   const res416 = await worker.fetch(
     new Request('https://varrovox.com/assets/demo-passage.mp3', { headers: { Range: 'bytes=50-60' } }),
     env
   );
   assert.equal(res416.status, 416);
   assert.equal(res416.headers.get('Content-Range'), 'bytes */10');
+  assert.equal(res416.headers.get('Cache-Control'), 'no-store');
+  assert.equal(res416.headers.get('ETag'), null);
+  assert.equal(res416.headers.get('Content-Type'), null);
 
   // If-Range ETag mismatch returns full 200 OK
   const resMismatch = await worker.fetch(

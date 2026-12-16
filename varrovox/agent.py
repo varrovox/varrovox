@@ -206,6 +206,10 @@ class _BoundedDecompressStream:
         return chunk
 
 
+def _redact_text_userinfo(text: str) -> str:
+    return re.sub(r"(https?://)([^/\s@]+)@", r"\1***@", str(text))
+
+
 def _redact_url_userinfo(raw_url: str) -> str:
     p = urllib.parse.urlsplit(raw_url.rstrip("/"))
     if not p.username and not p.password:
@@ -369,10 +373,11 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         src = urllib.parse.urlsplit(req.full_url)
         dst = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
         if (src.scheme.lower(), src.netloc.lower()) != (dst.scheme.lower(), dst.netloc.lower()):
+            safe_dst = _redact_url_userinfo(f"{dst.scheme}://{dst.netloc}")
             raise urllib.error.HTTPError(
-                req.full_url,
+                _redact_url_userinfo(req.full_url),
                 code,
-                f"refusing cross-origin redirect to {dst.scheme}://{dst.netloc}",
+                f"refusing cross-origin redirect to {safe_dst}",
                 headers,
                 fp,
             )
@@ -679,7 +684,7 @@ class _LeaseHeartbeat:
                     self.cancel_event.set()
                     break
             except Exception as exc:
-                _log(f"heartbeat warning for lease {self.lease_id[:8]}: {exc}")
+                _log(f"heartbeat warning for lease {self.lease_id[:8]}: {_redact_text_userinfo(exc)}")
                 self._last_sent = time.monotonic()
 
     def stop(self):
@@ -715,11 +720,17 @@ def process_lease(
     keepalive_interval: float | None = None,
 ) -> bool:
     """Execute one claimed chapter render lease end-to-end. Returns True if uploaded cleanly."""
-    lease_id = str(lease["lease_id"])
+    if not isinstance(lease, dict) or not str(lease.get("lease_id") or "").strip():
+        _log(f"ignoring malformed lease payload from /worker/claim: {type(lease).__name__}")
+        return False
+    lease_id = str(lease["lease_id"]).strip()
     slug = str(lease.get("slug") or "")
     title = str(lease.get("title") or "")
     bundle_url = str(lease.get("bundle_url") or f"/worker/leases/{lease_id}/bundle")
-    lease_ttl = int(lease.get("lease_ttl_sec") or 60)
+    try:
+        lease_ttl = max(5, int(lease.get("lease_ttl_sec") or 60))
+    except (TypeError, ValueError):
+        lease_ttl = 60
     stop_ev = stop_event or threading.Event()
     cancel_ev = threading.Event()
 
@@ -734,9 +745,9 @@ def process_lease(
         keepalive_interval=keepalive_interval,
     )
 
-    with caffeinate_while_active(enabled=use_caffeinate), tempfile.TemporaryDirectory(prefix="varrovox-agent-") as tmp:
-        work_dir = Path(tmp)
-        try:
+    try:
+        with caffeinate_while_active(enabled=use_caffeinate), tempfile.TemporaryDirectory(prefix="varrovox-agent-") as tmp:
+            work_dir = Path(tmp)
             if stop_ev.is_set():
                 raise LeaseCancelledError("agent shutting down")
 
@@ -831,28 +842,28 @@ def process_lease(
             )
             return True
 
-        except LeaseCancelledError as exc:
-            hb.stop()
-            if stop_ev.is_set() and not cancel_ev.is_set():
-                _log(f"releasing lease {lease_id[:8]} due to shutdown ({exc})")
-                try:
-                    client.fail(lease_id, str(exc), retryable=True)
-                except Exception:
-                    pass
-            else:
-                _log(f"aborted lease {lease_id[:8]} ({exc})")
-            return False
-
-        except (Exception, SystemExit) as exc:
-            hb.stop()
-            traceback.print_exc(file=sys.stderr)
-            err_msg = format_exception(exc)
-            _log(f"lease {lease_id[:8]} failed: {err_msg}")
+    except LeaseCancelledError as exc:
+        hb.stop()
+        if stop_ev.is_set() and not cancel_ev.is_set():
+            _log(f"releasing lease {lease_id[:8]} due to shutdown ({exc})")
             try:
-                client.fail(lease_id, err_msg, retryable=not isinstance(exc, BundleSecurityError))
-            except Exception as fail_exc:
-                _log(f"could not report failure for lease {lease_id[:8]}: {fail_exc}")
-            return False
+                client.fail(lease_id, str(exc), retryable=True)
+            except Exception:
+                pass
+        else:
+            _log(f"aborted lease {lease_id[:8]} ({exc})")
+        return False
+
+    except (Exception, SystemExit) as exc:
+        hb.stop()
+        traceback.print_exc(file=sys.stderr)
+        err_msg = _redact_text_userinfo(format_exception(exc))
+        _log(f"lease {lease_id[:8]} failed: {err_msg}")
+        try:
+            client.fail(lease_id, err_msg, retryable=not isinstance(exc, BundleSecurityError))
+        except Exception as fail_exc:
+            _log(f"could not report failure for lease {lease_id[:8]}: {_redact_text_userinfo(fail_exc)}")
+        return False
 
 
 def run_agent(
@@ -886,9 +897,11 @@ def run_agent(
             "prefer https:// or an encrypted LAN/Tailscale tunnel"
         )
     stop_event = threading.Event()
+    received_signal: list[int] = []
 
     def _on_signal(signum, _frame):
-        _log(f"received signal {signum}; shutting down...")
+        # Avoid writing to stderr inside a signal handler (reentrancy hazard with heartbeat thread).
+        received_signal.append(signum)
         stop_event.set()
 
     prev_int = signal.signal(signal.SIGINT, _on_signal)
@@ -927,7 +940,7 @@ def run_agent(
                 lease = client.claim(wname, caps, wait_sec=wait_sec)
                 backoff_s = 2.0
             except Exception as exc:
-                safe_exc = re.sub(r"(https?://)([^/\s@]+)@", r"\1***@", str(exc))
+                safe_exc = _redact_text_userinfo(exc)
                 if isinstance(exc, AgentHTTPError) and exc.status in (401, 403, 404):
                     _log(
                         f"server rejected /worker/claim ({safe_exc}); check VARROVOX_WORKER_TOKEN "
@@ -951,11 +964,16 @@ def run_agent(
                     break
                 continue
 
-            process_lease(client, pool, lease, stop_event=stop_event)
+            try:
+                process_lease(client, pool, lease, stop_event=stop_event)
+            except Exception as exc:
+                _log(f"unexpected error handling lease: {_redact_text_userinfo(exc)}")
             last_work_at = time.monotonic()
             if once:
                 break
     finally:
+        if received_signal:
+            _log(f"received signal {received_signal[-1]}; shutting down...")
         pool.release_tts()
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)

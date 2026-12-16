@@ -915,8 +915,12 @@ func applyContainerRuleDSharedPrefix(sibs []folderBookUnit, cleanFolderName, nor
 	}
 
 	chosenSeries := prefixDisplay[bestPref]
+	chosenFirst := ""
+	if runes := []rune(chosenSeries); len(runes) > 0 {
+		chosenFirst = string(runes[0])
+	}
 	if cleanFolderName != "" && !IsJunkSeriesName(cleanFolderName) && !isAuthorContainerDir &&
-		(strings.Contains(normFolderKey, bestPref) || strings.HasPrefix(strings.ToLower(cleanFolderName), strings.ToLower(chosenSeries[:1]))) &&
+		(strings.Contains(normFolderKey, bestPref) || (chosenFirst != "" && strings.HasPrefix(strings.ToLower(cleanFolderName), strings.ToLower(chosenFirst)))) &&
 		!reCatalogDirKeywords.MatchString(cleanFolderName) {
 		if len(cleanFolderName) >= len(chosenSeries) && len(cleanFolderName) <= len(chosenSeries)+12 {
 			chosenSeries = cleanFolderName

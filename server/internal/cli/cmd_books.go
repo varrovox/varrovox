@@ -445,6 +445,7 @@ func (a *App) cmdBooksImportAudio(ctx context.Context, args []string) error {
 	}
 	var job model.JobRow
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/import-audio", req, &job); err != nil {
+		_ = c.DoJSON(context.Background(), http.MethodDelete, "/api/uploads/"+url.PathEscape(uploadID), nil, nil)
 		return err
 	}
 	return a.handleMaybeWaitJob(ctx, c, &job, wait)
@@ -611,7 +612,7 @@ func (a *App) cmdBooksUpdate(ctx context.Context, args []string) error {
 		return a.emitJSON(map[string]any{
 			"dry_run": true,
 			"method":  http.MethodPatch,
-			"path":    "/api/books/" + slug + "/config",
+			"path":    "/api/books/" + url.PathEscape(slug) + "/config",
 			"patch":   patch,
 		})
 	}

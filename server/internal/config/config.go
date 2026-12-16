@@ -36,6 +36,7 @@ type Config struct {
 	ParallelLocalAssist bool
 	DevOrigin           string
 	PublicURL           string // optional canonical http(s) origin for OPDS/Kobo/sync links (VARROVOX_PUBLIC_URL)
+	SourceURL           string // optional http(s) URL to Corresponding Source (VARROVOX_SOURCE_URL, AGPLv3 §13)
 
 	LLMProvider string
 	LLMAPIKey   string
@@ -105,6 +106,7 @@ func Load() Config {
 		ParallelLocalAssist:  parseBoolEnv(getEnv("PARALLEL_LOCAL_ASSIST"), true),
 		DevOrigin:            strings.TrimSpace(getEnv("DEV_ORIGIN")),
 		PublicURL:            strings.TrimRight(strings.TrimSpace(getEnv("PUBLIC_URL")), "/"),
+		SourceURL:            strings.TrimSpace(getEnv("SOURCE_URL")),
 		LLMProvider:          getEnv("LLM_PROVIDER"),
 		LLMAPIKey:          getEnv("LLM_API_KEY"),
 		LLMModel:           getEnv("LLM_MODEL"),
@@ -223,6 +225,12 @@ func (c Config) Validate() error {
 			u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
 			strings.Contains(u.Host, "*") {
 			return fmt.Errorf("VARROVOX_PUBLIC_URL must be an exact http(s) origin (e.g. https://books.example.com), got %q", c.PublicURL)
+		}
+	}
+	if c.SourceURL != "" {
+		u, err := url.Parse(c.SourceURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return fmt.Errorf("VARROVOX_SOURCE_URL must be a valid http(s) URL, got %q", c.SourceURL)
 		}
 	}
 	return nil

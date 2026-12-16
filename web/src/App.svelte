@@ -170,8 +170,24 @@
   let activeDownload = $derived(activeDownloads[0] ?? null);
   let activeSection = $derived(resolveActiveSection(route, nav.bookReturnPath));
   let showOfflineStatus = $derived(
-    offline.supported && (offline.isOffline || activeDownloads.length > 0 || offline.pendingSyncCount > 0)
+    !library.authExpired &&
+      offline.supported &&
+      (offline.isOffline || activeDownloads.length > 0 || offline.pendingSyncCount > 0)
   );
+
+  $effect(() => {
+    if (library.authExpired) {
+      offlineOpen = false;
+      syncOpen = false;
+      tokensOpen = false;
+      requestsOpen = false;
+      addBookOpen = false;
+      librariesOpen = false;
+      organizeOpen = false;
+      usersOpen = false;
+      jobsOpen = false;
+    }
+  });
 
   let activeReadBook = $derived.by(() => {
     if (route.name !== 'read') return null;
@@ -903,6 +919,7 @@
               seriesList={library.seriesList}
               books={library.books}
               loading={!library.booksLoaded}
+              authExpired={library.authExpired}
               isAdmin={library.isAdmin}
               navPos={nav.currentNavPos}
               restoreViewState={nav.arrivalKind === 'history'}
@@ -919,6 +936,7 @@
               authorsList={library.authorsList}
               books={library.books}
               loading={!library.booksLoaded}
+              authExpired={library.authExpired}
               navPos={nav.currentNavPos}
               restoreViewState={nav.arrivalKind === 'history'}
               initialQueryString={nav.routeHashQuery}
@@ -933,6 +951,7 @@
               collectionsList={library.collectionsList}
               books={library.books}
               loading={!library.booksLoaded}
+              authExpired={library.authExpired}
               isAdmin={library.isAdmin}
               navPos={nav.currentNavPos}
               restoreViewState={nav.arrivalKind === 'history'}
@@ -1014,6 +1033,8 @@
 <ManageSheet
   bind:open={manageOpen}
   isAdmin={library.isAdmin}
+  authExpired={library.authExpired}
+  sourceUrl={library.meta?.source_url}
   showIdentity={library.showIdentity}
   userName={library.currentUser?.display_name || library.currentUser?.id || ''}
   offlineSupported={offline.supported}

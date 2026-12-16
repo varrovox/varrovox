@@ -127,10 +127,33 @@ export function audioBlobKey(slug: string, fname: string): string {
 }
 
 let activeDbUser = 'default';
+let dbDetached = false;
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 export function getOfflineDbUser(): string {
   return activeDbUser;
+}
+
+export function isOfflineDbDetached(): boolean {
+  return dbDetached;
+}
+
+/**
+ * Detach and close the active IndexedDB handle without deleting stored records so an
+ * expired session on a shared device cannot read or delete the previous user's offline data.
+ */
+export async function detachOfflineDbSession(): Promise<void> {
+  dbDetached = true;
+  const prev = dbPromise;
+  dbPromise = null;
+  if (prev) {
+    try {
+      const db = await prev;
+      db.close();
+    } catch {
+      // ignore failed previous open
+    }
+  }
 }
 
 /**
@@ -140,10 +163,11 @@ export function getOfflineDbUser(): string {
  */
 export async function setOfflineDbUser(userId: string | null | undefined): Promise<void> {
   const norm = normalizeOfflineUserId(userId);
-  if (norm === activeDbUser) return;
+  if (!dbDetached && norm === activeDbUser) return;
   const prev = dbPromise;
   dbPromise = null;
   activeDbUser = norm;
+  dbDetached = false;
   if (prev) {
     try {
       const db = await prev;
@@ -161,6 +185,9 @@ export function isIndexedDBAvailable(): boolean {
 function openDB(): Promise<IDBDatabase> {
   if (!isIndexedDBAvailable()) {
     return Promise.reject(new Error('Offline storage (IndexedDB) is not available in this browser'));
+  }
+  if (dbDetached) {
+    return Promise.reject(new Error('Offline storage is locked while signed out'));
   }
   if (dbPromise) return dbPromise;
   const expectedUser = activeDbUser;
@@ -186,6 +213,12 @@ function openDB(): Promise<IDBDatabase> {
     };
     req.onsuccess = () => {
       const db = req.result;
+      if (dbDetached) {
+        db.close();
+        if (dbPromise === p) dbPromise = null;
+        reject(new Error('Offline storage is locked while signed out'));
+        return;
+      }
       if (activeDbUser !== expectedUser) {
         db.close();
         resolve(openDB());

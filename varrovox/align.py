@@ -790,8 +790,12 @@ def align_book(
 
 def _stage_m4a_copies(src_dir: Path, prefix: str) -> Path:
     stage = Path(tempfile.mkdtemp(prefix=prefix))
-    for f in sorted(src_dir.glob("*.m4a")):
-        shutil.copy2(f, stage / f.name)
+    try:
+        for f in sorted(src_dir.glob("*.m4a")):
+            shutil.copy2(f, stage / f.name)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
     return stage
 
 
