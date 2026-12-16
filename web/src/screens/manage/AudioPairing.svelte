@@ -45,6 +45,7 @@
   let actionError = $state('');
 
   let replaceConfirmOpen = $state(false);
+  let replaceAudioConfirmOpen = $state(false);
   let pendingAfterReplace = $state<'' | 'upload' | 'link'>('');
   let unlinkConfirmOpen = $state(false);
   let revertConfirmOpen = $state(false);
@@ -67,6 +68,7 @@
       busyAction = '';
       actionError = '';
       replaceConfirmOpen = false;
+      replaceAudioConfirmOpen = false;
       pendingAfterReplace = '';
       unlinkConfirmOpen = false;
       revertConfirmOpen = false;
@@ -116,6 +118,7 @@
 
   function requestLinkBook() {
     if (uploading || busyAction) return;
+    if (heldByJob()) return;
     actionError = '';
     if (audioState.pairingNeedsReplaceConfirm) {
       pendingAfterReplace = 'link';
@@ -123,6 +126,25 @@
       return;
     }
     linkDialogOpen = true;
+  }
+
+  function requestUploadEpub() {
+    if (uploading || busyAction) return;
+    if (heldByJob()) return;
+    actionError = '';
+    epubInputEl?.click();
+  }
+
+  function requestReplaceAudio() {
+    if (uploading || busyAction) return;
+    if (heldByJob()) return;
+    actionError = '';
+    replaceAudioConfirmOpen = true;
+  }
+
+  function confirmReplaceAudio() {
+    // Open the native file picker synchronously within the confirm click gesture.
+    audioInputEl?.click();
   }
 
   function confirmReplaceChoice() {
@@ -374,7 +396,7 @@
         title="Upload an EPUB"
         subtitle="Attach a DRM-free EPUB to sync with this audiobook"
         disabled={uploading}
-        onclick={() => epubInputEl?.click()}
+        onclick={requestUploadEpub}
       >
         {#snippet trailing()}<Icon name="chevron-right" size="sm" />{/snippet}
       </ListRow>
@@ -383,7 +405,7 @@
           title="Link an ebook already in your library"
           subtitle="Combine and sync with an unmatched EPUB in your library"
           disabled={uploading}
-          onclick={() => (linkDialogOpen = true)}
+          onclick={requestLinkBook}
         >
           {#snippet trailing()}<Icon name="chevron-right" size="sm" />{/snippet}
         </ListRow>
@@ -448,7 +470,7 @@
               variant="secondary"
               busy={uploading}
               disabled={Boolean(busyAction)}
-              onclick={() => audioInputEl?.click()}
+              onclick={requestReplaceAudio}
             >
               {uploading ? 'Uploading…' : 'Replace audio'}
             </Button>
@@ -507,6 +529,14 @@
   onconfirm={confirmReplaceChoice}
   onafterconfirm={handleAfterReplaceConfirm}
   oncancel={() => (pendingAfterReplace = '')}
+/>
+
+<ConfirmDialog
+  bind:open={replaceAudioConfirmOpen}
+  title="Replace audiobook files?"
+  message="Uploads different audio files and re-syncs this book, replacing the existing imported audio and packaged downloads. Reading progress, highlights and bookmarks stay."
+  confirmLabel="Choose files"
+  onconfirm={confirmReplaceAudio}
 />
 
 <ConfirmDialog

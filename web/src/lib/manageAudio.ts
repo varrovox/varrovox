@@ -647,3 +647,40 @@ export function filterLinkCandidates(
     : eligible;
   return filtered.slice(0, 25);
 }
+
+export interface AutoPrepProviderInfo {
+  isCloud: boolean;
+  providerName: string;
+  defaultAutoPrep: boolean;
+  toggleLabel: string;
+  toggleHint: string;
+  studioHint: string;
+}
+
+export function describeAutoPrepProvider(provider?: string): AutoPrepProviderInfo {
+  const clean = (provider || '').trim().toLowerCase();
+  if (!clean || clean === 'local') {
+    return {
+      isCloud: false,
+      providerName: 'Local',
+      defaultAutoPrep: true,
+      toggleLabel: 'Auto-prep pronunciations',
+      toggleHint: 'Scan and apply local pronunciation fixes automatically before generating',
+      studioHint: 'Suggestions run locally on this server.',
+    };
+  }
+  const providerName =
+    clean === 'anthropic'
+      ? 'Anthropic'
+      : clean === 'openai'
+        ? 'OpenAI'
+        : provider!.trim();
+  return {
+    isCloud: true,
+    providerName,
+    defaultAutoPrep: false,
+    toggleLabel: `Auto-prep pronunciations (${providerName})`,
+    toggleHint: `Uses your configured ${providerName} account to scan and apply fixes automatically before generating`,
+    studioHint: `Suggestions use your configured ${providerName} account.`,
+  };
+}

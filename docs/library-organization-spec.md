@@ -187,8 +187,8 @@ Runs after each root scan (and on-demand via `POST /api/libraries/reorganize`) a
   - `GET /api/libraries/cleanup` — returns detected cleanup suggestions (duplicate series, duplicate authors, narrator-as-author candidates, large uncollapsed catalog folders)
   - `POST /api/libraries/reorganize` — runs the non-destructive Stage 2 heuristic pass across unlocked external books
 
-### OPDS 1.2 Navigation Feeds (`server/internal/api/opds.go`)
-- `GET /opds/{token}` — Root navigation catalog (`All Books`, `Series`, `Authors`, `Collections`, plus backward-compatible `?q=` search and direct acquisition fallback if `?all=1`)
+### OPDS 1.2 Feeds (`server/internal/api/opds.go`)
+- `GET /opds/{token}` — Direct Acquisition catalog of all visible books (with `?q=` search and subsection/facet links to `Series`, `Authors`, and `Collections` for maximum e-reader compatibility)
 - `GET /opds/{token}/series`, `/series/{slug}`, `/authors`, `/authors/{slug}`, `/collections`, `/collections/{slug}`
 
 ---

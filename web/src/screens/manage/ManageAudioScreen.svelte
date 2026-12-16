@@ -15,6 +15,7 @@
     buildNarrationSettingsPatch,
     computeManageAudioState,
     DEFAULT_VOICE_SAMPLE_TEXT,
+    describeAutoPrepProvider,
     draftFromNarrationConfig,
     findActiveAudioJob,
     hasNonDefaultPacing,
@@ -75,6 +76,7 @@
   let choosingChapters = $state(false);
   let setupMode = $state<'ai' | 'audiobook'>('ai');
   let autoPrep = $state(true);
+  let autoPrepTouched = false;
 
   // Shared preview sample state & cache between Voice section and CompareVoicesDialog.
   let sampleMode = $state<'book' | 'standard' | 'custom'>('standard');
@@ -91,8 +93,13 @@
     getEntitySlug: (d) => d.summary.slug,
     createDraft: (d) => draftFromNarrationConfig(d.config),
     rebaseDraft: (draft, prev, next) => rebaseNarrationDraft(draft, prev.config, next.config),
-    isDirty: (d, draft) =>
-      computeManageAudioState(d).showVoice && isNarrationSettingsDirty(d.config, draft),
+    isDirty: (d, draft) => {
+      const st = computeManageAudioState(d);
+      if (isFirstTimeNarrationSetup(st, findActiveAudioJob(jobs, slug)) && setupMode !== 'ai') {
+        return false;
+      }
+      return st.showVoice && isNarrationSettingsDirty(d.config, draft);
+    },
     loadErrorFallback: 'Couldn’t load narration settings.',
     onAdopted: (updated, { reset, sameSlug }) => {
       if (reset || !sameSlug) {
@@ -110,7 +117,8 @@
       pacingInitialized = false;
       choosingChapters = false;
       setupMode = 'ai';
-      autoPrep = true;
+      autoPrepTouched = false;
+      autoPrep = describeAutoPrepProvider(meta?.llm_provider).defaultAutoPrep;
       compareOpen = false;
       previewCache = {};
       sampleMode = 'standard';
@@ -127,6 +135,15 @@
   );
   let pageTitle = $derived(isFirstTimeSetup ? 'Add audio' : 'Narration and audio');
   let llmEnabled = $derived(Boolean(meta?.llm_enabled));
+  let llmProvider = $derived(meta?.llm_provider || '');
+  let autoPrepDefault = $derived(describeAutoPrepProvider(llmProvider).defaultAutoPrep);
+
+  $effect(() => {
+    const def = autoPrepDefault;
+    if (!autoPrepTouched) {
+      autoPrep = def;
+    }
+  });
   const setupModeOptions = [
     { value: 'ai', label: 'AI narration' },
     { value: 'audiobook', label: 'Existing audiobook' },
@@ -317,7 +334,11 @@
         voiceName={activeVoiceName}
         {isFirstTimeSetup}
         {llmEnabled}
+        {llmProvider}
         bind:autoPrep
+        onAutoPrepTouched={() => {
+          autoPrepTouched = true;
+        }}
         hasUnsavedSettings={ctrl.isDirty}
         {voiceSavedHint}
         onBeforeRender={ensureSavedBeforeRender}

@@ -6,6 +6,7 @@ import {
   findSegmentAtTime,
   formatRemainingClock,
   readingSentenceId,
+  resolveReaderTogglePlay,
   sanitizeExternalLinkUrl,
   seekStartMSForSeg,
 } from '../src/lib/readerSync.ts';
@@ -262,4 +263,91 @@ test('readingSentenceId follows narration while playing and the page while pause
   assert.equal(readingSentenceId(true, 'p015-s0040', 'p005-s0002'), 'p015-s0040');
   assert.equal(readingSentenceId(false, 'p015-s0040', ''), 'p015-s0040');
   assert.equal(readingSentenceId(true, '', 'p005-s0002'), 'p005-s0002');
+});
+
+test('resolveReaderTogglePlay restarts finished books, advances after end-of-chapter sleep, and preserves 12s resume heuristic', () => {
+  // Finished book at end -> restart from chapter 1
+  assert.equal(
+    resolveReaderTogglePlay({
+      isBookFinished: true,
+      chapterEndedAwaitingNext: false,
+      audioEnded: true,
+      hasActiveAudioOnVisibleChapter: true,
+      currentSec: 120,
+      durationSec: 120,
+      visibleSegStartMS: 118000,
+      hasNextPlayableChapter: false,
+    }),
+    'restart-book'
+  );
+  // Finished book where user navigated back to an earlier chapter -> play from visible
+  assert.equal(
+    resolveReaderTogglePlay({
+      isBookFinished: true,
+      chapterEndedAwaitingNext: false,
+      audioEnded: true,
+      hasActiveAudioOnVisibleChapter: false,
+      currentSec: 120,
+      durationSec: 120,
+      visibleSegStartMS: null,
+      hasNextPlayableChapter: false,
+    }),
+    'play-from-visible'
+  );
+  // Stopped at end of chapter (e.g. end-of-chapter sleep) with next chapter ready -> advance
+  assert.equal(
+    resolveReaderTogglePlay({
+      isBookFinished: false,
+      chapterEndedAwaitingNext: true,
+      audioEnded: true,
+      hasActiveAudioOnVisibleChapter: true,
+      currentSec: 60,
+      durationSec: 60,
+      visibleSegStartMS: 58000,
+      hasNextPlayableChapter: true,
+    }),
+    'advance-next-chapter'
+  );
+  // Stopped at end of final chapter without next -> restart book
+  assert.equal(
+    resolveReaderTogglePlay({
+      isBookFinished: false,
+      chapterEndedAwaitingNext: true,
+      audioEnded: true,
+      hasActiveAudioOnVisibleChapter: true,
+      currentSec: 60,
+      durationSec: 60,
+      visibleSegStartMS: 58000,
+      hasNextPlayableChapter: false,
+    }),
+    'restart-book'
+  );
+  // Paused mid-chapter near current time -> resume current
+  assert.equal(
+    resolveReaderTogglePlay({
+      isBookFinished: false,
+      chapterEndedAwaitingNext: false,
+      audioEnded: false,
+      hasActiveAudioOnVisibleChapter: true,
+      currentSec: 30,
+      durationSec: 120,
+      visibleSegStartMS: 32000,
+      hasNextPlayableChapter: true,
+    }),
+    'resume-current'
+  );
+  // Paused mid-chapter but paged >12s away -> jump to visible segment
+  assert.equal(
+    resolveReaderTogglePlay({
+      isBookFinished: false,
+      chapterEndedAwaitingNext: false,
+      audioEnded: false,
+      hasActiveAudioOnVisibleChapter: true,
+      currentSec: 30,
+      durationSec: 120,
+      visibleSegStartMS: 65000,
+      hasNextPlayableChapter: true,
+    }),
+    'jump-to-visible-segment'
+  );
 });

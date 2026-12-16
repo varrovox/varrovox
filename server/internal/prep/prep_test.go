@@ -261,3 +261,70 @@ func TestLLMHTTPClientBlocksRedirectsAndTruncatesErrors(t *testing.T) {
 		t.Fatalf("expected truncated upstream error, got length %d", len(err.Error()))
 	}
 }
+
+func TestBuildCompactScanPayloadExcludesBackmatterHeteronyms(t *testing.T) {
+	detail := &library.BookDetail{
+		Config: library.BookConfig{
+			Title: "Demo",
+			Lang:  "a",
+			Chapters: []library.ChapterConfig{
+				{Title: "Chapter 1", File: "01.md"},
+				{Title: "Notes", File: "02.md"},
+			},
+		},
+	}
+	scanDoc := map[string]any{
+		"unknown": []any{},
+		"heteronyms": []any{
+			map[string]any{
+				"word": "lead",
+				"variants": []any{
+					map[string]any{
+						"phonemes": "lˈɛd",
+						"count":    2,
+						"occurrences": []any{
+							map[string]any{"chapter_file": "01.md", "sentence_id": "p001-s0001", "text": "Lead pipe."},
+							map[string]any{"chapter_file": "02.md", "sentence_id": "p002-s0001", "text": "Lead footnote."},
+						},
+					},
+				},
+			},
+			map[string]any{
+				"word": "wind",
+				"variants": []any{
+					map[string]any{
+						"phonemes": "wˈɪnd",
+						"count":    1,
+						"occurrences": []any{
+							map[string]any{"chapter_file": "02.md", "sentence_id": "p002-s0002", "text": "Wind backmatter only."},
+						},
+					},
+				},
+			},
+		},
+		"refs":    []any{},
+		"symbols": []any{},
+	}
+
+	payload := buildCompactScanPayload(detail, scanDoc)
+	hets, ok := payload["heteronyms"].([]any)
+	if !ok {
+		t.Fatalf("expected heteronyms slice, got %T", payload["heteronyms"])
+	}
+	if len(hets) != 1 {
+		t.Fatalf("expected backmatter-only heteronym excluded, got %d: %+v", len(hets), hets)
+	}
+	lead := hets[0].(map[string]any)
+	if lead["word"] != "lead" {
+		t.Fatalf("expected lead heteronym, got %v", lead["word"])
+	}
+	vars := lead["variants"].([]any)
+	v0 := vars[0].(map[string]any)
+	occs := v0["occurrences"].([]any)
+	if len(occs) != 1 || v0["count"] != 1 {
+		t.Fatalf("expected 1 non-backmatter occurrence for lead, got count=%v occs=%+v", v0["count"], occs)
+	}
+	if occs[0].(map[string]any)["chapter_file"] != "01.md" {
+		t.Fatalf("expected 01.md occurrence kept, got %+v", occs[0])
+	}
+}

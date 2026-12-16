@@ -26,6 +26,7 @@
   interface Props {
     open?: boolean;
     activeEnrichJob?: JobRow | null;
+    discoverEnabled?: boolean;
     onLibraryChanged?: () => void;
     onJobCreated?: (job: JobRow) => void;
     onNotify: (msg: string, isErr?: boolean) => void;
@@ -34,6 +35,7 @@
   let {
     open = $bindable(false),
     activeEnrichJob = null,
+    discoverEnabled = true,
     onLibraryChanged,
     onJobCreated,
     onNotify,
@@ -63,6 +65,9 @@
   let swapTarget = $state<CleanupSuggestion | null>(null);
   let swapDialogOpen = $state(false);
   let swapFocusIdx = 0;
+
+  let mergeTarget = $state<{ suggestion: CleanupSuggestion; idx: number } | null>(null);
+  let mergeConfirmOpen = $state(false);
 
   let dialogRef = $state<Dialog | null>(null);
   let sheetScopeEl = $state<HTMLDivElement | null>(null);
@@ -123,15 +128,15 @@
     try {
       const [cleanupRes, statsRes] = await Promise.allSettled([
         api.listCleanupSuggestions(),
-        api.getMetadataStats(),
+        discoverEnabled ? api.getMetadataStats() : Promise.resolve(null),
       ]);
       if (seq !== reloadSeq) return;
 
       const cleanupOk = cleanupRes.status === 'fulfilled';
-      const statsOk = statsRes.status === 'fulfilled';
+      const statsOk = discoverEnabled && statsRes.status === 'fulfilled' && statsRes.value !== null;
 
-      if (!cleanupOk && !statsOk && !hasLoadedOnce) {
-        const err = cleanupRes.reason ?? statsRes.reason;
+      if (!cleanupOk && (!discoverEnabled || !statsOk) && !hasLoadedOnce) {
+        const err = cleanupRes.reason ?? (statsRes.status === 'rejected' ? statsRes.reason : null);
         loadError =
           err instanceof Error && err.message
             ? err.message
@@ -160,8 +165,8 @@
         }
       }
 
-      if (sSeq === statsSeq) {
-        if (statsOk) {
+      if (sSeq === statsSeq && discoverEnabled) {
+        if (statsOk && statsRes.status === 'fulfilled' && statsRes.value) {
           metadataStats = statsRes.value;
           hasLoadedStats = true;
           statsError = '';
@@ -343,10 +348,17 @@
     }
   }
 
-  async function applyMergeSuggestion(s: CleanupSuggestion, idx: number) {
+  function requestMergeSuggestion(s: CleanupSuggestion, idx: number) {
     if (busySuggestionId) return;
+    mergeTarget = { suggestion: s, idx };
+    mergeConfirmOpen = true;
+  }
+
+  async function confirmMergeSuggestion() {
+    const target = mergeTarget;
+    if (!target || busySuggestionId) return;
+    const { suggestion: s } = target;
     busySuggestionId = s.id;
-    let removed = false;
     try {
       if (s.kind === 'merge_series' && s.target_slug && s.source_slug) {
         await api.mergeSeries(s.target_slug, s.source_slug);
@@ -358,18 +370,19 @@
         onNotify(`Merged “${s.source_name || s.source_slug}” into “${s.target_name || s.target_slug}”`);
       }
       cleanupSuggestions = cleanupSuggestions.filter((x) => x.id !== s.id);
-      removed = true;
       await reload(true);
       onLibraryChanged?.();
-    } catch (e: unknown) {
-      onNotify(e instanceof Error && e.message ? e.message : 'Cleanup action failed', true);
     } finally {
       busySuggestionId = '';
     }
-    if (removed) {
-      await tick();
+  }
+
+  function handleAfterMergeSuggestion() {
+    const idx = mergeTarget?.idx ?? 0;
+    mergeTarget = null;
+    void tick().then(() => {
       focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="cleanup-ignore"]', idx);
-    }
+    });
   }
 
   function openSwapDialog(s: CleanupSuggestion, idx: number) {
@@ -453,7 +466,8 @@
         </Button>
       </div>
     {:else}
-      <section class="org-section" aria-labelledby="org-enrich-heading">
+      {#if discoverEnabled || activeEnrichJob}
+        <section class="org-section" aria-labelledby="org-enrich-heading">
         <h3
           id="org-enrich-heading"
           class="org-section-title"
@@ -530,9 +544,13 @@
             </Button>
           </div>
         {/if}
-      </section>
+        </section>
+      {/if}
 
-      <section class="org-section org-section-divided" aria-labelledby="org-smart-heading">
+      <section
+        class={['org-section', { 'org-section-divided': discoverEnabled || Boolean(activeEnrichJob) }]}
+        aria-labelledby="org-smart-heading"
+      >
         <h3 id="org-smart-heading" class="org-section-title">Smart organize</h3>
         <p class="org-copy">
           Detects numbered series folders, fixes broken or repeated tags, cleans narrator/author swaps, and collapses huge publisher catalogs into collections. Your files on disk are never touched, and manually edited fields stay locked.
@@ -602,7 +620,7 @@
                       busy={rowBusy}
                       disabled={otherBusy}
                       ariaLabel={rowBusy ? `Merging ${s.title}` : `Merge series: ${s.title}`}
-                      onclick={() => void applyMergeSuggestion(s, idx)}
+                      onclick={() => requestMergeSuggestion(s, idx)}
                     >
                       {rowBusy ? 'Merging…' : 'Merge series'}
                     </Button>
@@ -612,7 +630,7 @@
                       busy={rowBusy}
                       disabled={otherBusy}
                       ariaLabel={rowBusy ? `Merging ${s.title}` : `Merge author: ${s.title}`}
-                      onclick={() => void applyMergeSuggestion(s, idx)}
+                      onclick={() => requestMergeSuggestion(s, idx)}
                     >
                       {rowBusy ? 'Merging…' : 'Merge author'}
                     </Button>
@@ -659,6 +677,20 @@
   message="Series, authors and collections are regrouped across the library. Files on disk are not touched, and fields you edited by hand stay as they are."
   confirmLabel="Run"
   onconfirm={runSmartOrganize}
+/>
+
+<ConfirmDialog
+  bind:open={mergeConfirmOpen}
+  title={mergeTarget?.suggestion.kind === 'merge_author' ? 'Merge author?' : 'Merge series?'}
+  message={mergeTarget
+    ? `Merge “${mergeTarget.suggestion.source_name || mergeTarget.suggestion.source_slug || ''}” into “${mergeTarget.suggestion.target_name || mergeTarget.suggestion.target_slug || ''}”? Its books move there and the duplicate ${mergeTarget.suggestion.kind === 'merge_author' ? 'author' : 'series'} is removed.`
+    : ''}
+  confirmLabel="Merge"
+  onconfirm={confirmMergeSuggestion}
+  onafterconfirm={handleAfterMergeSuggestion}
+  oncancel={() => {
+    mergeTarget = null;
+  }}
 />
 
 <NarratorMoveDialog

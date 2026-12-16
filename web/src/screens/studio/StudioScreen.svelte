@@ -22,6 +22,7 @@
   import { splitDisplayTitle } from '../../lib/format';
   import {
     computeManageAudioState,
+    describeAutoPrepProvider,
     findActiveAudioJob,
     inferVoiceOption,
     voiceDisplayName,
@@ -203,6 +204,8 @@
   let bookLang = $derived(detail?.config.lang || 'b');
 
   let llmEnabled = $derived(Boolean(meta?.llm_enabled));
+  let llmProvider = $derived(meta?.llm_provider || '');
+  let autoPrepInfo = $derived(describeAutoPrepProvider(llmProvider));
   let activeScanJob = $derived(findActiveStudioJob(jobs, slug, 'scan'));
   let activePrepJob = $derived(findActiveStudioJob(jobs, slug, 'prep_ai'));
   let activeRenderJob = $derived(findActiveAudioJob(jobs, slug));
@@ -1083,6 +1086,10 @@
         </span>
       </div>
 
+      {#if llmEnabled}
+        <p class="st-provider-note">{autoPrepInfo.studioHint}</p>
+      {/if}
+
       {#if proofPlaying}
         <p class="st-proof-status" role="status">
           {proofCount > 0
@@ -1301,6 +1308,7 @@
           {proposals}
           scriptsByChapter={proposalScripts}
           {llmEnabled}
+          {llmProvider}
           prepJob={activePrepJob}
           {prepBusy}
           {scanned}
@@ -1410,7 +1418,9 @@
     gap: var(--space-2);
   }
 
-  .st-action-note {
+  .st-action-note,
+  .st-provider-note {
+    margin: 0;
     font-family: var(--font-sans);
     font-size: var(--text-xs);
     line-height: var(--leading-snug);

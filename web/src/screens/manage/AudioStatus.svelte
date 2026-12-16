@@ -1,7 +1,11 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { api, jobKindLabel, type BookDetail, type JobRow } from '../../lib/api';
-  import { formatGenerateMissingLabel, type ManageAudioState } from '../../lib/manageAudio';
+  import {
+    describeAutoPrepProvider,
+    formatGenerateMissingLabel,
+    type ManageAudioState,
+  } from '../../lib/manageAudio';
   import { Button, ConfirmDialog, ToggleRow, focusIsLost } from '../../lib/ui';
   import JobProgressCard from '../../components/JobProgressCard.svelte';
 
@@ -14,7 +18,9 @@
     voiceName?: string;
     isFirstTimeSetup?: boolean;
     llmEnabled?: boolean;
+    llmProvider?: string;
     autoPrep?: boolean;
+    onAutoPrepTouched?: () => void;
     hasUnsavedSettings?: boolean;
     voiceSavedHint?: boolean;
     onBeforeRender?: () => Promise<boolean>;
@@ -34,7 +40,9 @@
     voiceName = '',
     isFirstTimeSetup = false,
     llmEnabled = false,
+    llmProvider = '',
     autoPrep = $bindable(true),
+    onAutoPrepTouched,
     hasUnsavedSettings = false,
     voiceSavedHint = false,
     onBeforeRender,
@@ -94,6 +102,7 @@
     Boolean(!audioState.isImported && !audioState.needsExtract && voiceName && audioState.renderedChapters > 0)
   );
   let showAutoPrepToggle = $derived(Boolean(isFirstTimeSetup && llmEnabled && !activeJob));
+  let autoPrepInfo = $derived(describeAutoPrepProvider(llmProvider));
 
   async function handleGenerateMissing() {
     if (startingRender || activeJob) return;
@@ -187,9 +196,10 @@
   {#if showAutoPrepToggle}
     <div class="as-prep-toggle">
       <ToggleRow
-        label="Auto-prep pronunciations"
-        hint="Scan and apply curated pronunciation fixes automatically before generating"
+        label={autoPrepInfo.toggleLabel}
+        hint={autoPrepInfo.toggleHint}
         bind:checked={autoPrep}
+        onchange={() => onAutoPrepTouched?.()}
       />
     </div>
   {/if}

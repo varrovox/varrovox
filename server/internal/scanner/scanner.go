@@ -109,13 +109,19 @@ func (s *Service) SeedEnvRoots(ebookDirs, audiobookDirs, mixedDirs []string, aut
 	if err != nil {
 		return err
 	}
-	hasPublishTarget := false
-	for _, r := range existing {
-		if r.PublishTarget {
-			hasPublishTarget = true
+
+	// Clear from_env on roots that were removed from environment variables so admins can edit/delete them.
+	for i := range existing {
+		if existing[i].FromEnv && !seenPath[existing[i].Path] {
+			existing[i].FromEnv = false
+			if err := s.DB.UpsertLibraryRoot(existing[i]); err != nil {
+				return err
+			}
 		}
 	}
 
+	// Pass 1: reconcile env roots that already exist in DB (updating writability / publish target first).
+	var newSpecs []seedSpec
 	for _, sp := range specs {
 		writable := fsutil.ProbeDirWritable(sp.path)
 		cur, _ := s.DB.GetLibraryRootByPath(sp.path)
@@ -129,8 +135,28 @@ func (s *Service) SeedEnvRoots(ebookDirs, audiobookDirs, mixedDirs []string, aut
 			if err := s.DB.UpsertLibraryRoot(*cur); err != nil {
 				return err
 			}
+			for i := range existing {
+				if existing[i].ID == cur.ID {
+					existing[i] = *cur
+					break
+				}
+			}
 			continue
 		}
+		newSpecs = append(newSpecs, sp)
+	}
+
+	hasPublishTarget := false
+	for _, r := range existing {
+		if r.PublishTarget {
+			hasPublishTarget = true
+			break
+		}
+	}
+
+	// Pass 2: insert newly added env roots.
+	for _, sp := range newSpecs {
+		writable := fsutil.ProbeDirWritable(sp.path)
 		overlapsExisting := false
 		for _, ex := range existing {
 			if fsutil.PathsOverlap(ex.Path, sp.path) {
@@ -165,6 +191,7 @@ func (s *Service) SeedEnvRoots(ebookDirs, audiobookDirs, mixedDirs []string, aut
 		if err := s.DB.UpsertLibraryRoot(row); err != nil {
 			return err
 		}
+		existing = append(existing, row)
 	}
 	return nil
 }

@@ -1117,3 +1117,49 @@ func TestParseEPUBRejectsNonFiniteSeriesIndex(t *testing.T) {
 		t.Fatalf("expected non-finite SeriesIndex to be ignored (0), got %v", meta.SeriesIndex)
 	}
 }
+
+func TestSeedEnvRootsClearsFromEnvWhenRemoved(t *testing.T) {
+	tmp := t.TempDir()
+	database, err := db.Open(filepath.Join(tmp, "varrovox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	dirA := filepath.Join(tmp, "ebooks-a")
+	dirB := filepath.Join(tmp, "ebooks-b")
+	_ = os.MkdirAll(dirA, 0o755)
+	_ = os.MkdirAll(dirB, 0o755)
+	if res, err := filepath.EvalSymlinks(dirA); err == nil {
+		dirA = res
+	}
+	if res, err := filepath.EvalSymlinks(dirB); err == nil {
+		dirB = res
+	}
+
+	hub := events.NewHub()
+	defer hub.Close()
+	svc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), hub, 0)
+
+	if err := svc.SeedEnvRoots([]string{dirA, dirB}, nil, nil, false, false); err != nil {
+		t.Fatalf("SeedEnvRoots initial: %v", err)
+	}
+	rA, _ := database.GetLibraryRootByPath(dirA)
+	rB, _ := database.GetLibraryRootByPath(dirB)
+	if rA == nil || !rA.FromEnv || rB == nil || !rB.FromEnv {
+		t.Fatalf("expected both roots FromEnv=true, got rA=%+v rB=%+v", rA, rB)
+	}
+
+	// Remove dirA from env config and re-seed: dirA must clear FromEnv so admins can edit/delete it.
+	if err := svc.SeedEnvRoots([]string{dirB}, nil, nil, false, false); err != nil {
+		t.Fatalf("SeedEnvRoots after removal: %v", err)
+	}
+	rA, _ = database.GetLibraryRootByPath(dirA)
+	rB, _ = database.GetLibraryRootByPath(dirB)
+	if rA == nil || rA.FromEnv {
+		t.Fatalf("expected removed env root dirA to have FromEnv=false, got %+v", rA)
+	}
+	if rB == nil || !rB.FromEnv {
+		t.Fatalf("expected retained env root dirB to keep FromEnv=true, got %+v", rB)
+	}
+}

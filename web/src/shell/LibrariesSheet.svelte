@@ -84,6 +84,8 @@
   let missingBooks = $state<BookSummary[]>([]);
   let missingOpen = $state(false);
   let pruneAllConfirmOpen = $state(false);
+  let pruneOneTarget = $state<{ book: BookSummary; idx: number } | null>(null);
+  let pruneOneConfirmOpen = $state(false);
   let hiddenBooks = $state<BookSummary[]>([]);
   let hiddenOpen = $state(false);
   let liveProgress = $state<Record<string, ScanProgressEvent>>({});
@@ -486,32 +488,37 @@
     }
   }
 
-  async function pruneMissingBook(b: BookSummary, idx: number) {
+  function requestPruneMissingBook(b: BookSummary, idx: number) {
     if (busyAction) return;
+    pruneOneTarget = { book: b, idx };
+    pruneOneConfirmOpen = true;
+  }
+
+  async function confirmPruneMissingBook() {
+    const target = pruneOneTarget;
+    if (!target || busyAction) return;
+    const b = target.book;
     busyAction = { id: b.slug, kind: 'prune_missing' };
-    let removed = false;
     try {
       const res = await api.pruneMissingBooks([b.slug]);
       missingBooks = res.remaining || missingBooks.filter((x) => x.slug !== b.slug);
-      removed = res.removed > 0;
-      if (removed) {
+      if (res.removed > 0) {
         onLibraryChanged?.();
         onNotify(`Removed missing entry “${displayTitle(b, b.slug)}”`);
       } else {
-        onNotify(`Could not remove “${displayTitle(b, b.slug)}” right now`, true);
+        throw new Error(`Could not remove “${displayTitle(b, b.slug)}” right now`);
       }
-    } catch (e: unknown) {
-      onNotify(
-        e instanceof Error && e.message ? e.message : 'Could not remove missing entry',
-        true
-      );
     } finally {
       busyAction = null;
     }
-    if (removed) {
-      await tick();
+  }
+
+  function handleAfterPruneMissingBook() {
+    const idx = pruneOneTarget?.idx ?? 0;
+    pruneOneTarget = null;
+    void tick().then(() => {
       focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="missing-remove"]', idx);
-    }
+    });
   }
 
   async function confirmPruneAllMissing() {
@@ -803,7 +810,7 @@
                       busy={pruneBusy}
                       disabled={Boolean(busyAction) && !pruneBusy}
                       ariaLabel={pruneBusy ? `Removing ${title}` : `Remove ${title}`}
-                      onclick={() => void pruneMissingBook(b, idx)}
+                      onclick={() => requestPruneMissingBook(b, idx)}
                     >
                       {pruneBusy ? 'Removing…' : 'Remove'}
                     </Button>
@@ -891,6 +898,21 @@
   onafterconfirm={handleRemoveDone}
   oncancel={() => {
     removeTarget = null;
+  }}
+/>
+
+<ConfirmDialog
+  bind:open={pruneOneConfirmOpen}
+  title="Remove missing entry?"
+  message={pruneOneTarget
+    ? `Removes the stale library entry for “${displayTitle(pruneOneTarget.book, pruneOneTarget.book.slug)}”. Reading progress and notes for this entry are cleared; files on disk are not touched.`
+    : ''}
+  confirmLabel="Remove"
+  tone="danger"
+  onconfirm={confirmPruneMissingBook}
+  onafterconfirm={handleAfterPruneMissingBook}
+  oncancel={() => {
+    pruneOneTarget = null;
   }}
 />
 

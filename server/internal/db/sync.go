@@ -112,7 +112,7 @@ type KoboBookState struct {
 
 func (d *DB) SetKoboBook(userID, bookSlug string, enabled bool) error {
 	userID = normUserID(userID)
-	now := nowUTC()
+	now := nowUTCNano()
 	removed := 0
 	if !enabled {
 		removed = 1

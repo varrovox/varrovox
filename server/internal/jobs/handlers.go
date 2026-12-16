@@ -285,15 +285,8 @@ func (m *Manager) runExtract(ctx context.Context, j *db.JobRow, params map[strin
 		extRes, err = m.Worker.Extract(ctx, epubPath, slug, force)
 	}
 	if err != nil {
-		// Clean up temp upload on user cancel or permanent failure; keep on server shutdown so resume works.
-		if !m.shuttingDown.Load() {
-			if cleanupUpload {
-				_ = os.Remove(epubPath)
-			}
-			if cleanupDir != "" {
-				_ = os.RemoveAll(cleanupDir)
-			}
-		}
+		// Keep temp upload files on disk so failed/cancelled jobs can be retried;
+		// they are cleaned up on success, Remove/Clear, or stale-upload pruning.
 		return nil, err
 	}
 	j.BookSlug = extRes.Slug
@@ -405,14 +398,27 @@ func (m *Manager) runRender(ctx context.Context, j *db.JobRow, params map[string
 			if prepErr != nil {
 				return nil, false, fmt.Errorf("auto-prep failed: %w", prepErr)
 			}
-			applied, _, _ := m.Prep.ApplyAllPendingProposals(j.BookSlug, "accept")
+			applied, failed, applyErr := m.Prep.ApplyAllPendingProposals(j.BookSlug, "accept")
+			if applyErr != nil {
+				return nil, false, fmt.Errorf("applying auto-prep proposals failed: %w", applyErr)
+			}
+			if failed > 0 {
+				log.Printf("[jobs] auto-prep for %s: applied %d proposal(s), %d failed", j.BookSlug, applied, failed)
+			}
 			params["auto_prep_done"] = true
 			params["auto_prep_applied"] = applied
+			if failed > 0 {
+				params["auto_prep_failed"] = failed
+			}
 			if pb, err := json.Marshal(params); err == nil {
 				j.ParamsJSON = string(pb)
 			}
-			if applied > 0 {
+			if applied > 0 && failed > 0 {
+				updateProgress(16, fmt.Sprintf("Applied %d pronunciation fix(es) (%d skipped); starting audio…", applied, failed))
+			} else if applied > 0 {
 				updateProgress(16, fmt.Sprintf("Applied %d pronunciation fix(es); starting audio…", applied))
+			} else if failed > 0 {
+				updateProgress(16, fmt.Sprintf("Pronunciation check complete (%d proposal(s) could not be applied); starting audio…", failed))
 			} else {
 				updateProgress(16, "Pronunciation check complete; starting audio…")
 			}
@@ -725,9 +731,8 @@ func (m *Manager) runImportAudio(ctx context.Context, j *db.JobRow, params map[s
 		}
 	})
 	if err != nil {
-		if !m.shuttingDown.Load() && cleanupDir != "" {
-			_ = os.RemoveAll(cleanupDir)
-		}
+		// Keep claimed upload dir intact so failed/cancelled jobs can be retried;
+		// cleaned up on success, Remove/Clear, or stale-upload pruning.
 		return nil, err
 	}
 	j.BookSlug = impRes.Slug
@@ -861,9 +866,8 @@ func (m *Manager) runAlign(ctx context.Context, j *db.JobRow, params map[string]
 		}
 	})
 	if err != nil {
-		if !m.shuttingDown.Load() && cleanupDir != "" {
-			_ = os.RemoveAll(cleanupDir)
-		}
+		// Keep claimed upload dir intact so failed/cancelled jobs can be retried;
+		// cleaned up on success, Remove/Clear, or stale-upload pruning.
 		return nil, err
 	}
 	if s, ok := alignRes["slug"].(string); ok && s != "" {

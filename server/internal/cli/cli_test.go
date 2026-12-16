@@ -515,8 +515,13 @@ func TestCLIEndToEndWorkflowsAndSafetyRails(t *testing.T) {
 		t.Fatalf("unexpected books list --genre output: %s", out)
 	}
 	code, out, errOut = runCLI(t, hc, cfgPath, "", "books", "list", "-q", "Action", "--fields", "slug")
-	if code != cli.ExitOK || !strings.Contains(out, `"unsouled"`) {
-		t.Fatalf("books list -q should match genre: code=%d out=%s err=%s", code, out, errOut)
+	if code != cli.ExitOK || !strings.Contains(out, `"unsouled"`) || strings.Contains(out, `"soulsmith"`) {
+		t.Fatalf("books list -q should filter strictly to matching genre: code=%d out=%s err=%s", code, out, errOut)
+	}
+	// Verify --quiet works alongside -q query without colliding
+	code, out, errOut = runCLI(t, hc, cfgPath, "", "--quiet", "books", "list", "-q", "Action", "--fields", "slug")
+	if code != cli.ExitOK || !strings.Contains(out, `"unsouled"`) || strings.Contains(out, `"soulsmith"`) {
+		t.Fatalf("--quiet books list -q failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 	code, out, errOut = runCLI(t, hc, cfgPath, "", "books", "bulk", "--slugs", "soulsmith", "--clear-genre")
 	if code != cli.ExitOK {

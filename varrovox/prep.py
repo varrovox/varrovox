@@ -6,8 +6,9 @@ Generates the exact same reviewable proposal schema as the cloud LLM prep servic
 1. Cached Curated IPA Lookup (`prep_lexicon.py`):
    - Offline SQLite dictionary (WikiPron + open-dict-data/ipa-dict), with cross-dialect
      outlier rejection so single-dialect homographs don't override valid pronunciations.
-   - Exact-headword Wikipedia + Wiktionary proper-noun IPA lookup cached permanently in
-     SQLite (rejecting redirects to different headwords and multi-word phrases).
+   - Optional exact-headword Wikipedia + Wiktionary proper-noun IPA lookup cached
+     permanently in SQLite (off by default so book proper nouns are never sent to external
+     APIs unless opted in via `VARROVOX_LOCAL_PREP_WIKI_LOOKUP=1`; local cache still used).
 2. Optional Neural G2P Fallback (`prep_models.py`, ByT5-tiny ~83 MB)
    — off by default so "Accept all" only applies curated dictionary/Wiki pronunciations;
    opt in via `VARROVOX_LOCAL_PREP_G2P_MODEL=on` (or an explicit model ID).
@@ -713,6 +714,7 @@ def prep_book(
     emit: Callable[[dict], None] | None = None,
     tts=None,
     offline: bool | None = None,
+    wiki_online: bool | None = None,
     g2p_model: str | None = None,
     nli_model: str | None = None,
     dict_dir: Path | None = None,
@@ -728,6 +730,9 @@ def prep_book(
 
     if offline is None:
         offline = _env_truthy("LOCAL_PREP_OFFLINE", False)
+    if wiki_online is None:
+        wiki_online = _env_truthy("LOCAL_PREP_WIKI_LOOKUP", False)
+    wiki_offline = offline or (not wiki_online)
     if g2p_model is None:
         g2p_model = env_get("LOCAL_PREP_G2P_MODEL", "off").strip()
     if g2p_model.lower() in ("on", "true", "1", "yes", "default"):
@@ -780,7 +785,7 @@ def prep_book(
         unresolved_after_dict,
         dict_dir,
         lang,
-        offline,
+        wiki_offline,
         sentences,
         proposed_lex_keys,
         max(0, _MAX_DICT_PROPOSALS - len(lexicon_proposals)),

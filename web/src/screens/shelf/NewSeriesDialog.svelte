@@ -57,7 +57,7 @@
   }
 </script>
 
-<Dialog bind:open title="New series">
+<Dialog bind:open title="New series" {busy}>
   <form class="org-form" bind:this={formEl} onsubmit={handleSubmit} novalidate>
     <Field
       label="Series name"

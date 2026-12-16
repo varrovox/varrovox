@@ -64,9 +64,8 @@
   let conversionWarnings = $derived(detail.config.conversion_warnings || []);
   let description = $derived((detail.config.description || '').trim());
   let seriesEmpty = $derived(!draft.series.trim());
-  let canFetchSummary = $derived(
-    !description && Boolean(meta?.discover_enabled) && !isOffline
-  );
+  let canUseOnline = $derived(Boolean(meta?.discover_enabled) && !isOffline);
+  let canFetchSummary = $derived(!description && canUseOnline);
 
   $effect(() => {
     void slug;
@@ -143,9 +142,11 @@
   <h2 bind:this={headingEl} id="mb-details-heading" class="md-heading" tabindex="-1">Details</h2>
 
   <div class="md-toolbar">
-    <Button variant="secondary" disabled={saving} onclick={onOpenMatchMetadata}>
-      Match metadata
-    </Button>
+    {#if canUseOnline}
+      <Button variant="secondary" disabled={saving} onclick={onOpenMatchMetadata}>
+        Match metadata
+      </Button>
+    {/if}
     <Button variant="secondary" disabled={saving} onclick={onOpenCover}>
       Change cover
     </Button>

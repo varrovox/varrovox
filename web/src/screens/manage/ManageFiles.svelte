@@ -158,7 +158,7 @@
                 <Button
                   variant={row.buildVariant}
                   busy={pkgBusy}
-                  disabled={!row.canBuild || (Boolean(activeAction) && !pkgBusy)}
+                  disabled={!row.canBuild || Boolean(row.job) || (Boolean(activeAction) && !pkgBusy)}
                   ariaLabel={`${row.buildLabel} ${row.title}`}
                   onclick={() => void runPackage(row.kind, row.buildOpts)}
                 >

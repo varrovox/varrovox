@@ -296,7 +296,7 @@
                   </Button>
                 {/if}
               </div>
-              {#if isAdmin && a.kind === 'pronunciation_flag' && !a.resolved}
+              {#if isAdmin && !isImported && a.kind === 'pronunciation_flag' && !a.resolved}
                 <div class="ann-flag-fix">
                   <Button
                     variant="secondary"

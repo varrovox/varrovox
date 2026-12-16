@@ -92,7 +92,7 @@ Spawning cold Python + PyTorch + Kokoro takes ~3–4 seconds, which feels sluggi
 
 - **Opt-in, BYO API key:** Configured via env (`VARROVOX_LLM_PROVIDER=anthropic|openai`, `VARROVOX_LLM_API_KEY`, `VARROVOX_LLM_MODEL`, optional `VARROVOX_LLM_BASE_URL` for local Ollama/OpenRouter/etc.). Disabled gracefully when unset—manual + external agent prep keep working identically.
 - **Token-efficient payload:** Sends *only* filtered `scan.json` items (espeak fallbacks, multi-pronunciation heteronyms, figure refs, ambiguous symbols/abbreviations + short contexts), book metadata (`title`, `author`, `genre`, `lang`), and existing lexicon keys—never the full book prose.
-- **Strict JSON output → `prep_proposals` table:** Proposals are never silently applied; they appear in the Studio where you can listen (`say` / `proof`) and accept/reject individually or in bulk.
+- **Strict JSON output → `prep_proposals` table:** Proposals generated from Studio wait in the review queue where you can listen (`say` / `proof`) and accept/reject individually or in bulk. On first-time audio setup, the optional **Auto-prep pronunciations** toggle applies proposals before rendering; it defaults **ON** only for free Local Auto-Prep and **OFF** whenever a paid cloud LLM provider is configured, and the UI displays the active provider clearly.
 
 ---
 

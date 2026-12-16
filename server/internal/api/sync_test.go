@@ -11,8 +11,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/varrovox/varrovox/server/internal/api"
+	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
+	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/prep"
 )
 
 func TestSyncTokenOPDSKoSyncAndKobo(t *testing.T) {
@@ -254,5 +259,200 @@ func TestSyncTokenOPDSKoSyncAndKobo(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/opds/"+tok, nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for rotated token, got %d", rec.Code)
+	}
+}
+
+func TestKoboIncrementalRevocationAndBatchedState(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	cacheDir := filepath.Join(tmp, "cache")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(cacheDir, 0o755)
+
+	database, err := db.Open(filepath.Join(tmp, "kobo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := config.Config{
+		BooksDir:        booksDir,
+		CacheDir:        cacheDir,
+		AuthMode:        "proxy",
+		ProxyUserHeader: "X-User",
+		AdminUsers:      []string{"admin@test"},
+		TrustedProxies:  []string{"192.0.2.0/24"},
+	}
+	lib := &library.Service{BooksDir: booksDir, CacheDir: cacheDir, DB: database}
+	hub := events.NewHub()
+	defer hub.Close()
+	w := &fakeWorker{}
+	p := &prep.Service{Lib: lib, DB: database}
+	jm := jobs.NewManager(database, lib, w, p, hub)
+	defer jm.Close()
+	srv := api.New(cfg, database, lib, w, nil, jm, p, hub)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// Create 3 books: book-a & book-b tagged "kids", book-c untagged
+	for _, spec := range []struct {
+		slug, title string
+		tags        []string
+	}{
+		{"book-a", "Kids Book A", []string{"kids"}},
+		{"book-b", "Kids Book B", []string{"kids"}},
+		{"book-c", "Adults Only C", nil},
+	} {
+		_ = os.MkdirAll(filepath.Join(booksDir, spec.slug), 0o755)
+		_ = os.WriteFile(filepath.Join(booksDir, spec.slug, "original.epub"), []byte("PK\x03\x04epub"), 0o644)
+		if err := database.UpsertBook(db.BookRow{
+			Slug:         spec.slug,
+			Title:        spec.title,
+			Author:       "Author",
+			HasEPUB:      true,
+			Tags:         spec.tags,
+			ChapterCount: 2,
+			ChaptersMeta: []db.BookChapterMeta{
+				{File: "01.md", Title: "Ch 1", DurationMS: 10000},
+				{File: "02.md", Title: "Ch 2", DurationMS: 10000},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := database.EnsureUser("kid@test", "Kid", "reader", []string{"kids"}, false); err != nil {
+		t.Fatal(err)
+	}
+	kidTok, err := database.EnsureUserSyncToken("kid@test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enable book-a and book-b on kid's Kobo shelf
+	if err := database.SetKoboBook("kid@test", "book-a", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SetKoboBook("kid@test", "book-b", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial sync returns book-a and book-b, captures sync token & IDs
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/kobo/"+kidTok+"/v1/library/sync", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial kobo sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	syncToken := rec.Header().Get("x-kobo-synctoken")
+	if syncToken == "" {
+		t.Fatal("expected x-kobo-synctoken header")
+	}
+	var initItems []struct {
+		NewEntitlement struct {
+			BookEntitlement struct {
+				ID string `json:"Id"`
+			} `json:"BookEntitlement"`
+			BookMetadata struct {
+				Title string `json:"Title"`
+			} `json:"BookMetadata"`
+		} `json:"NewEntitlement"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &initItems); err != nil {
+		t.Fatal(err)
+	}
+	idByTitle := map[string]string{}
+	for _, it := range initItems {
+		idByTitle[it.NewEntitlement.BookMetadata.Title] = it.NewEntitlement.BookEntitlement.ID
+	}
+	idA := idByTitle["Kids Book A"]
+	idB := idByTitle["Kids Book B"]
+	if idA == "" || idB == "" {
+		t.Fatalf("expected both kids books in initial sync, got %+v", idByTitle)
+	}
+
+	// 2. Batched PUT /state on book-a's URL with entries for book-a, book-b, and unknown/restricted book-c
+	batchBody, _ := json.Marshal(map[string]any{
+		"ReadingStates": []map[string]any{
+			{
+				"EntitlementId":   idA,
+				"CurrentBookmark": map[string]any{"ProgressPercent": 25},
+				"StatusInfo":      map[string]any{"Status": "Reading"},
+			},
+			{
+				"EntitlementId":   idB,
+				"CurrentBookmark": map[string]any{"ProgressPercent": 80},
+				"StatusInfo":      map[string]any{"Status": "Reading"},
+			},
+			{
+				"EntitlementId":   "book-c",
+				"CurrentBookmark": map[string]any{"ProgressPercent": 50},
+				"StatusInfo":      map[string]any{"Status": "Reading"},
+			},
+		},
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("PUT", "/kobo/"+kidTok+"/v1/library/"+idA+"/state", bytes.NewReader(batchBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batched PUT state failed: %d %s", rec.Code, rec.Body.String())
+	}
+	progA, _ := database.GetProgress("kid@test", "book-a")
+	progB, _ := database.GetProgress("kid@test", "book-b")
+	progC, _ := database.GetProgress("kid@test", "book-c")
+	if progA == nil || progA.Percentage != 0.25 {
+		t.Fatalf("expected book-a progress 0.25, got %+v", progA)
+	}
+	if progB == nil || progB.Percentage != 0.80 {
+		t.Fatalf("expected book-b progress 0.80, got %+v", progB)
+	}
+	if progC != nil {
+		t.Fatalf("expected restricted book-c to receive no progress, got %+v", progC)
+	}
+
+	// 3. Revoke visibility: remove "kids" tag from book-a, and delete book-b completely
+	rowA, _ := database.GetBook("book-a")
+	rowA.Tags = nil
+	if err := database.UpsertBook(*rowA); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.DeleteBookData("book-b"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental sync with previous token must emit IsRemoved=true for BOTH book-a and book-b
+	req := httptest.NewRequest("GET", "/kobo/"+kidTok+"/v1/library/sync", nil)
+	req.Header.Set("x-kobo-synctoken", syncToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("incremental kobo sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	nextSyncToken := rec.Header().Get("x-kobo-synctoken")
+	var deltaItems []struct {
+		ChangedEntitlement struct {
+			BookEntitlement struct {
+				ID        string `json:"Id"`
+				IsRemoved bool   `json:"IsRemoved"`
+			} `json:"BookEntitlement"`
+		} `json:"ChangedEntitlement"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &deltaItems); err != nil {
+		t.Fatal(err)
+	}
+	removedIDs := map[string]bool{}
+	for _, it := range deltaItems {
+		if it.ChangedEntitlement.BookEntitlement.IsRemoved {
+			removedIDs[it.ChangedEntitlement.BookEntitlement.ID] = true
+		}
+	}
+	if !removedIDs[idA] || !removedIDs[idB] {
+		t.Fatalf("expected IsRemoved=true for both tag-revoked book-a (%s) and deleted book-b (%s), got %s", idA, idB, rec.Body.String())
+	}
+
+	// 4. Subsequent sync with nextSyncToken should be empty (no repeated removal spam)
+	req = httptest.NewRequest("GET", "/kobo/"+kidTok+"/v1/library/sync", nil)
+	req.Header.Set("x-kobo-synctoken", nextSyncToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("expected empty sync after revocation acknowledged, got %d %s", rec.Code, rec.Body.String())
 	}
 }

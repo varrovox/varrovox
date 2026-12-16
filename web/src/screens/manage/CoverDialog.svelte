@@ -8,6 +8,7 @@
     open?: boolean;
     detail: BookDetail;
     coverSrc?: string;
+    canUseOnline?: boolean;
     onApplied: (updated: BookDetail) => void;
     onOpenMatchMetadata: () => void;
     onNotify: (msg: string, isErr?: boolean) => void;
@@ -17,6 +18,7 @@
     open = $bindable(false),
     detail,
     coverSrc,
+    canUseOnline = true,
     onApplied,
     onOpenMatchMetadata,
     onNotify,
@@ -207,51 +209,55 @@
       </div>
     </div>
 
-    <div class="cd-section">
-      <div class="cd-field-wrap" bind:this={urlWrapEl}>
-        <Field
-          label="Or paste an image address"
-          type="url"
-          placeholder="https://example.com/cover.jpg"
-          bind:value={urlInput}
-          error={urlError}
-          readonly={busy}
-          oninput={() => {
-            if (urlError) urlError = '';
-            if (submitError) submitError = '';
-          }}
-          onkeydown={handleUrlKeydown}
-        />
+    {#if canUseOnline}
+      <div class="cd-section">
+        <div class="cd-field-wrap" bind:this={urlWrapEl}>
+          <Field
+            label="Or paste an image address"
+            type="url"
+            placeholder="https://example.com/cover.jpg"
+            bind:value={urlInput}
+            error={urlError}
+            readonly={busy}
+            oninput={() => {
+              if (urlError) urlError = '';
+              if (submitError) submitError = '';
+            }}
+            onkeydown={handleUrlKeydown}
+          />
+        </div>
+        <div class="cd-url-action">
+          <Button
+            variant="secondary"
+            busy={uploadingUrl}
+            disabled={uploadingFile || (!uploadingUrl && !urlInput.trim())}
+            onclick={() => void fetchFromUrl()}
+          >
+            {uploadingUrl ? 'Fetching…' : 'Fetch and save'}
+          </Button>
+        </div>
       </div>
-      <div class="cd-url-action">
-        <Button
-          variant="secondary"
-          busy={uploadingUrl}
-          disabled={uploadingFile || (!uploadingUrl && !urlInput.trim())}
-          onclick={() => void fetchFromUrl()}
-        >
-          {uploadingUrl ? 'Fetching…' : 'Fetch and save'}
-        </Button>
-      </div>
-    </div>
+    {/if}
 
     {#if submitError}
       <p class="cd-alert" role="alert">{submitError}</p>
     {/if}
 
-    <div class="cd-section">
-      <ListRow
-        title="Find a cover online"
-        subtitle="Search Audible, Apple Books and Open Library"
-        disabled={busy}
-        onclick={() => {
-          open = false;
-          onOpenMatchMetadata();
-        }}
-      >
-        {#snippet leading()}<Icon name="search" size="md" />{/snippet}
-      </ListRow>
-    </div>
+    {#if canUseOnline}
+      <div class="cd-section">
+        <ListRow
+          title="Find a cover online"
+          subtitle="Search Audible, Apple Books and Open Library"
+          disabled={busy}
+          onclick={() => {
+            open = false;
+            onOpenMatchMetadata();
+          }}
+        >
+          {#snippet leading()}<Icon name="search" size="md" />{/snippet}
+        </ListRow>
+      </div>
+    {/if}
   </div>
 </Dialog>
 

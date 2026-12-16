@@ -18,6 +18,10 @@ func (s *Server) handleSearchBookMetadata(w http.ResponseWriter, r *http.Request
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
+	if !s.Cfg.IsDiscoverEnabled() {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("online metadata lookup is disabled on this server"))
+		return
+	}
 	slug := r.PathValue("slug")
 	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -73,6 +77,10 @@ func (s *Server) handleEnrichMetadataCandidate(w http.ResponseWriter, r *http.Re
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
+	if !s.Cfg.IsDiscoverEnabled() {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("online metadata lookup is disabled on this server"))
+		return
+	}
 	var cand model.MetadataCandidate
 	if err := json.NewDecoder(r.Body).Decode(&cand); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -84,6 +92,10 @@ func (s *Server) handleEnrichMetadataCandidate(w http.ResponseWriter, r *http.Re
 
 func (s *Server) handleMetadataPreviewCover(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	if !s.Cfg.IsDiscoverEnabled() {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("online metadata lookup is disabled on this server"))
 		return
 	}
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
@@ -146,6 +158,10 @@ func (s *Server) handleApplyBookMetadata(w http.ResponseWriter, r *http.Request)
 
 	coverUpdated := false
 	if req.CoverURL != nil && strings.TrimSpace(*req.CoverURL) != "" {
+		if !s.Cfg.IsDiscoverEnabled() {
+			writeErr(w, http.StatusNotFound, fmt.Errorf("online metadata lookup is disabled on this server"))
+			return
+		}
 		rawCover := strings.TrimSpace(*req.CoverURL)
 		data, _, ext, dlErr := s.Discover.DownloadCoverImage(r.Context(), rawCover, false)
 		if dlErr != nil {
@@ -248,6 +264,10 @@ func (s *Server) handleUploadBookCover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		if !s.Cfg.IsDiscoverEnabled() {
+			writeErr(w, http.StatusNotFound, fmt.Errorf("online cover download is disabled on this server"))
+			return
+		}
 		var body struct {
 			URL string `json:"url"`
 		}
@@ -304,6 +324,10 @@ func (s *Server) handleStartMetadataEnrich(w http.ResponseWriter, r *http.Reques
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
+	if !s.Cfg.IsDiscoverEnabled() {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("online metadata lookup is disabled on this server"))
+		return
+	}
 	var req startMetadataEnrichRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -315,6 +339,9 @@ func (s *Server) handleStartMetadataEnrich(w http.ResponseWriter, r *http.Reques
 	if req.Provider == "" {
 		req.Provider = "auto"
 	}
+
+	s.enrichMu.Lock()
+	defer s.enrichMu.Unlock()
 
 	// Prevent accidental duplicate enrich jobs running concurrently
 	if active, err := s.DB.HasActiveJobOfKind("enrich_metadata"); err == nil && active {

@@ -26,7 +26,7 @@
     createMediaSessionController,
     createPlayBusyTracker,
     getProtectedTracks,
-    isInteractivePlaybackTarget,
+    isTextOrRangeTarget,
     preloadNextChapterTracks,
     saveAudioProgress,
     stripOneShotChapterFromUrl,
@@ -1223,20 +1223,44 @@
     }
   }
 
+  let swallowSpaceKeyup = false;
+
+  function handleKeyup(e: KeyboardEvent) {
+    if (e.code === 'Space' && swallowSpaceKeyup) {
+      swallowSpaceKeyup = false;
+      e.preventDefault();
+    }
+  }
+
+  function handleWindowBlur() {
+    swallowSpaceKeyup = false;
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
     if (chaptersOpen || speedOpen || sleepOpen) return;
     if (hasOpenDialog()) return;
-    if (isInteractivePlaybackTarget(e.target) || isInteractivePlaybackTarget(document.activeElement)) {
+    if (isTextOrRangeTarget(e.target) || isTextOrRangeTarget(document.activeElement)) {
       return;
     }
+    const targetEl = e.target instanceof Element ? e.target : null;
+    const btnOrLink = targetEl?.closest('button, a, summary, [role="button"], [role="tab"]') ?? null;
     if (e.code === 'Space') {
+      const isKeyboardControlFocus = Boolean(
+        btnOrLink &&
+          btnOrLink.matches(':focus-visible') &&
+          !btnOrLink.hasAttribute('data-vv-pointer-focus')
+      );
+      if (isKeyboardControlFocus) return;
       e.preventDefault();
+      swallowSpaceKeyup = true;
       togglePlay();
     } else if (e.code === 'ArrowLeft') {
+      if (btnOrLink?.matches('[role="tab"]')) return;
       e.preventDefault();
       skipSeconds(-SKIP_BACK_SECONDS);
     } else if (e.code === 'ArrowRight') {
+      if (btnOrLink?.matches('[role="tab"]')) return;
       e.preventDefault();
       skipSeconds(SKIP_FORWARD_SECONDS);
     }
@@ -1311,6 +1335,8 @@
   onMount(() => {
     void initPlayer();
     window.addEventListener('keydown', handleKeydown);
+    window.addEventListener('keyup', handleKeyup);
+    window.addEventListener('blur', handleWindowBlur);
     mediaSession.register();
   });
 
@@ -1320,6 +1346,8 @@
     clearPendingSeekMute();
     sleep.destroy();
     window.removeEventListener('keydown', handleKeydown);
+    window.removeEventListener('keyup', handleKeyup);
+    window.removeEventListener('blur', handleWindowBlur);
     onChromeChange?.({ title: '', chapterCount: 0, chaptersOpen: false, ready: false });
 
     if (!isFinished && !audioEl?.ended && canTrustAudioElement() && activeChapter) {

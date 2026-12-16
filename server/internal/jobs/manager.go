@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -331,6 +332,24 @@ func (m *Manager) CancelQueued() (int64, error) {
 	return cancelled, nil
 }
 
+func cleanupJobUploadParams(paramsJSON string) {
+	if strings.TrimSpace(paramsJSON) == "" {
+		return
+	}
+	var p map[string]any
+	if err := json.Unmarshal([]byte(paramsJSON), &p); err != nil {
+		return
+	}
+	if cleanupUpload, _ := p["cleanup_upload"].(bool); cleanupUpload {
+		if epubPath, _ := p["epub"].(string); epubPath != "" {
+			_ = os.Remove(epubPath)
+		}
+	}
+	if cleanupDir, _ := p["cleanup_dir"].(string); cleanupDir != "" {
+		_ = os.RemoveAll(cleanupDir)
+	}
+}
+
 func (m *Manager) Remove(jobID string) error {
 	id := strings.TrimSpace(jobID)
 	if id == "" {
@@ -367,6 +386,7 @@ func (m *Manager) Remove(jobID string) error {
 	if !deleted {
 		return ErrJobActive
 	}
+	cleanupJobUploadParams(j.ParamsJSON)
 	m.Hub.Publish("jobs_cleared", map[string]any{
 		"ids":     []string{id},
 		"removed": int64(1),
@@ -395,9 +415,15 @@ func (m *Manager) Clear(statuses []string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	m.queueOpMu.Lock()
+	paramsList, _ := m.DB.ListFinishedJobParams(clean)
 	removed, err := m.DB.DeleteFinishedJobs(clean)
+	m.queueOpMu.Unlock()
 	if err != nil {
 		return 0, err
+	}
+	for _, pj := range paramsList {
+		cleanupJobUploadParams(pj)
 	}
 	if removed > 0 {
 		m.Hub.Publish("jobs_cleared", map[string]any{

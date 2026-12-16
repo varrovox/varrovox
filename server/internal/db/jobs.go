@@ -308,6 +308,48 @@ func (d *DB) DeleteFinishedJob(id string) (bool, error) {
 	return n > 0, err
 }
 
+func (d *DB) ListFinishedJobParams(statuses []string) ([]string, error) {
+	allowed := map[string]bool{
+		model.JobStatusDone:      true,
+		model.JobStatusFailed:    true,
+		model.JobStatusCancelled: true,
+	}
+	args := make([]any, 0, 3)
+	seen := map[string]bool{}
+	if len(statuses) == 0 {
+		args = []any{model.JobStatusDone, model.JobStatusFailed, model.JobStatusCancelled}
+	} else {
+		for _, st := range statuses {
+			st = strings.ToLower(strings.TrimSpace(st))
+			if allowed[st] && !seen[st] {
+				seen[st] = true
+				args = append(args, st)
+			}
+		}
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.Repeat("?,", len(args))
+	placeholders = placeholders[:len(placeholders)-1]
+	rows, err := d.sql.Query(`SELECT params_json FROM jobs WHERE status IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var pj string
+		if err := rows.Scan(&pj); err != nil {
+			return nil, err
+		}
+		if pj != "" {
+			out = append(out, pj)
+		}
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) DeleteFinishedJobs(statuses []string) (int64, error) {
 	allowed := map[string]bool{
 		model.JobStatusDone:      true,

@@ -477,6 +477,7 @@
       bind:open={coverDialogOpen}
       {detail}
       {coverSrc}
+      canUseOnline={Boolean(meta?.discover_enabled) && !offline.isOffline}
       onApplied={handleMetadataOrCoverApplied}
       onOpenMatchMetadata={() => (matchDialogOpen = true)}
       {onNotify}

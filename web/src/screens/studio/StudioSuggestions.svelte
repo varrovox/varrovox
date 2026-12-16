@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import type { ChapterScriptView, JobRow, ProposalRow, SayOverride } from '../../lib/api';
   import type { AudioPreviewController } from '../../lib/audioPreview.svelte';
+  import { describeAutoPrepProvider } from '../../lib/manageAudio';
   import { sliceStudioWindow, STUDIO_PAGE_SIZE, summarizeProposal } from '../../lib/studio';
   import { Button, ConfirmDialog, focusIsLost } from '../../lib/ui';
   import JobProgressCard from '../../components/JobProgressCard.svelte';
@@ -10,6 +11,7 @@
     proposals: readonly ProposalRow[];
     scriptsByChapter?: Readonly<Record<string, ChapterScriptView | null | undefined>>;
     llmEnabled: boolean;
+    llmProvider?: string;
     prepJob: JobRow | null;
     prepBusy?: boolean;
     scanned?: boolean;
@@ -27,6 +29,7 @@
     proposals,
     scriptsByChapter,
     llmEnabled,
+    llmProvider = '',
     prepJob,
     prepBusy = false,
     scanned = false,
@@ -46,6 +49,7 @@
   let summaries = $derived(proposals.map((p) => summarizeProposal(p, scriptsByChapter)));
   let pendingCount = $derived(proposals.filter((p) => p.status === 'pending').length);
   let windowed = $derived(sliceStudioWindow(summaries, expanded, STUDIO_PAGE_SIZE));
+  let autoPrepInfo = $derived(describeAutoPrepProvider(llmProvider));
 
   async function runOne(id: string, action: 'accept' | 'reject') {
     if (busyId || bulkBusy) return;
@@ -88,7 +92,7 @@
     <p class="sg-copy">
       {#if llmEnabled}
         No suggestions yet. Scan and check this book to find pronunciation and wording fixes you can
-        accept all at once or review one by one.
+        accept all at once or review one by one. {autoPrepInfo.studioHint}
       {:else}
         Automatic suggestions are turned off in this server’s settings.
       {/if}

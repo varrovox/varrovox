@@ -676,6 +676,71 @@ class TestLocalPrep(unittest.TestCase):
             self.assertEqual(res["stats"]["excluded_chapters"], 1)
             self.assertEqual(res["stats"]["wiki_hits"], 1)
 
+    def test_prep_book_wiki_lookup_is_offline_by_default_until_opted_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = _make_prep_book(
+                root,
+                "wiki_optin",
+                "[p001-s0001] Zopyrus met Zopyrus.\n",
+                unknown=[
+                    {
+                        "word": "Zopyrus",
+                        "count": 3,
+                        "phonemes": ["zɒpˈIɹəs"],
+                        "occurrences": [{"chapter_file": "01.md", "sentence_id": "p001-s0001", "context": "Zopyrus met Zopyrus."}],
+                    }
+                ],
+            )
+            dict_dir = root / "dict"
+            build_ipa_dict_db(dict_dir / "ipa_dict.sqlite", [("wikipron_uk", "b", 1, [])])
+            seen_offline: list[bool] = []
+            orig_cls = WikiIPALookup
+
+            def spy_wiki(db_path: Path, *, offline: bool = False, **_kwargs):
+                seen_offline.append(offline)
+                return orig_cls(db_path, offline=True)
+
+            with (
+                mock.patch("varrovox.prep.WikiIPALookup", side_effect=spy_wiki),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "VARROVOX_LOCAL_PREP_OFFLINE": "",
+                        "E2A_LOCAL_PREP_OFFLINE": "",
+                        "VARROVOX_LOCAL_PREP_WIKI_LOOKUP": "",
+                        "E2A_LOCAL_PREP_WIKI_LOOKUP": "",
+                    },
+                    clear=False,
+                ),
+            ):
+                prep_book(
+                    book,
+                    offline=False,
+                    dict_dir=dict_dir,
+                    g2p_runner=_StubG2P({}),
+                    nli_runner=_StubNLI(lambda p, h: [0.5, 0.5]),
+                )
+            self.assertEqual(seen_offline, [True], "live Wikipedia/Wiktionary lookup must stay offline by default")
+
+            seen_offline.clear()
+            with (
+                mock.patch("varrovox.prep.WikiIPALookup", side_effect=spy_wiki),
+                mock.patch.dict(
+                    os.environ,
+                    {"VARROVOX_LOCAL_PREP_WIKI_LOOKUP": "1"},
+                    clear=False,
+                ),
+            ):
+                prep_book(
+                    book,
+                    offline=False,
+                    dict_dir=dict_dir,
+                    g2p_runner=_StubG2P({}),
+                    nli_runner=_StubNLI(lambda p, h: [0.5, 0.5]),
+                )
+            self.assertEqual(seen_offline, [False], "opting into VARROVOX_LOCAL_PREP_WIKI_LOOKUP=1 enables online wiki lookup")
+
 
 if __name__ == "__main__":
     unittest.main()

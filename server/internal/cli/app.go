@@ -179,7 +179,7 @@ Global flags (accepted anywhere before '--'):
   --table                    Force human-readable table output
   --fields <a,b,c>           Project top-level JSON fields on output objects/arrays
   --dry-run                  Preview mutations without modifying the server
-  -q, --quiet                Suppress progress logs on stderr
+  --quiet                    Suppress progress logs on stderr
   -V, --version              Print vv version and exit
   -h, --help                 Show help for a command
 

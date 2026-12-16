@@ -2,7 +2,7 @@
   import { api } from '../../lib/api';
   import { buildBulkGenreBody } from '../../lib/bulk';
   import { parseGenres, type GenreOption } from '../../lib/genre';
-  import { Field, RadioList, type RadioOption } from '../../lib/ui';
+  import { ConfirmDialog, Field, RadioList, type RadioOption } from '../../lib/ui';
   import GenrePicker from '../../components/GenrePicker.svelte';
   import BulkDialogFrame from './BulkDialogFrame.svelte';
 
@@ -33,6 +33,7 @@
   let submitting = $state(false);
   let error = $state('');
   let genreInvalid = $state(false);
+  let clearConfirmOpen = $state(false);
   let frameRef = $state<BulkDialogFrame | null>(null);
 
   let primaryLabel = $derived(
@@ -54,6 +55,7 @@
     genreValue = '';
     error = '';
     genreInvalid = false;
+    clearConfirmOpen = false;
   }
 
   function handleGenreChipsChange(nextValue: string) {
@@ -63,7 +65,7 @@
     }
   }
 
-  async function handlePrimary() {
+  async function executeBulkGenre(throwOnError = false) {
     if (submitting) return;
     const built = buildBulkGenreBody(slugs, mode, genreValue);
     if (!built.ok) {
@@ -91,9 +93,19 @@
       frameRef?.complete(msg);
     } catch (e: unknown) {
       error = e instanceof Error && e.message ? e.message : 'Couldn’t update the genre.';
+      if (throwOnError) throw e;
     } finally {
       submitting = false;
     }
+  }
+
+  async function handlePrimary() {
+    if (submitting) return;
+    if (mode === 'clear') {
+      clearConfirmOpen = true;
+      return;
+    }
+    await executeBulkGenre(false);
   }
 </script>
 
@@ -163,6 +175,15 @@
     {/if}
   {/if}
 </BulkDialogFrame>
+
+<ConfirmDialog
+  bind:open={clearConfirmOpen}
+  title="Clear genre?"
+  message={`Remove the genre from ${slugs.length === 1 ? 'this book' : `all ${slugs.length} selected books`}?`}
+  confirmLabel="Clear genre"
+  tone="danger"
+  onconfirm={() => executeBulkGenre(true)}
+/>
 
 <style>
   .bg-suggestions {

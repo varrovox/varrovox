@@ -599,6 +599,10 @@ func nowUTC() string {
 	return time.Now().UTC().Format(time.RFC3339)
 }
 
+func nowUTCNano() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1

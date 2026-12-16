@@ -5,6 +5,7 @@ import {
   buildNarrationSettingsPatch,
   computeManageAudioState,
   DEFAULT_PAUSES,
+  describeAutoPrepProvider,
   draftFromNarrationConfig,
   filterLinkCandidates,
   findActiveAudioJob,
@@ -534,5 +535,31 @@ describe('isFirstTimeNarrationSetup & shouldCollapseAudioChapters', () => {
     assert.equal(shouldCollapseAudioChapters(makeChapters(45, 10), false, true), true);
     // Empty lists do not collapse
     assert.equal(shouldCollapseAudioChapters([], false, true), false);
+  });
+
+  it('defaults Auto-prep ON only for free local prep and OFF with provider labels for cloud LLMs', () => {
+    const local = describeAutoPrepProvider('local');
+    assert.equal(local.isCloud, false);
+    assert.equal(local.defaultAutoPrep, true);
+    assert.equal(local.toggleLabel, 'Auto-prep pronunciations');
+    assert.match(local.studioHint, /locally/i);
+
+    const unset = describeAutoPrepProvider('');
+    assert.equal(unset.isCloud, false);
+    assert.equal(unset.defaultAutoPrep, true);
+
+    const anthropic = describeAutoPrepProvider('anthropic');
+    assert.equal(anthropic.isCloud, true);
+    assert.equal(anthropic.providerName, 'Anthropic');
+    assert.equal(anthropic.defaultAutoPrep, false);
+    assert.equal(anthropic.toggleLabel, 'Auto-prep pronunciations (Anthropic)');
+    assert.match(anthropic.toggleHint, /Anthropic/);
+    assert.match(anthropic.studioHint, /Anthropic/);
+
+    const openai = describeAutoPrepProvider('openai');
+    assert.equal(openai.isCloud, true);
+    assert.equal(openai.providerName, 'OpenAI');
+    assert.equal(openai.defaultAutoPrep, false);
+    assert.equal(openai.toggleLabel, 'Auto-prep pronunciations (OpenAI)');
   });
 });

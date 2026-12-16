@@ -390,11 +390,108 @@ func buildCompactScanPayload(detail *library.BookDetail, scanDoc map[string]any)
 		return out
 	}
 
+	filterHeteronyms := func(items []any, limit int) []any {
+		out := make([]any, 0, min(len(items), limit))
+		for _, it := range items {
+			m, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			if len(excluded) == 0 {
+				out = append(out, m)
+				if len(out) >= limit {
+					break
+				}
+				continue
+			}
+			// scan.json heteronyms carry nested variants[].occurrences[].chapter_file;
+			// also handle flat occurrences[] defensively.
+			if rawVars, ok := m["variants"].([]any); ok && len(rawVars) > 0 {
+				keptVars := make([]any, 0, len(rawVars))
+				for _, rv := range rawVars {
+					vm, ok := rv.(map[string]any)
+					if !ok {
+						continue
+					}
+					rawOccs, hasOccs := vm["occurrences"].([]any)
+					if !hasOccs || len(rawOccs) == 0 {
+						keptVars = append(keptVars, vm)
+						continue
+					}
+					keptOccs := make([]any, 0, len(rawOccs))
+					for _, o := range rawOccs {
+						om, _ := o.(map[string]any)
+						ch, _ := om["chapter_file"].(string)
+						if ch != "" && excluded[ch] {
+							continue
+						}
+						keptOccs = append(keptOccs, o)
+					}
+					if len(keptOccs) == 0 {
+						continue
+					}
+					vcp := make(map[string]any, len(vm))
+					for k, v := range vm {
+						switch k {
+						case "occurrences":
+							vcp[k] = keptOccs
+						case "count":
+							vcp[k] = len(keptOccs)
+						default:
+							vcp[k] = v
+						}
+					}
+					keptVars = append(keptVars, vcp)
+				}
+				if len(keptVars) == 0 {
+					continue
+				}
+				cp := make(map[string]any, len(m))
+				for k, v := range m {
+					if k == "variants" {
+						cp[k] = keptVars
+					} else {
+						cp[k] = v
+					}
+				}
+				out = append(out, cp)
+			} else if rawOccs, ok := m["occurrences"].([]any); ok && len(rawOccs) > 0 {
+				keptOccs := make([]any, 0, len(rawOccs))
+				for _, o := range rawOccs {
+					om, _ := o.(map[string]any)
+					ch, _ := om["chapter_file"].(string)
+					if ch != "" && excluded[ch] {
+						continue
+					}
+					keptOccs = append(keptOccs, o)
+				}
+				if len(keptOccs) == 0 {
+					continue
+				}
+				cp := make(map[string]any, len(m))
+				for k, v := range m {
+					switch k {
+					case "occurrences":
+						cp[k] = keptOccs
+					case "count":
+						cp[k] = len(keptOccs)
+					default:
+						cp[k] = v
+					}
+				}
+				out = append(out, cp)
+			} else {
+				out = append(out, m)
+			}
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out
+	}
+
 	unknownRaw, _ := scanDoc["unknown"].([]any)
 	hetRaw, _ := scanDoc["heteronyms"].([]any)
-	if len(hetRaw) > 35 {
-		hetRaw = hetRaw[:35]
-	}
 
 	return map[string]any{
 		"book": map[string]any{
@@ -406,7 +503,7 @@ func buildCompactScanPayload(detail *library.BookDetail, scanDoc map[string]any)
 			"lexicons": detail.Config.Lexicons,
 		},
 		"unknown":    filterOccurrences(unknownRaw, 60, 2),
-		"heteronyms": hetRaw,
+		"heteronyms": filterHeteronyms(hetRaw, 35),
 		"refs":       filterChapterItems("refs", 40),
 		"symbols":    filterChapterItems("symbols", 30),
 	}

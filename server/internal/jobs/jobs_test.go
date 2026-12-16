@@ -23,13 +23,20 @@ import (
 )
 
 type fakeWorker struct {
-	mu       sync.Mutex
-	onScan   func(ctx context.Context, slug string) (map[string]any, error)
-	onRender func(ctx context.Context, slug string, only []int, onProgress worker.ProgressFunc) (map[string]any, error)
-	calls    [][]int
+	mu        sync.Mutex
+	onExtract func(ctx context.Context, epubPath, slug string, force bool) (*worker.ExtractResult, error)
+	onScan    func(ctx context.Context, slug string) (map[string]any, error)
+	onRender  func(ctx context.Context, slug string, only []int, onProgress worker.ProgressFunc) (map[string]any, error)
+	calls     [][]int
 }
 
 func (f *fakeWorker) Extract(ctx context.Context, epubPath, slug string, force bool) (*worker.ExtractResult, error) {
+	f.mu.Lock()
+	fn := f.onExtract
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, epubPath, slug, force)
+	}
 	return &worker.ExtractResult{Slug: slug}, nil
 }
 func (f *fakeWorker) ExtractWithOpts(ctx context.Context, opts worker.ExtractOpts) (*worker.ExtractResult, error) {
@@ -743,5 +750,76 @@ func TestImmediateRetryAndRemoveAfterTerminalState(t *testing.T) {
 		if err := jm.Remove(j.ID); err != nil {
 			t.Fatalf("iteration %d: expected immediate Remove on done job to succeed, got %v", i, err)
 		}
+	}
+}
+
+func TestFailedUploadJobCanRetryAndCleansUpOnRemove(t *testing.T) {
+	database, lib, slug := setupTestEnv(t)
+	var failExtract atomic.Bool
+	fw := &fakeWorker{
+		onExtract: func(ctx context.Context, epubPath, s string, force bool) (*worker.ExtractResult, error) {
+			if failExtract.Load() {
+				return nil, fmt.Errorf("transient extract error")
+			}
+			return &worker.ExtractResult{Slug: slug}, nil
+		},
+	}
+	hub := events.NewHub()
+	defer hub.Close()
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
+	defer jm.Close()
+
+	// 1. Failed upload keeps temp file so Retry succeeds and cleans up afterward.
+	tmpUpload1 := filepath.Join(t.TempDir(), "upload-retry.epub")
+	if err := os.WriteFile(tmpUpload1, []byte("epub-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failExtract.Store(true)
+	j1, err := jm.Enqueue("", model.JobKindExtract, map[string]any{
+		"epub":           tmpUpload1,
+		"slug":           slug,
+		"cleanup_upload": true,
+		"skip_scan":      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForJobStatus(t, database, j1.ID, "failed")
+	if _, err := os.Stat(tmpUpload1); err != nil {
+		t.Fatalf("expected temp upload to survive failed extract for Retry, stat err=%v", err)
+	}
+	failExtract.Store(false)
+	if _, err := jm.Retry(j1.ID); err != nil {
+		t.Fatalf("retry failed upload job: %v", err)
+	}
+	waitForJobStatus(t, database, j1.ID, "done")
+	if _, err := os.Stat(tmpUpload1); !os.IsNotExist(err) {
+		t.Fatalf("expected temp upload cleaned up after successful retry, stat err=%v", err)
+	}
+
+	// 2. Removing a failed upload job cleans up its temp upload file and cleanup_dir.
+	tmpDir2 := filepath.Join(t.TempDir(), "claimed-test")
+	_ = os.MkdirAll(tmpDir2, 0o755)
+	tmpUpload2 := filepath.Join(tmpDir2, "upload-remove.epub")
+	if err := os.WriteFile(tmpUpload2, []byte("epub-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failExtract.Store(true)
+	j2, err := jm.Enqueue("", model.JobKindExtract, map[string]any{
+		"epub":           tmpUpload2,
+		"slug":           slug,
+		"cleanup_upload": true,
+		"cleanup_dir":    tmpDir2,
+		"skip_scan":      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForJobStatus(t, database, j2.ID, "failed")
+	if err := jm.Remove(j2.ID); err != nil {
+		t.Fatalf("remove failed upload job: %v", err)
+	}
+	if _, err := os.Stat(tmpDir2); !os.IsNotExist(err) {
+		t.Fatalf("expected cleanup_dir removed when failed job is removed, stat err=%v", err)
 	}
 }

@@ -106,7 +106,6 @@ func deleteBookCascadeTx(tx *sql.Tx, slug string, deleteWatchSeen, deleteMatches
 		`DELETE FROM annotations WHERE book_slug = ?`,
 		`DELETE FROM prep_proposals WHERE book_slug = ?`,
 		`DELETE FROM jobs WHERE book_slug = ?`,
-		`DELETE FROM user_kobo_books WHERE book_slug = ?`,
 		`DELETE FROM book_sources WHERE book_slug = ?`,
 		`DELETE FROM book_audio_tracks WHERE book_slug = ?`,
 		`DELETE FROM published_exports WHERE book_slug = ?`,
@@ -121,6 +120,10 @@ func deleteBookCascadeTx(tx *sql.Tx, slug string, deleteWatchSeen, deleteMatches
 		if _, err := tx.Exec(q, slug); err != nil {
 			return err
 		}
+	}
+	// Preserve Kobo removal tombstones so devices with an older sync token receive IsRemoved=true.
+	if _, err := tx.Exec(`UPDATE user_kobo_books SET removed = 1, updated_at = ? WHERE book_slug = ? AND removed = 0`, nowUTCNano(), slug); err != nil {
+		return err
 	}
 	if deleteMatches {
 		if _, err := tx.Exec(`DELETE FROM match_suggestions WHERE epub_slug = ? OR audio_slug = ?`, slug, slug); err != nil {

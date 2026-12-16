@@ -533,3 +533,97 @@ func TestCoverCachingAndVersionStability(t *testing.T) {
 		t.Fatalf("expected latest cover version to be immutable, got %q", cc)
 	}
 }
+
+func TestDiscoverDisabledBlocksOutboundMetadataEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	cacheDir := filepath.Join(tmp, "cache")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(cacheDir, 0o755)
+
+	database, err := db.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := config.Config{
+		BooksDir:         booksDir,
+		CacheDir:         cacheDir,
+		AuthMode:         "proxy",
+		ProxyUserHeader:  "X-User",
+		AdminUsers:       []string{"admin@test"},
+		TrustedProxies:   []string{"192.0.2.0/24"},
+		DiscoverDisabled: true,
+	}
+	lib := &library.Service{BooksDir: booksDir, CacheDir: cacheDir, DB: database}
+	hub := events.NewHub()
+	defer hub.Close()
+	w := &fakeWorker{}
+	p := &prep.Service{Lib: lib, DB: database}
+	jm := jobs.NewManager(database, lib, w, p, hub)
+	defer jm.Close()
+	srv := api.New(cfg, database, lib, w, nil, jm, p, hub)
+	defer srv.Close()
+	h := srv.Handler()
+
+	slug := "offline-book"
+	_ = os.MkdirAll(filepath.Join(booksDir, slug), 0o755)
+	_ = os.WriteFile(filepath.Join(booksDir, slug, "book.toml"), []byte("title = \"Offline Book\"\nauthor = \"A\"\nvoice = \"bm_lewis\"\nlang = \"b\"\n"), 0o644)
+	if _, err := lib.SyncBook(slug); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.CreateSeries("Offline Series", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	reqAs := func(method, target string, body io.Reader) *http.Request {
+		r := httptest.NewRequest(method, target, body)
+		r.RemoteAddr = "192.0.2.10:1234"
+		r.Header.Set("X-User", "admin@test")
+		return r
+	}
+
+	cases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{"GET", "/api/books/" + slug + "/metadata/search?q=test", ""},
+		{"POST", "/api/metadata/candidate-detail", `{"source":"audible","asin":"B000000001"}`},
+		{"GET", "/api/metadata/preview-cover?url=https://covers.openlibrary.org/b/id/1-L.jpg", ""},
+		{"POST", "/api/books/" + slug + "/metadata/apply", `{"cover_url":"https://covers.openlibrary.org/b/id/1-L.jpg"}`},
+		{"POST", "/api/books/" + slug + "/cover", `{"url":"https://example.com/cover.jpg"}`},
+		{"POST", "/api/metadata/enrich", `{"scope":"missing_any"}`},
+		{"POST", "/api/series/offline-series/sync-order", `{}`},
+	}
+	for _, tc := range cases {
+		var body io.Reader
+		if tc.body != "" {
+			body = strings.NewReader(tc.body)
+		}
+		rec := httptest.NewRecorder()
+		r := reqAs(tc.method, tc.path, body)
+		if tc.body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		h.ServeHTTP(rec, r)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s %s with DiscoverDisabled=true: expected 404, got %d (%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Local multipart cover upload must still succeed when DiscoverDisabled=true.
+	var mb bytes.Buffer
+	mw := multipart.NewWriter(&mb)
+	fw, _ := mw.CreateFormFile("file", "local.jpg")
+	_, _ = fw.Write(makeTestJPEG())
+	_ = mw.Close()
+	upReq := reqAs("POST", "/api/books/"+slug+"/cover", &mb)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, upReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected local multipart cover upload to succeed when DiscoverDisabled=true, got %d %s", rec.Code, rec.Body.String())
+	}
+}

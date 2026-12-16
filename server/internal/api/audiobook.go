@@ -57,7 +57,15 @@ func pruneStaleUploadSessions(uploadsRoot string, maxAge time.Duration) int {
 	cutoff := time.Now().Add(-maxAge)
 	active := 0
 	for _, e := range entries {
-		if !e.IsDir() || (!uploadSessionIDRe.MatchString(e.Name()) && !claimedSessionDirRe.MatchString(e.Name())) {
+		if !e.IsDir() {
+			if strings.HasPrefix(e.Name(), "upload-") {
+				if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+					_ = os.Remove(filepath.Join(uploadsRoot, e.Name()))
+				}
+			}
+			continue
+		}
+		if !uploadSessionIDRe.MatchString(e.Name()) && !claimedSessionDirRe.MatchString(e.Name()) {
 			continue
 		}
 		dir := filepath.Join(uploadsRoot, e.Name())

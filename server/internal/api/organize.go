@@ -711,6 +711,10 @@ func (s *Server) handleSyncSeriesOrder(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.Cfg.IsDiscoverEnabled() {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("online metadata lookup is disabled on this server"))
+		return
+	}
 	if s.Discover == nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("metadata lookup service is not configured"))
 		return

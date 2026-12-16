@@ -80,7 +80,7 @@
   }
 </script>
 
-<Dialog bind:open title="New collection">
+<Dialog bind:open title="New collection" {busy}>
   <form class="org-form" bind:this={formEl} onsubmit={handleSubmit} novalidate>
     <Field
       label="Collection name"

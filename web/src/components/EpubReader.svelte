@@ -53,6 +53,7 @@
     findSegmentAtTime,
     HIGHLIGHT_LEAD_MS,
     readingSentenceId,
+    resolveReaderTogglePlay,
     sanitizeExternalLinkUrl,
     seekStartMSForSeg,
     targetPageForWrappedSpan,
@@ -240,6 +241,7 @@
   let currentClipIndex = 0;
   let isClipTransitioning = false;
   let isBookFinished = false;
+  let chapterEndedAwaitingNext = false;
   let isScrubbing = false;
   let wasPlayingBeforeScrub = false;
   let pendingTrackSeekSec: number | null = null;
@@ -665,6 +667,7 @@
     const sameTrackReady = sameTrackUrl && audioEl.readyState >= 1;
 
     isBookFinished = false;
+    chapterEndedAwaitingNext = false;
     pendingTrackSeekSec = null;
     audioChapterFile = chFile;
     currentClipIndex = targetClipIdx;
@@ -1335,12 +1338,19 @@
           visibleSegId = focus.id;
           visibleQuote = (focus.textContent || '').trim();
           if (!playing) {
-            const found = segLookup.get(sp.id);
+            const found = segLookup.get(focus.id);
             if (found) {
-              scheduleProgressSave(found.chapter.file, sp.id, found.seg.start_ms);
+              const keepCurrentMS =
+                focus.id === activeSegId &&
+                activeAudioChapter &&
+                found.chapter.file === activeAudioChapter.file &&
+                currentSec > 0
+                  ? Math.round(currentSec * 1000)
+                  : found.seg.start_ms;
+              scheduleProgressSave(found.chapter.file, focus.id, keepCurrentMS);
             } else {
-              const locCh = chapterForLoc(idx, sp.id) || visibleChapter;
-              if (locCh) scheduleProgressSave(locCh.file, sp.id, 0);
+              const locCh = chapterForLoc(idx, focus.id) || visibleChapter;
+              if (locCh) scheduleProgressSave(locCh.file, focus.id, 0);
             }
           }
         }
@@ -1798,6 +1808,7 @@
       saveProgress(activeAudioChapter.file, lastSeg?.id || activeSegId || visibleSegId, endMS, reachedBookEnd);
     }
     if (sleepTimer.consumeChapterEnd()) {
+      chapterEndedAwaitingNext = true;
       playing = false;
       mediaSession.setPlaybackState('paused');
       cancelAnimationFrame(rafId);
@@ -1807,6 +1818,7 @@
     }
     if (reachedBookEnd) {
       isBookFinished = true;
+      chapterEndedAwaitingNext = false;
       playing = false;
       mediaSession.setPlaybackState('paused');
       cancelAnimationFrame(rafId);
@@ -1816,10 +1828,12 @@
       return;
     }
     if (next && alignByFile.has(next.file) && isChapterPlayable(next.file)) {
+      chapterEndedAwaitingNext = false;
       if (next.spine_indices?.length) goToChapter(next, true);
       prepareOrPlayChapter(next.file, 0, { autoPlay: true, gapless: true });
       return;
     }
+    chapterEndedAwaitingNext = Boolean(next);
     playing = false;
     mediaSession.setPlaybackState('paused');
     cancelAnimationFrame(rafId);
@@ -2075,20 +2089,61 @@
       audioEl.pause();
       return;
     }
-    // If paused on the currently visible chapter, resume right where we paused;
-    // if the user flipped to a different page/chapter while paused, play from the visible sentence!
-    if (audioEl && currentLoadedSrc && activeAudioChapter && visibleChapter?.file === activeAudioChapter.file && currentSec > 0) {
-      const visibleHit = visibleSegId ? segLookup.get(visibleSegId) : null;
-      if (visibleHit && visibleHit.chapter.file === activeAudioChapter.file) {
-        const diffMS = Math.abs(visibleHit.seg.start_ms - currentSec * 1000);
-        if (diffMS > 12000) {
-          const startMS = seekStartMSForSeg(visibleHit.chapter, visibleHit.seg, isImported);
-          seekGuard = { segId: visibleHit.seg.id, until: Date.now() + 500 };
-          highlightActiveSpan(visibleHit.seg.id, visibleHit.seg.spine_index, true);
-          prepareOrPlayChapter(visibleHit.chapter.file, startMS, { autoPlay: true });
-          return;
-        }
+    const chs = detail?.chapters || [];
+    const curIdx = activeAudioChapter ? chs.findIndex((c) => c.file === activeAudioChapter.file) : -1;
+    const nextCh = curIdx >= 0 ? (isImported ? findNextAlignedChapter(curIdx, 1) : chs[curIdx + 1]) : null;
+    const nextPlayable = Boolean(nextCh && alignByFile.has(nextCh.file) && isChapterPlayable(nextCh.file));
+    const hasActiveOnVisible = Boolean(
+      audioEl && currentLoadedSrc && activeAudioChapter && visibleChapter?.file === activeAudioChapter.file
+    );
+    const visibleHit = visibleSegId ? segLookup.get(visibleSegId) : null;
+    const visibleSegStartMS =
+      visibleHit && activeAudioChapter && visibleHit.chapter.file === activeAudioChapter.file
+        ? visibleHit.seg.start_ms
+        : null;
+
+    const decision = resolveReaderTogglePlay({
+      isBookFinished,
+      chapterEndedAwaitingNext,
+      audioEnded: Boolean(audioEl?.ended),
+      hasActiveAudioOnVisibleChapter: hasActiveOnVisible,
+      currentSec,
+      durationSec,
+      visibleSegStartMS,
+      hasNextPlayableChapter: nextPlayable,
+    });
+
+    if (decision === 'restart-book') {
+      isBookFinished = false;
+      chapterEndedAwaitingNext = false;
+      const firstCh = chs.find((c) => alignByFile.has(c.file) && isChapterPlayable(c.file));
+      if (firstCh) {
+        if (firstCh.spine_indices?.length) goToChapter(firstCh, true);
+        prepareOrPlayChapter(firstCh.file, 0, { autoPlay: true });
+        return;
       }
+    }
+
+    if (decision === 'advance-next-chapter' && nextCh && nextPlayable) {
+      chapterEndedAwaitingNext = false;
+      if (nextCh.spine_indices?.length) goToChapter(nextCh, true);
+      prepareOrPlayChapter(nextCh.file, 0, { autoPlay: true });
+      return;
+    }
+
+    if (decision === 'jump-to-visible-segment' && visibleHit) {
+      isBookFinished = false;
+      chapterEndedAwaitingNext = false;
+      const startMS = seekStartMSForSeg(visibleHit.chapter, visibleHit.seg, isImported);
+      seekGuard = { segId: visibleHit.seg.id, until: Date.now() + 500 };
+      highlightActiveSpan(visibleHit.seg.id, visibleHit.seg.spine_index, true);
+      prepareOrPlayChapter(visibleHit.chapter.file, startMS, { autoPlay: true });
+      return;
+    }
+
+    if (decision === 'resume-current' && audioEl) {
+      isBookFinished = false;
+      chapterEndedAwaitingNext = false;
       audioEl.volume = 1;
       playBusyTracker.arm();
       audioEl.play().catch((err: any) => {
@@ -2099,12 +2154,42 @@
       });
       return;
     }
+
+    isBookFinished = false;
+    chapterEndedAwaitingNext = false;
     playFromSegment(visibleSegId, visibleSpineIndex);
   }
 
+  function restoreScrubPosition(restoreSec: number) {
+    if (!audioEl || !activeAudioChapter) {
+      currentSec = restoreSec;
+      return;
+    }
+    const clamped = Math.max(0, durationSec > 0 ? Math.min(restoreSec, durationSec) : restoreSec);
+    const ms = Math.round(clamped * 1000);
+    if (chapterUsesClipOffsets(activeAudioChapter)) {
+      const pos = chapterMsToClipPos(activeAudioChapter, ms);
+      if (pos && pos.clip.track_file === currentTrackFile && currentLoadedSrc) {
+        currentClipIndex = pos.clipIdx;
+        const targetTrackSec = pos.trackMs / 1000;
+        if (audioEl.readyState >= 1) {
+          audioEl.currentTime = targetTrackSec;
+        } else {
+          pendingTrackSeekSec = targetTrackSec;
+        }
+      }
+    } else if (audioEl.readyState >= 1) {
+      audioEl.currentTime = clamped;
+    }
+    currentSec = clamped;
+    syncSentenceForTime(ms, true);
+    syncMediaSessionPosition(true);
+  }
+
   function seekToSec(sec: number, debounceSave = false, deferCrossTrack = false) {
-    if (!audioEl || loading || !positionRestored) return;
+    if (!audioEl || loading || !positionRestored || !activeAudioChapter || durationSec <= 0) return;
     isBookFinished = false;
+    chapterEndedAwaitingNext = false;
     const clamped = Math.max(0, Math.min(sec, durationSec || sec));
     const ms = Math.round(clamped * 1000);
     const wantPlay = playing || (isScrubbing && wasPlayingBeforeScrub);
@@ -2325,6 +2410,7 @@
         : parsedSpine >= 0
           ? parsedSpine
           : visibleSpineIndex;
+    if (!isAdmin || isImported) return;
     const ch =
       (chapterFileOverride ? detail?.chapters.find((c) => c.file === chapterFileOverride) : null) ||
       chapterForLoc(spIdx, segId) ||
@@ -3114,11 +3200,7 @@
               cancelPendingProgress();
               isScrubbing = false;
               wasPlayingBeforeScrub = false;
-              if (audioEl && activeAudioChapter) {
-                currentSec = getCurrentChapterMs() / 1000;
-              } else {
-                currentSec = restoreSec;
-              }
+              restoreScrubPosition(restoreSec);
             }}
           />
         </div>

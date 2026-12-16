@@ -54,6 +54,7 @@
     } catch (e: unknown) {
       const msg = e instanceof Error && e.message ? e.message : 'Failed to reset e-reader links';
       onNotify(msg, true);
+      throw e;
     } finally {
       rotating = false;
     }
@@ -80,6 +81,7 @@
   title="Connect an e-reader"
   subtitle="Send books and keep your place in sync"
   placement="center"
+  busy={rotating}
   footer={cfg ? syncFooter : undefined}
 >
   <span class="sr-only" aria-live="polite">{copyFeedback.announcement}</span>

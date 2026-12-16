@@ -163,6 +163,7 @@
       focusAfterRowRemoval(listContainer, '[data-token-revoke]', removedAt);
     } catch (err: unknown) {
       onNotify(err instanceof Error && err.message ? err.message : 'Failed to revoke token', true);
+      throw err;
     } finally {
       revoking = false;
     }
@@ -194,6 +195,7 @@
   title="API tokens"
   subtitle="Connect command-line tools and library assistants"
   placement="center"
+  busy={creating || revoking}
 >
   <span class="sr-only" aria-live="polite">{copyFeedback.announcement}</span>
 

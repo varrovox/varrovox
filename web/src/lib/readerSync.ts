@@ -100,6 +100,56 @@ export function readingSentenceId(playing: boolean, activeSegId: string, visible
   return playing ? activeSegId || visibleSegId : visibleSegId || activeSegId;
 }
 
+export type ReaderTogglePlayDecision =
+  | 'restart-book'
+  | 'advance-next-chapter'
+  | 'jump-to-visible-segment'
+  | 'resume-current'
+  | 'play-from-visible';
+
+/**
+ * Decide what pressing Play from a paused state in `EpubReader` should do:
+ * - If the book finished (or the final chapter ended) and the reader is still at the end,
+ *   restart from the first playable chapter.
+ * - If the current chapter ended (e.g. via end-of-chapter sleep) and a next playable chapter
+ *   exists, advance to that chapter instead of replaying the ended chapter from 0:00.
+ * - Otherwise preserve the 12-second same-chapter resume heuristic, or play from the visible sentence.
+ */
+export function resolveReaderTogglePlay(opts: {
+  isBookFinished: boolean;
+  chapterEndedAwaitingNext: boolean;
+  audioEnded: boolean;
+  hasActiveAudioOnVisibleChapter: boolean;
+  currentSec: number;
+  durationSec: number;
+  visibleSegStartMS: number | null;
+  hasNextPlayableChapter: boolean;
+}): ReaderTogglePlayDecision {
+  const movedAwayOnSameChapter =
+    opts.visibleSegStartMS !== null && Math.abs(opts.visibleSegStartMS - opts.currentSec * 1000) > 12000;
+
+  if (opts.isBookFinished) {
+    if (!opts.hasActiveAudioOnVisibleChapter) return 'play-from-visible';
+    if (movedAwayOnSameChapter) return 'jump-to-visible-segment';
+    return 'restart-book';
+  }
+
+  const atChapterEnd =
+    opts.chapterEndedAwaitingNext ||
+    opts.audioEnded ||
+    (opts.durationSec > 0 && opts.currentSec >= opts.durationSec - 0.15);
+
+  if (atChapterEnd && opts.hasActiveAudioOnVisibleChapter && !movedAwayOnSameChapter) {
+    return opts.hasNextPlayableChapter ? 'advance-next-chapter' : 'restart-book';
+  }
+
+  if (opts.hasActiveAudioOnVisibleChapter && opts.currentSec > 0) {
+    return movedAwayOnSameChapter ? 'jump-to-visible-segment' : 'resume-current';
+  }
+
+  return 'play-from-visible';
+}
+
 /**
  * Given the client rects of an active sentence span in foliate-js's multi-column
  * paginated layout, compute the 1-based page for the current playback progress

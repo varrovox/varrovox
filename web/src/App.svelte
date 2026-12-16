@@ -1140,6 +1140,7 @@
     bind:this={organizeRef}
     bind:open={organizeOpen}
     activeEnrichJob={library.activeEnrichJob}
+    discoverEnabled={Boolean(library.meta?.discover_enabled)}
     onLibraryChanged={library.handleOrganizationChanged}
     onJobCreated={library.upsertJob}
     onNotify={notify}

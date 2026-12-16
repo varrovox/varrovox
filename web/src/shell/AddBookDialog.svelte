@@ -61,7 +61,7 @@
   }
 </script>
 
-<Dialog bind:open title="Add book" subtitle="Upload an ebook, document, audiobook, or both together">
+<Dialog bind:open title="Add book" subtitle="Upload an ebook, document, audiobook, or both together" busy={uploading}>
   <input
     bind:this={fileInput}
     type="file"

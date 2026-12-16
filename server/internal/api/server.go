@@ -60,6 +60,7 @@ type Server struct {
 	convertWaitByUser map[string]int
 	uploadMu          sync.Mutex
 	uploadLocks       map[string]*sync.Mutex
+	enrichMu          sync.Mutex
 	inflightGutenberg map[int]bool
 	bgCtx             context.Context
 	bgCancel          context.CancelFunc
