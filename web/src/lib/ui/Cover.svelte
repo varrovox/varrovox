@@ -4,7 +4,6 @@
 
   interface Props {
     src?: string | null;
-    /** Required book title used for accessible alt text and missing-cover fallback. */
     title: string;
     author?: string;
     size?: 'fluid' | 'continue' | 'hero' | 'thumb';

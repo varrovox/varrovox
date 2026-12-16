@@ -3,13 +3,12 @@
   import {
     api,
     clampVoiceSpeed,
-    fmtDuration,
     voicePreviewKey,
     type VoiceOption,
     type VoicePreviewEntry,
   } from '../../lib/api';
+  import { fmtDuration } from '../../lib/format';
   import { createAudioPreviewPlayer } from '../../lib/audioPreview.svelte';
-  import { pushBackLayer } from '../../lib/backStack';
   import {
     accentLabel,
     DEFAULT_VOICE_SAMPLE_TEXT,
@@ -18,8 +17,8 @@
     voiceDisplayName,
     voiceGender,
   } from '../../lib/manageAudio';
-  import { Button, Dialog, Field, Select } from '../../lib/ui';
-  import { focusIsLost } from '../../lib/ui/focus';
+  import { Button, Dialog, Field } from '../../lib/ui';
+  import { focusIsLost } from '../../lib/focus';
 
   type SampleMode = 'book' | 'standard' | 'custom';
   type AccentFilter = 'all' | 'b' | 'a';
@@ -179,13 +178,6 @@
     }
   });
 
-  $effect(() => {
-    if (!open) return;
-    return pushBackLayer(() => {
-      closeDialog();
-    });
-  });
-
   function closeDialog() {
     preview.stop();
     open = false;
@@ -305,19 +297,20 @@
   }
 </script>
 
-<div class="cv-sheet-scope">
-  <Dialog
-    bind:open
-    title="Compare voices"
-    subtitle={bookTitle}
-    placement="end"
-    onclose={() => {
-      preview.stop();
-    }}
-  >
+<Dialog
+  bind:open
+  title="Compare voices"
+  subtitle={bookTitle}
+  placement="end"
+  width="wide"
+  onclose={() => {
+    preview.stop();
+  }}
+>
   <div class="cv-body" bind:this={bodyEl}>
     <div class="cv-controls">
-      <Select
+      <Field
+        as="select"
         label="Sample"
         value={sampleMode}
         options={sampleOptions}
@@ -364,8 +357,8 @@
       </div>
 
       <div class="cv-filters">
-        <Select label="Accent" bind:value={accentFilter} options={accentOptions} />
-        <Select label="Voice type" bind:value={genderFilter} options={genderOptions} />
+        <Field as="select" label="Accent" bind:value={accentFilter} options={accentOptions} />
+        <Field as="select" label="Voice type" bind:value={genderFilter} options={genderOptions} />
       </div>
     </div>
 
@@ -462,14 +455,9 @@
       </div>
     </div>
   {/snippet}
-  </Dialog>
-</div>
+</Dialog>
 
 <style>
-  .cv-sheet-scope {
-    --dialog-side-w: var(--dialog-side-w-wide);
-  }
-
   .cv-body {
     display: flex;
     flex-direction: column;

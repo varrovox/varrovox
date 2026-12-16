@@ -21,16 +21,14 @@
     | null;
 
   let activeAction = $state<FileAction>(null);
-  let readaloudError = $state('');
-  let m4bError = $state('');
+  let rowErrors = $state<Record<'readaloud' | 'm4b', string>>({ readaloud: '', m4b: '' });
 
   let files = $derived(computeManageFilesState(detail, meta));
   let activePkgJobs = $derived(findActivePackageJobs(jobs, slug));
 
   $effect(() => {
     void slug;
-    readaloudError = '';
-    m4bError = '';
+    rowErrors = { readaloud: '', m4b: '' };
     activeAction = null;
   });
 
@@ -39,10 +37,8 @@
     opts: { m4b: boolean; readaloud: boolean; publish?: boolean }
   ) {
     if (activeAction) return;
-    const actionKey: FileAction = kind === 'readaloud' ? 'pkg-readaloud' : 'pkg-m4b';
-    activeAction = actionKey;
-    if (kind === 'readaloud') readaloudError = '';
-    else m4bError = '';
+    activeAction = kind === 'readaloud' ? 'pkg-readaloud' : 'pkg-m4b';
+    rowErrors = { ...rowErrors, [kind]: '' };
     try {
       await api.startPackage(slug, opts);
       const isRepublish = Boolean(
@@ -55,8 +51,7 @@
       );
     } catch (e: unknown) {
       const msg = e instanceof Error && e.message ? e.message : 'Could not start build.';
-      if (kind === 'readaloud') readaloudError = msg;
-      else m4bError = msg;
+      rowErrors = { ...rowErrors, [kind]: msg };
       onNotify(msg, true);
     } finally {
       activeAction = null;
@@ -65,22 +60,58 @@
 
   async function runExport(format: 'readaloud' | 'm4b') {
     if (activeAction) return;
-    const actionKey: FileAction = format === 'readaloud' ? 'export-readaloud' : 'export-m4b';
-    activeAction = actionKey;
-    if (format === 'readaloud') readaloudError = '';
-    else m4bError = '';
+    activeAction = format === 'readaloud' ? 'export-readaloud' : 'export-m4b';
+    rowErrors = { ...rowErrors, [format]: '' };
     try {
       const res = await api.exportToDir(slug, format);
       onNotify(`Exported to ${res.exported_to}.`);
     } catch (e: unknown) {
       const msg = e instanceof Error && e.message ? e.message : 'Could not export file.';
-      if (format === 'readaloud') readaloudError = msg;
-      else m4bError = msg;
+      rowErrors = { ...rowErrors, [format]: msg };
       onNotify(msg, true);
     } finally {
       activeAction = null;
     }
   }
+
+  let packageRows = $derived([
+    {
+      kind: 'readaloud' as const,
+      visible: files.readaloud.visible,
+      title: 'Read-along EPUB',
+      meta: 'Text with synced audio',
+      disabledReason: files.readaloud.disabledReason,
+      job: activePkgJobs.readaloud,
+      error: rowErrors.readaloud,
+      canShowBuild: true,
+      buildVariant: (files.readaloud.hasFile ? 'ghost' : 'secondary') as 'ghost' | 'secondary',
+      canBuild: files.readaloud.canBuild,
+      buildLabel: files.readaloud.buildLabel,
+      buildOpts: files.readaloud.buildOpts,
+      canSendToFolder: files.readaloud.canSendToFolder,
+      hasFile: files.readaloud.hasFile,
+      downloadHref: files.readaloud.downloadHref,
+    },
+    {
+      kind: 'm4b' as const,
+      visible: files.m4b.visible,
+      title: 'Audiobook (M4B)',
+      meta: files.m4b.stateText,
+      disabledReason: files.m4b.disabledReason,
+      job: activePkgJobs.m4b,
+      error: rowErrors.m4b,
+      canShowBuild: files.m4b.canShowBuild,
+      buildVariant: (files.m4b.isOutOfDate || !files.m4b.hasFile ? 'secondary' : 'ghost') as
+        | 'ghost'
+        | 'secondary',
+      canBuild: files.m4b.canBuild,
+      buildLabel: files.m4b.buildLabel,
+      buildOpts: files.m4b.buildOpts,
+      canSendToFolder: files.m4b.canSendToFolder,
+      hasFile: files.m4b.hasFile,
+      downloadHref: files.m4b.downloadHref,
+    },
+  ]);
 </script>
 
 {#if files.hasAny}
@@ -88,143 +119,76 @@
     <h2 id="mb-files-heading" class="mf-heading">Files</h2>
 
     <div class="mf-list">
-      {#if files.readaloud.visible}
-        {@const pkgBusy = activeAction === 'pkg-readaloud'}
-        {@const expBusy = activeAction === 'export-readaloud'}
-        {@const job = activePkgJobs.readaloud}
-        <div class="mf-row">
-          <div class="mf-copy">
-            <p class="mf-title">Read-along EPUB</p>
-            <p class="mf-meta">Text with synced audio</p>
-            {#if files.readaloud.disabledReason}
-              <p class="mf-reason">{files.readaloud.disabledReason}</p>
-            {/if}
-          </div>
-
-          {#if job}
-            <div class="mf-progress">
-              <ProgressBar
-                value={job.progress_pct}
-                indeterminate={job.status === 'queued'}
-                tone="neutral"
-                label="Building Read-along EPUB"
-              />
-              <p class="mf-progress-line">
-                {job.progress_msg || (job.status === 'queued' ? 'Queued…' : 'Building…')}
-                {#if job.status === 'running' && job.progress_pct > 0}
-                  {' '}· {Math.round(job.progress_pct)}%
-                {/if}
-              </p>
+      {#each packageRows as row (row.kind)}
+        {#if row.visible}
+          {@const pkgBusy = activeAction === `pkg-${row.kind}`}
+          {@const expBusy = activeAction === `export-${row.kind}`}
+          <div class="mf-row">
+            <div class="mf-copy">
+              <p class="mf-title">{row.title}</p>
+              <p class="mf-meta">{row.meta}</p>
+              {#if row.disabledReason}
+                <p class="mf-reason">{row.disabledReason}</p>
+              {/if}
             </div>
-          {/if}
 
-          {#if readaloudError}
-            <p class="mf-alert" role="alert">{readaloudError}</p>
-          {/if}
-
-          <div class="mf-actions">
-            <Button
-              variant={files.readaloud.hasFile ? 'ghost' : 'secondary'}
-              busy={pkgBusy}
-              disabled={!files.readaloud.canBuild || (Boolean(activeAction) && !pkgBusy)}
-              ariaLabel={`${files.readaloud.buildLabel} Read-along EPUB`}
-              onclick={() => void runPackage('readaloud', files.readaloud.buildOpts)}
-            >
-              {pkgBusy ? 'Starting…' : files.readaloud.buildLabel}
-            </Button>
-            {#if files.readaloud.canSendToFolder}
-              <Button
-                variant="secondary"
-                busy={expBusy}
-                disabled={Boolean(activeAction) && !expBusy}
-                ariaLabel="Send Read-along EPUB to folder"
-                onclick={() => void runExport('readaloud')}
-              >
-                {expBusy ? 'Sending…' : 'Send to folder'}
-              </Button>
+            {#if row.job}
+              <div class="mf-progress">
+                <ProgressBar
+                  value={row.job.progress_pct}
+                  indeterminate={row.job.status === 'queued'}
+                  tone="neutral"
+                  label={`Building ${row.title}`}
+                />
+                <p class="mf-progress-line">
+                  {row.job.progress_msg || (row.job.status === 'queued' ? 'Queued…' : 'Building…')}
+                  {#if row.job.status === 'running' && row.job.progress_pct > 0}
+                    {' '}· {Math.round(row.job.progress_pct)}%
+                  {/if}
+                </p>
+              </div>
             {/if}
-            {#if files.readaloud.hasFile}
-              <Button
-                variant="secondary"
-                href={files.readaloud.downloadHref}
-                ariaLabel="Download Read-along EPUB"
-              >
-                Download
-              </Button>
-            {/if}
-          </div>
-        </div>
-      {/if}
 
-      {#if files.m4b.visible}
-        {@const pkgBusy = activeAction === 'pkg-m4b'}
-        {@const expBusy = activeAction === 'export-m4b'}
-        {@const job = activePkgJobs.m4b}
-        <div class="mf-row">
-          <div class="mf-copy">
-            <p class="mf-title">Audiobook (M4B)</p>
-            <p class="mf-meta">{files.m4b.stateText}</p>
-            {#if files.m4b.disabledReason}
-              <p class="mf-reason">{files.m4b.disabledReason}</p>
+            {#if row.error}
+              <p class="mf-alert" role="alert">{row.error}</p>
             {/if}
-          </div>
 
-          {#if job}
-            <div class="mf-progress">
-              <ProgressBar
-                value={job.progress_pct}
-                indeterminate={job.status === 'queued'}
-                tone="neutral"
-                label="Building Audiobook (M4B)"
-              />
-              <p class="mf-progress-line">
-                {job.progress_msg || (job.status === 'queued' ? 'Queued…' : 'Building…')}
-                {#if job.status === 'running' && job.progress_pct > 0}
-                  {' '}· {Math.round(job.progress_pct)}%
-                {/if}
-              </p>
+            <div class="mf-actions">
+              {#if row.canShowBuild}
+                <Button
+                  variant={row.buildVariant}
+                  busy={pkgBusy}
+                  disabled={!row.canBuild || (Boolean(activeAction) && !pkgBusy)}
+                  ariaLabel={`${row.buildLabel} ${row.title}`}
+                  onclick={() => void runPackage(row.kind, row.buildOpts)}
+                >
+                  {pkgBusy ? 'Starting…' : row.buildLabel}
+                </Button>
+              {/if}
+              {#if row.canSendToFolder}
+                <Button
+                  variant="secondary"
+                  busy={expBusy}
+                  disabled={Boolean(activeAction) && !expBusy}
+                  ariaLabel={`Send ${row.title} to folder`}
+                  onclick={() => void runExport(row.kind)}
+                >
+                  {expBusy ? 'Sending…' : 'Send to folder'}
+                </Button>
+              {/if}
+              {#if row.hasFile}
+                <Button
+                  variant="secondary"
+                  href={row.downloadHref}
+                  ariaLabel={`Download ${row.title}`}
+                >
+                  Download
+                </Button>
+              {/if}
             </div>
-          {/if}
-
-          {#if m4bError}
-            <p class="mf-alert" role="alert">{m4bError}</p>
-          {/if}
-
-          <div class="mf-actions">
-            {#if files.m4b.canShowBuild}
-              <Button
-                variant={files.m4b.isOutOfDate || !files.m4b.hasFile ? 'secondary' : 'ghost'}
-                busy={pkgBusy}
-                disabled={!files.m4b.canBuild || (Boolean(activeAction) && !pkgBusy)}
-                ariaLabel={`${files.m4b.buildLabel} Audiobook (M4B)`}
-                onclick={() => void runPackage('m4b', files.m4b.buildOpts)}
-              >
-                {pkgBusy ? 'Starting…' : files.m4b.buildLabel}
-              </Button>
-            {/if}
-            {#if files.m4b.canSendToFolder}
-              <Button
-                variant="secondary"
-                busy={expBusy}
-                disabled={Boolean(activeAction) && !expBusy}
-                ariaLabel="Send Audiobook (M4B) to folder"
-                onclick={() => void runExport('m4b')}
-              >
-                {expBusy ? 'Sending…' : 'Send to folder'}
-              </Button>
-            {/if}
-            {#if files.m4b.hasFile}
-              <Button
-                variant="secondary"
-                href={files.m4b.downloadHref}
-                ariaLabel="Download Audiobook (M4B)"
-              >
-                Download
-              </Button>
-            {/if}
           </div>
-        </div>
-      {/if}
+        {/if}
+      {/each}
 
       {#if files.original.visible}
         <div class="mf-row">

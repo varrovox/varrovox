@@ -1,21 +1,8 @@
 <script lang="ts">
-  import { tick } from 'svelte';
   import { api } from '../../lib/api';
-  import { pushBackLayer } from '../../lib/backStack';
-  import {
-    buildBulkAuthorBody,
-    formatBulkSheetTitle,
-    formatBulkSwapConfirmMessage,
-  } from '../../lib/bulk';
-  import {
-    Button,
-    ConfirmDialog,
-    Dialog,
-    Field,
-    RadioList,
-    focusFirstInvalidField,
-    type RadioOption,
-  } from '../../lib/ui';
+  import { buildBulkAuthorBody, formatBulkSwapConfirmMessage } from '../../lib/bulk';
+  import { ConfirmDialog, Field, RadioList, type RadioOption } from '../../lib/ui';
+  import BulkDialogFrame from './BulkDialogFrame.svelte';
 
   interface Props {
     open?: boolean;
@@ -43,39 +30,20 @@
   let submitting = $state(false);
   let error = $state('');
   let authorInvalid = $state(false);
-  let formEl = $state<HTMLDivElement | null>(null);
   let swapConfirmOpen = $state(false);
-  let backTick = $state(0);
-
-  let didComplete = false;
-  let pendingMessage = '';
+  let frameRef = $state<BulkDialogFrame | null>(null);
   let pendingSwapMessage = '';
 
-  $effect(() => {
-    if (open) {
-      mode = 'set';
-      authorValue = '';
-      narratorValue = '';
-      replacementAuthor = '';
-      error = '';
-      swapConfirmOpen = false;
-      didComplete = false;
-      pendingMessage = '';
-      pendingSwapMessage = '';
-    }
-  });
-
-  $effect(() => {
-    void backTick;
-    if (!open) return;
-    return pushBackLayer(() => {
-      if (submitting || swapConfirmOpen) {
-        backTick++;
-        return;
-      }
-      open = false;
-    });
-  });
+  function resetForm() {
+    mode = 'set';
+    authorValue = '';
+    narratorValue = '';
+    replacementAuthor = '';
+    error = '';
+    authorInvalid = false;
+    swapConfirmOpen = false;
+    pendingSwapMessage = '';
+  }
 
   async function handlePrimary() {
     if (submitting) return;
@@ -94,8 +62,7 @@
     if (!built.ok) {
       error = built.error;
       authorInvalid = true;
-      await tick();
-      focusFirstInvalidField(formEl, 'input');
+      await frameRef?.focusInvalid('input');
       return;
     }
 
@@ -105,9 +72,7 @@
     try {
       const res = await api.bulkOrganizeBooks(built.body);
       const count = res.updated;
-      pendingMessage = `Updated author on ${count} ${count === 1 ? 'book' : 'books'}.`;
-      didComplete = true;
-      open = false;
+      frameRef?.complete(`Updated author on ${count} ${count === 1 ? 'book' : 'books'}.`);
     } catch (e: unknown) {
       error = e instanceof Error && e.message ? e.message : 'Couldn’t update the author.';
     } finally {
@@ -129,98 +94,72 @@
 
   function handleAfterSwap() {
     if (!pendingSwapMessage) return;
-    pendingMessage = pendingSwapMessage;
+    const msg = pendingSwapMessage;
     pendingSwapMessage = '';
-    didComplete = true;
-    open = false;
-  }
-
-  function submitOnEnter(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-      e.preventDefault();
-      void handlePrimary();
-    }
-  }
-
-  function handleDialogClose() {
-    if (didComplete) {
-      const msg = pendingMessage;
-      didComplete = false;
-      pendingMessage = '';
-      onComplete(msg);
-    } else {
-      onCancel?.();
-    }
+    frameRef?.complete(msg);
   }
 </script>
 
-<Dialog
+<BulkDialogFrame
+  bind:this={frameRef}
   bind:open
   title="Change the author"
-  subtitle={formatBulkSheetTitle(slugs.length)}
-  dismissible={!submitting && !swapConfirmOpen}
-  onclose={handleDialogClose}
+  count={slugs.length}
+  busy={submitting || swapConfirmOpen}
+  {error}
+  primaryLabel={mode === 'swap' ? 'Move to narrator' : 'Save'}
+  onOpenReset={resetForm}
+  onPrimary={handlePrimary}
+  {onComplete}
+  {onCancel}
 >
-  <div class="bd-form" bind:this={formEl}>
-    <RadioList
-      legend="Action"
-      options={MODE_OPTIONS}
-      value={mode}
-      onchange={(v) => {
-        mode = v as 'set' | 'swap';
-        error = '';
-        authorInvalid = false;
-      }}
+  <RadioList
+    legend="Action"
+    options={MODE_OPTIONS}
+    value={mode}
+    onchange={(v) => {
+      mode = v as 'set' | 'swap';
+      error = '';
+      authorInvalid = false;
+    }}
+  />
+
+  {#if mode === 'set'}
+    <div data-invalid={authorInvalid ? 'true' : undefined}>
+      <Field
+        label="Author"
+        placeholder="e.g. Will Wight"
+        required
+        autofocus
+        readonly={submitting}
+        bind:value={authorValue}
+        oninput={() => {
+          if (error) error = '';
+          if (authorInvalid) authorInvalid = false;
+        }}
+        onkeydown={(e) => frameRef?.submitOnEnter(e)}
+      />
+    </div>
+    <Field
+      label="Narrator (optional)"
+      placeholder="Leave blank to keep existing"
+      readonly={submitting}
+      bind:value={narratorValue}
+      onkeydown={(e) => frameRef?.submitOnEnter(e)}
     />
-
-    {#if mode === 'set'}
-      <div data-invalid={authorInvalid ? 'true' : undefined}>
-        <Field
-          label="Author"
-          placeholder="e.g. Will Wight"
-          required
-          autofocus
-          readonly={submitting}
-          bind:value={authorValue}
-          oninput={() => {
-            if (error) error = '';
-            if (authorInvalid) authorInvalid = false;
-          }}
-          onkeydown={submitOnEnter}
-        />
-      </div>
-      <Field
-        label="Narrator (optional)"
-        placeholder="Leave blank to keep existing"
-        readonly={submitting}
-        bind:value={narratorValue}
-        onkeydown={submitOnEnter}
-      />
-    {:else}
-      <p class="bd-hint">
-        If a narrator was filed as the author, move the name to Narrator on every chosen book.
-      </p>
-      <Field
-        label="Real author (optional)"
-        placeholder="Leave blank to swap with narrator"
-        readonly={submitting}
-        bind:value={replacementAuthor}
-        onkeydown={submitOnEnter}
-      />
-    {/if}
-
-    {#if error}
-      <p class="bd-error" role="alert">{error}</p>
-    {/if}
-  </div>
-
-  {#snippet footer()}
-    <Button variant="ghost" disabled={submitting} onclick={() => (open = false)}>Cancel</Button>
-    <Button variant="primary" busy={submitting} onclick={() => void handlePrimary()}>
-      {mode === 'swap' ? 'Move to narrator' : 'Save'}
-    </Button>
-  {/snippet}
-</Dialog>
+  {:else}
+    <p class="bd-hint">
+      If a narrator was filed as the author, move the name to Narrator on every chosen book.
+    </p>
+    <Field
+      label="Real author (optional)"
+      placeholder="Leave blank to swap with narrator"
+      readonly={submitting}
+      bind:value={replacementAuthor}
+      onkeydown={(e) => frameRef?.submitOnEnter(e)}
+    />
+  {/if}
+</BulkDialogFrame>
 
 <ConfirmDialog
   bind:open={swapConfirmOpen}
@@ -230,29 +169,3 @@
   onconfirm={confirmSwap}
   onafterconfirm={handleAfterSwap}
 />
-
-<style>
-  .bd-form {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-  }
-
-  .bd-hint {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    color: var(--color-ink-secondary);
-    max-width: var(--prose-max);
-  }
-
-  .bd-error {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    color: var(--color-danger);
-    max-width: var(--prose-max);
-  }
-</style>

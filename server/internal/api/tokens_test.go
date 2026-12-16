@@ -12,6 +12,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/prep"
@@ -45,12 +46,14 @@ func TestAPITokensScopesAntiEscalationAndJobGet(t *testing.T) {
 	if err := lib.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
-	hub := jobs.NewHub()
+	hub := events.NewHub()
+	defer hub.Close()
 	fw := &fakeWorker{}
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database}
+	prepSvc := &prep.Service{Lib: lib, DB: database}
 	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
 	defer jm.Close()
-	srv := api.New(cfg, database, lib, fw, jm, prepSvc, hub)
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
+	defer srv.Close()
 	h := srv.Handler()
 
 	// Seed users

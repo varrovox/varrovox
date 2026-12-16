@@ -8,7 +8,7 @@
     shouldCollapseAudioChapters,
     type ManageAudioState,
   } from '../../lib/manageAudio';
-  import { Button, focusIsLost } from '../../lib/ui';
+  import { Button, focusIsLost, hasOpenDialog } from '../../lib/ui';
   import SaveBar from '../../shell/SaveBar.svelte';
 
   interface Props {
@@ -113,7 +113,7 @@
 
   function handleWindowKeydown(e: KeyboardEvent) {
     if (!choosing || e.key !== 'Escape') return;
-    if (document.querySelector('dialog[open]')) return;
+    if (hasOpenDialog()) return;
     e.preventDefault();
     void exitChoosing(true);
   }

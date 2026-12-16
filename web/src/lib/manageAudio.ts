@@ -1,22 +1,19 @@
-import type {
-  BookConfig,
-  BookDetail,
-  BookSummary,
-  ChapterStatus,
-  JobRow,
-  PauseConfig,
-  VoiceOption,
-} from './api';
-
-function sameList(a?: readonly string[], b?: readonly string[]): boolean {
-  const la = [...(a || [])].sort();
-  const lb = [...(b || [])].sort();
-  if (la.length !== lb.length) return false;
-  for (let i = 0; i < la.length; i++) {
-    if (la[i] !== lb[i]) return false;
-  }
-  return true;
-}
+import {
+  clampVoiceSpeed,
+  type BookConfig,
+  type BookDetail,
+  type BookSummary,
+  type ChapterStatus,
+  type JobRow,
+  type PauseConfig,
+  type VoiceOption,
+} from './api.ts';
+import {
+  findActiveBookJob,
+  isAudioOnlyBook,
+  isImportedBook,
+  sameStringList,
+} from './format.ts';
 
 export type PauseKey = keyof PauseConfig;
 
@@ -104,21 +101,8 @@ export interface VoiceAccentGroup {
   voices: VoiceOption[];
 }
 
-function isImportedObj(b?: { audio_source?: string } | null): boolean {
-  return b?.audio_source === 'imported';
-}
-
-function isAudioOnlyObj(
-  b?: { has_epub?: boolean; is_legacy?: boolean; audio_source?: string } | null
-): boolean {
-  return Boolean(b && b.has_epub === false && !b.is_legacy && b.audio_source === 'imported');
-}
-
 function clampSpeed(raw: unknown): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return 1.0;
-  const clamped = Math.min(2.0, Math.max(0.5, n));
-  return Math.round(clamped * 100) / 100;
+  return clampVoiceSpeed(Number(raw));
 }
 
 function normalizeLexicons(list?: readonly string[]): string[] {
@@ -166,38 +150,14 @@ export function formatSpeedLabel(speed: number): string {
   return `${txt}×`;
 }
 
-/**
- * Match `#/books/:slug/manage/audio` (with optional trailing slash).
- */
-export function isBookManageAudioHash(hash: string): boolean {
-  const raw = (hash || '').replace(/^#/, '') || '/';
-  const qIdx = raw.indexOf('?');
-  const pathOnly = (qIdx >= 0 ? raw.slice(0, qIdx) : raw) || '/';
-  const parts = pathOnly
-    .split('/')
-    .filter(Boolean)
-    .map((p) => {
-      try {
-        return decodeURIComponent(p);
-      } catch {
-        return p;
-      }
-    });
-  return parts[0] === 'books' && Boolean(parts[1]) && parts[2] === 'manage' && parts[3] === 'audio';
-}
-
-/**
- * Derive all Narration & audio section visibility, state sentences, and actions
- * from a BookDetail using the exact classic BookDetail.svelte conditions.
- */
 export function computeManageAudioState(detail: BookDetail): ManageAudioState {
   const sum = detail.summary;
   const cfg = detail.config;
   const chapters = detail.chapters || [];
 
-  const isImported = isImportedObj(sum) || isImportedObj(cfg);
+  const isImported = isImportedBook(sum) || isImportedBook(cfg);
   const hasEPUB = sum.has_epub !== false && !sum.is_legacy;
-  const isAudioOnly = isAudioOnlyObj(sum);
+  const isAudioOnly = isAudioOnlyBook(sum);
   const isLegacy = Boolean(sum.is_legacy);
   const isExternal = sum.origin === 'external';
   const needsExtract = Boolean(sum.has_epub && sum.epub_extracted === false);
@@ -279,9 +239,6 @@ export function computeManageAudioState(detail: BookDetail): ManageAudioState {
   };
 }
 
-/**
- * Plain-word state text for a single chapter row on the Narration and audio page.
- */
 export function formatChapterAudioState(
   ch: Pick<ChapterStatus, 'rendered' | 'match_pct'>,
   isImported: boolean,
@@ -300,10 +257,6 @@ export function formatChapterAudioState(
   return 'Audio';
 }
 
-/**
- * Short, plain-language summary of a book's narration/audio state for list rows
- * (BookSheet and Book settings).
- */
 export function summarizeBookAudioRow(
   detail: BookDetail,
   voices: readonly VoiceOption[] = []
@@ -333,9 +286,6 @@ export function summarizeBookAudioRow(
   return withVoice(chText);
 }
 
-/**
- * Short subtitle for Narration studio entry rows, surfacing scan unknowns when present.
- */
 export function summarizeStudioRow(detail: BookDetail): string {
   const unknowns = detail.summary.scan_unknowns || 0;
   if (detail.summary.has_scan && unknowns > 0) {
@@ -344,9 +294,6 @@ export function summarizeStudioRow(detail: BookDetail): string {
   return 'Pronunciation, dictionary and script';
 }
 
-/**
- * Primary Generate CTA label naming the active voice so the user knows what will narrate.
- */
 export function formatGenerateMissingLabel(
   unrenderedCount: number,
   voiceName = '',
@@ -404,18 +351,8 @@ export function shouldCollapseAudioChapters(
   return true;
 }
 
-/**
- * Find the active (running or queued) render, align, or extract job for a book slug.
- */
 export function findActiveAudioJob(jobs: readonly JobRow[], slug: string): JobRow | null {
-  let queued: JobRow | null = null;
-  for (const j of jobs) {
-    if (j.book_slug !== slug) continue;
-    if (j.kind !== 'render' && j.kind !== 'align' && j.kind !== 'extract') continue;
-    if (j.status === 'running') return j;
-    if (j.status === 'queued' && !queued) queued = j;
-  }
-  return queued;
+  return findActiveBookJob(jobs, slug, ['render', 'align', 'extract']);
 }
 
 /**
@@ -449,9 +386,6 @@ export function draftFromNarrationConfig(cfg: BookConfig): NarrationDraft {
   };
 }
 
-/**
- * Validate narration draft fields; untouched fields matching `saved` are never flagged.
- */
 export function validateNarrationDraft(
   draft: NarrationDraft,
   saved?: BookConfig
@@ -489,10 +423,6 @@ export function validateNarrationDraft(
   return errors;
 }
 
-/**
- * Rebase a narration draft onto a newer saved BookConfig, preserving touched fields
- * and adopting server changes on untouched fields.
- */
 export function rebaseNarrationDraft(
   draft: NarrationDraft,
   prev: BookConfig,
@@ -515,17 +445,13 @@ export function rebaseNarrationDraft(
     voice: draft.voice !== was.voice ? draft.voice : now.voice,
     lang: draft.lang !== was.lang ? draft.lang : now.lang,
     speed: Math.abs(clampSpeed(draft.speed) - was.speed) > 0.005 ? clampSpeed(draft.speed) : now.speed,
-    lexicons: sameList(normalizeLexicons(draft.lexicons), was.lexicons)
+    lexicons: sameStringList(normalizeLexicons(draft.lexicons), was.lexicons)
       ? now.lexicons
       : [...draft.lexicons],
     pauses,
   };
 }
 
-/**
- * Build a minimal PATCH body containing ONLY changed narration keys (voice, lang, speed,
- * lexicons, pauses). Never emits any details or chapter keys.
- */
 export function buildNarrationSettingsPatch(
   saved: BookConfig,
   draft: NarrationDraft
@@ -552,7 +478,7 @@ export function buildNarrationSettingsPatch(
 
   const savedLex = normalizeLexicons(saved.lexicons || []);
   const nextLex = normalizeLexicons(draft.lexicons || []);
-  if (!sameList(nextLex, savedLex)) {
+  if (!sameStringList(nextLex, savedLex)) {
     patch.lexicons = nextLex;
   }
 
@@ -586,9 +512,6 @@ export function isNarrationSettingsDirty(saved: BookConfig, draft: NarrationDraf
   );
 }
 
-/**
- * True when voice, accent, or speed changed between two saved configs.
- */
 export function hasVoiceOrSpeedChanged(prev: BookConfig, next: BookConfig): boolean {
   return (
     (prev.voice || '').trim() !== (next.voice || '').trim() ||
@@ -693,9 +616,6 @@ export function groupVoicesByAccent(
   return groups;
 }
 
-/**
- * Filter candidate library books for linking (matching BookDetail.svelte:648-685).
- */
 export function filterLinkCandidates(
   allBooks: readonly BookSummary[],
   currentSlug: string,
@@ -713,7 +633,7 @@ export function filterLinkCandidates(
             b.audio_source !== 'imported'
         )
       : allBooks.filter(
-          (b) => b.slug !== currentSlug && b.origin === 'external' && isAudioOnlyObj(b)
+          (b) => b.slug !== currentSlug && b.origin === 'external' && isAudioOnlyBook(b)
         );
 
   const q = (query || '').trim().toLowerCase();

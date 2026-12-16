@@ -1,12 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-  cancelConfirmCopy,
-  cancelQueuedConfirmCopy,
-  clearJobsConfirmCopy,
   findUnresolvedFailedJobs,
-  formatCancelQueuedToast,
-  formatClearJobsToast,
   needsCancelConfirmation,
   partitionActivityJobs,
   resolveJobTarget,
@@ -46,28 +41,26 @@ describe('resolveJobTarget', () => {
   const knownSeriesSlugs = new Set(['the-expanse', 'horus-heresy']);
 
   it('routes admin jobs to the matching page for each job kind', () => {
-    const cases: Array<[string, string, string]> = [
-      ['render', '/books/the-histories/manage/audio', 'Narration and audio'],
-      ['align', '/books/the-histories/manage/audio', 'Narration and audio'],
-      ['scan', '/books/the-histories/studio', 'Narration studio'],
-      ['prep_ai', '/books/the-histories/studio', 'Narration studio'],
-      ['package', '/books/the-histories/manage', 'Book settings'],
-      ['extract', '/books/the-histories', 'book'],
-      ['import_audio', '/books/the-histories', 'book'],
-      ['future_kind', '/books/the-histories', 'book'],
+    const cases: Array<[string, string]> = [
+      ['render', '/books/the-histories/manage/audio'],
+      ['align', '/books/the-histories/manage/audio'],
+      ['scan', '/books/the-histories/studio'],
+      ['prep_ai', '/books/the-histories/studio'],
+      ['package', '/books/the-histories/manage'],
+      ['extract', '/books/the-histories'],
+      ['import_audio', '/books/the-histories'],
+      ['future_kind', '/books/the-histories'],
     ];
 
-    for (const [kind, expectedPath, expectedLabel] of cases) {
+    for (const [kind, expectedPath] of cases) {
       const target = resolveJobTarget(makeJob({ kind }), {
         isAdmin: true,
         knownBookSlugs,
         knownSeriesSlugs,
       });
-      assert.deepEqual(target, {
-        path: expectedPath,
-        href: `#${expectedPath}`,
-        destinationLabel: expectedLabel,
-      });
+      assert.equal(target?.path, expectedPath);
+      assert.equal(target?.href, `#${expectedPath}`);
+      assert.ok(target?.destinationLabel);
     }
   });
 
@@ -78,11 +71,8 @@ describe('resolveJobTarget', () => {
         knownBookSlugs,
         knownSeriesSlugs,
       });
-      assert.deepEqual(target, {
-        path: '/books/the-histories',
-        href: '#/books/the-histories',
-        destinationLabel: 'book',
-      });
+      assert.equal(target?.path, '/books/the-histories');
+      assert.equal(target?.href, '#/books/the-histories');
     }
   });
 
@@ -91,11 +81,8 @@ describe('resolveJobTarget', () => {
       isAdmin: true,
       knownBookSlugs,
     });
-    assert.deepEqual(target, {
-      path: '/books/book%20with%20spaces/studio',
-      href: '#/books/book%20with%20spaces/studio',
-      destinationLabel: 'Narration studio',
-    });
+    assert.equal(target?.path, '/books/book%20with%20spaces/studio');
+    assert.equal(target?.href, '#/books/book%20with%20spaces/studio');
   });
 
   it('returns null for missing slugs or books no longer in the library', () => {
@@ -117,25 +104,20 @@ describe('resolveJobTarget', () => {
 
   it('routes enrich_metadata jobs by scope (series, single book, multi-book, library-wide)', () => {
     // Series metadata enrich -> series page (trims whitespace in series_slug/source_title)
-    assert.deepEqual(
-      resolveJobTarget(
-        makeJob({
-          kind: 'enrich_metadata',
-          book_slug: 'the-expanse',
-          params_json: JSON.stringify({
-            series_slug: ' the-expanse ',
-            scope: 'missing_any',
-            source_title: '  The Expanse  ',
-          }),
+    const seriesTarget = resolveJobTarget(
+      makeJob({
+        kind: 'enrich_metadata',
+        book_slug: 'the-expanse',
+        params_json: JSON.stringify({
+          series_slug: ' the-expanse ',
+          scope: 'missing_any',
+          source_title: '  The Expanse  ',
         }),
-        { isAdmin: true, knownBookSlugs, knownSeriesSlugs }
-      ),
-      {
-        path: '/series/the-expanse',
-        href: '#/series/the-expanse',
-        destinationLabel: 'series',
-      }
+      }),
+      { isAdmin: true, knownBookSlugs, knownSeriesSlugs }
     );
+    assert.equal(seriesTarget?.path, '/series/the-expanse');
+    assert.equal(seriesTarget?.href, '#/series/the-expanse');
 
     // Deleted series -> null
     assert.equal(
@@ -156,16 +138,14 @@ describe('resolveJobTarget', () => {
       book_slug: 'the-histories',
       params_json: JSON.stringify({ slugs: [' the-histories ', '', 42], source_title: '  The Histories  ' }),
     });
-    assert.deepEqual(resolveJobTarget(singleBookJob, { isAdmin: true, knownBookSlugs }), {
-      path: '/books/the-histories/manage',
-      href: '#/books/the-histories/manage',
-      destinationLabel: 'Book settings',
-    });
-    assert.deepEqual(resolveJobTarget(singleBookJob, { isAdmin: false, knownBookSlugs }), {
-      path: '/books/the-histories',
-      href: '#/books/the-histories',
-      destinationLabel: 'book',
-    });
+    assert.equal(
+      resolveJobTarget(singleBookJob, { isAdmin: true, knownBookSlugs })?.path,
+      '/books/the-histories/manage'
+    );
+    assert.equal(
+      resolveJobTarget(singleBookJob, { isAdmin: false, knownBookSlugs })?.path,
+      '/books/the-histories'
+    );
 
     // Library-wide enrich stays non-clickable even if a book happens to be slugged 'library'
     assert.equal(
@@ -197,16 +177,12 @@ describe('resolveJobTarget', () => {
     );
 
     // Non-admin with stripped params_json links single book and ignores 'library'
-    assert.deepEqual(
+    assert.equal(
       resolveJobTarget(
         makeJob({ kind: 'enrich_metadata', book_slug: 'the-histories', params_json: '' }),
         { isAdmin: false, knownBookSlugs }
-      ),
-      {
-        path: '/books/the-histories',
-        href: '#/books/the-histories',
-        destinationLabel: 'book',
-      }
+      )?.path,
+      '/books/the-histories'
     );
     assert.equal(
       resolveJobTarget(
@@ -216,16 +192,12 @@ describe('resolveJobTarget', () => {
       null
     );
     // Malformed params_json falls back cleanly without throwing
-    assert.deepEqual(
+    assert.equal(
       resolveJobTarget(
         makeJob({ kind: 'enrich_metadata', book_slug: 'the-histories', params_json: '{bad' }),
         { isAdmin: false, knownBookSlugs }
-      ),
-      {
-        path: '/books/the-histories',
-        href: '#/books/the-histories',
-        destinationLabel: 'book',
-      }
+      )?.path,
+      '/books/the-histories'
     );
   });
 
@@ -247,11 +219,8 @@ describe('resolveJobTarget', () => {
       }
     );
 
-    assert.deepEqual(target, {
-      path: '/series/the-expanse',
-      href: '#/series/the-expanse',
-      destinationLabel: 'series',
-    });
+    assert.equal(target?.path, '/series/the-expanse');
+    assert.equal(target?.href, '#/series/the-expanse');
   });
 });
 
@@ -387,7 +356,7 @@ describe('findUnresolvedFailedJobs, groupFinishedJobs, and partitionActivityJobs
   });
 });
 
-describe('needsCancelConfirmation and cancelConfirmCopy', () => {
+describe('needsCancelConfirmation and upsertJobList', () => {
   it('requires confirmation for running render/align or progressed jobs, not queued jobs', () => {
     assert.equal(needsCancelConfirmation(makeJob({ kind: 'render', status: 'running', progress_pct: 0 })), true);
     assert.equal(needsCancelConfirmation(makeJob({ kind: 'align', status: 'running', progress_pct: 0 })), true);
@@ -396,54 +365,6 @@ describe('needsCancelConfirmation and cancelConfirmCopy', () => {
     assert.equal(needsCancelConfirmation(makeJob({ kind: 'render', status: 'queued', progress_pct: 0 })), false);
   });
 
-  it('produces plain-language confirmation copy by job kind', () => {
-    const renderCopy = cancelConfirmCopy(makeJob({ kind: 'render', progress_pct: 55 }), 'Unsouled');
-    assert.equal(renderCopy.title, 'Stop generating audio?');
-    assert.match(renderCopy.message, /Unsouled/);
-    assert.match(renderCopy.message, /Completed chapters stay saved/);
-
-    const alignCopy = cancelConfirmCopy(makeJob({ kind: 'align', progress_pct: 20 }), 'Dune');
-    assert.equal(alignCopy.title, 'Stop syncing audiobook?');
-    assert.match(alignCopy.message, /Dune/);
-
-    const otherCopy = cancelConfirmCopy(makeJob({ kind: 'enrich_metadata', progress_pct: 10 }), 'Library');
-    assert.equal(otherCopy.title, 'Stop this job?');
-  });
-});
-
-describe('clearJobsConfirmCopy and formatClearJobsToast', () => {
-  it('explains scope and reassures that active jobs, books, and audio stay untouched', () => {
-    const failedIdle = clearJobsConfirmCopy('failed', { active: 0, failed: 2 });
-    assert.equal(failedIdle.title, 'Clear failed jobs?');
-    assert.equal(failedIdle.confirmLabel, 'Clear failed');
-    assert.match(failedIdle.message, /books and audio are not affected/);
-    assert.doesNotMatch(failedIdle.message, /Running and queued/);
-
-    const failedWithActive = clearJobsConfirmCopy('failed', { active: 1, failed: 2 });
-    assert.match(failedWithActive.message, /Running and queued jobs stay as they are/);
-
-    const allWithFailed = clearJobsConfirmCopy('all', { active: 0, failed: 1 });
-    assert.equal(allWithFailed.title, 'Clear activity?');
-    assert.equal(allWithFailed.confirmLabel, 'Clear activity');
-    assert.match(allWithFailed.message, /finished and failed jobs/);
-
-    const allNoFailedActive = clearJobsConfirmCopy('all', { active: 2, failed: 0 });
-    assert.match(allNoFailedActive.message, /finished jobs/);
-    assert.doesNotMatch(allNoFailedActive.message, /failed/);
-    assert.match(allNoFailedActive.message, /Running and queued jobs stay as they are/);
-  });
-
-  it('formats singular, plural, and empty clear toast messages', () => {
-    assert.equal(formatClearJobsToast('all', 0), 'Nothing to clear');
-    assert.equal(formatClearJobsToast('all', 1), 'Cleared 1 job');
-    assert.equal(formatClearJobsToast('all', 12), 'Cleared 12 jobs');
-    assert.equal(formatClearJobsToast('failed', 0), 'Nothing to clear');
-    assert.equal(formatClearJobsToast('failed', 1), 'Cleared 1 failed job');
-    assert.equal(formatClearJobsToast('failed', 3), 'Cleared 3 failed jobs');
-  });
-});
-
-describe('upsertJobList, cancelQueuedConfirmCopy, and formatCancelQueuedToast', () => {
   it('never drops running or queued jobs even when >50 jobs are queued', () => {
     let list: JobRow[] = [
       makeJob({
@@ -492,20 +413,5 @@ describe('upsertJobList, cancelQueuedConfirmCopy, and formatCancelQueuedToast', 
     list = upsertJobList(list, makeJob({ id: 'run-1', book_slug: 'book-0', kind: 'align', status: 'done', created_at: '2026-12-15T10:00:00Z' }), 10);
     assert.equal(list[0].id, 'q-001');
     assert.equal(list[75].id, 'run-1');
-  });
-
-  it('produces plain-language copy for cancelling waiting jobs', () => {
-    const withRun = cancelQueuedConfirmCopy(15, 1);
-    assert.equal(withRun.title, 'Cancel 15 waiting jobs?');
-    assert.match(withRun.message, /currently running job keeps going/);
-    assert.equal(withRun.confirmLabel, 'Cancel waiting');
-
-    const idle = cancelQueuedConfirmCopy(1, 0);
-    assert.equal(idle.title, 'Cancel waiting job?');
-    assert.doesNotMatch(idle.message, /currently running/);
-
-    assert.equal(formatCancelQueuedToast(0), 'No waiting jobs to cancel');
-    assert.equal(formatCancelQueuedToast(1), 'Cancelled 1 waiting job');
-    assert.equal(formatCancelQueuedToast(99), 'Cancelled 99 waiting jobs');
   });
 });

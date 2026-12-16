@@ -1,8 +1,15 @@
 import type { AuthorSummary, BookSummary, CollectionSummary, SeriesSummary } from './api';
 import {
+  collectionKindLabel,
+  fmtDuration,
+  fmtSeq,
+  isAudioOnlyBook,
+  isImportedBook,
+  isReadyToSyncBook,
+  type ShelfDensity,
+} from './format.ts';
+import {
   bookMatchesGenre,
-  computeAvailableGenres,
-  countUncategorizedGenreBooks,
   parseGenres,
   resolveGenreDisplayName,
   UNCATEGORIZED_GENRE,
@@ -10,13 +17,7 @@ import {
 } from './genre.ts';
 import type { IconName } from './ui/icons';
 
-export {
-  computeAvailableGenres,
-  countUncategorizedGenreBooks,
-  resolveGenreDisplayName,
-  UNCATEGORIZED_GENRE,
-  type GenreOption,
-};
+export type { ShelfDensity };
 
 export type SortKey = 'recent' | 'added' | 'title' | 'author' | 'series' | 'duration';
 export type SeriesSortKey = 'recent' | 'name' | 'count' | 'duration';
@@ -24,7 +25,6 @@ export type AuthorSortKey = 'count' | 'name' | 'duration';
 export type CollectionSortKey = 'name' | 'count' | 'recent';
 export type FormatFilter = 'all' | 'synced' | 'ready' | 'ebooks' | 'audiobooks' | 'ai';
 export type ReadFilter = 'all' | 'unread' | 'read';
-export type ShelfDensity = 'compact' | 'comfortable';
 
 export type ShelfItem =
   | { kind: 'book'; key: string; book: BookSummary }
@@ -73,9 +73,7 @@ export interface StackTileInfo {
 }
 
 export const SORT_KEY_STORAGE = 'varrovox_shelf_sort_v1';
-export const LEGACY_SORT_KEY_STORAGE = 'e2a_shelf_sort_v1';
 export const COLLAPSE_STORAGE = 'varrovox_collapse_series_v1';
-export const DENSITY_STORAGE = 'varrovox_shelf_density_v1';
 
 export const SORT_OPTIONS: readonly { value: SortKey; label: string; shortLabel: string }[] = [
   { value: 'recent', label: 'Recently read', shortLabel: 'Recent' },
@@ -107,16 +105,6 @@ export const COLLECTION_SORT_OPTIONS: readonly { value: CollectionSortKey; label
 
 const TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 const TEXT_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
-const LEADING_ARTICLE_RE = /^(?:the|a|an)\s+/i;
-
-function normalizeTitleCompare(s?: string | null): string {
-  return (s || '')
-    .trim()
-    .toLowerCase()
-    .replace(LEADING_ARTICLE_RE, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 function tsOf(iso?: string): number {
   if (!iso) return 0;
@@ -128,20 +116,8 @@ function cmpTitle(a: BookSummary, b: BookSummary): number {
   return TITLE_COLLATOR.compare(a.title, b.title);
 }
 
-function isImported(b?: { audio_source?: string } | null): boolean {
-  return b?.audio_source === 'imported';
-}
-
-function isAudioOnly(b?: { has_epub?: boolean; is_legacy?: boolean; audio_source?: string } | null): boolean {
-  return Boolean(b && b.has_epub === false && !b.is_legacy && b.audio_source === 'imported');
-}
-
 function isReadBook(b?: { progress?: { finished_at?: string } | null } | null): boolean {
   return Boolean(b?.progress?.finished_at);
-}
-
-export function isReadyToSyncBook(b: BookSummary): boolean {
-  return Boolean(b.has_epub !== false && b.has_external_audio && !b.has_alignment);
 }
 
 function isSyncedBook(b: BookSummary): boolean {
@@ -159,12 +135,12 @@ function isEbookOnlyBook(b: BookSummary): boolean {
 }
 
 function isAudiobookOnlyBook(b: BookSummary): boolean {
-  return Boolean(b.is_legacy || isAudioOnly(b));
+  return Boolean(b.is_legacy || isAudioOnlyBook(b));
 }
 
 function isAIGeneratedBook(b: BookSummary): boolean {
   return Boolean(
-    !isImported(b) && b.has_epub !== false && !b.is_legacy && (b.has_alignment || b.rendered_chapters > 0)
+    !isImportedBook(b) && b.has_epub !== false && !b.is_legacy && (b.has_alignment || b.rendered_chapters > 0)
   );
 }
 
@@ -375,7 +351,6 @@ export function buildShelfItems(
   const consumed = new Set<string>();
   const items: ShelfItem[] = [];
 
-  // 1. Collapse collections marked collapse_on_shelf (e.g., The Teaching Company)
   for (const col of opts.collectionsList) {
     if (!col.collapse_on_shelf) continue;
     const matched: BookSummary[] = [];
@@ -389,7 +364,6 @@ export function buildShelfItems(
     items.push({ kind: 'collection', key: `col:${col.slug}`, collection: col, books: matched });
   }
 
-  // 2. Collapse primary series with >= 2 matching books
   const seriesBySlug = new Map<string, SeriesSummary>();
   for (const s of opts.seriesList) seriesBySlug.set(s.slug, s);
 
@@ -430,13 +404,11 @@ export function buildShelfItems(
     items.push({ kind: 'series', key: `ser:${summary.slug}`, series: summary, books: grp.books });
   }
 
-  // 3. Remaining standalone books
   for (const b of filteredAndSorted) {
     if (consumed.has(b.slug)) continue;
     items.push({ kind: 'book', key: `bk:${b.slug}`, book: b });
   }
 
-  // 4. Unified sort across books, series stacks, and collection stacks
   type SortMeta = {
     active: boolean;
     progTs: number;
@@ -567,339 +539,6 @@ export function findSearchEntityMatches(
   };
 }
 
-// Well-formed Roman numerals 1..39 only so words like "Mid", "Mix", "Civil" never match.
-const ROMAN_1_TO_39 = '(?:x{1,3}(?:ix|iv|v?i{0,3})|ix|iv|v?i{1,3}|v)';
-const NUMBER_WORD = `(?:\\d+(?:\\.\\d+)?|${ROMAN_1_TO_39}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|first|second|third|fourth|fifth)`;
-
-const LABELLED_PART_RE = new RegExp(
-  `^(?:` +
-    `(?:book|volume|vol|part|pt|episode|ep|installment|chapter|act|season|number|no)\\s+${NUMBER_WORD}` +
-    `|(?:vol|pt|ep|no)\\.\\s*${NUMBER_WORD}` +
-    `|#\\s*(?:\\d+(?:\\.\\d+)?|${ROMAN_1_TO_39})` +
-    `|(?:\\d+(?:st|nd|rd|th)?|first|second|third|fourth|fifth)\\s+(?:book|volume|vol\\.?|part|edition)` +
-  `)$`,
-  'i'
-);
-
-const BARE_PART_NUMBER_RE = new RegExp(
-  `^(?:${ROMAN_1_TO_39}|\\d{1,3}(?:\\.\\d+)?)$`,
-  'i'
-);
-
-const UNNUMBERED_DESCRIPTOR_RE =
-  /^(?:(?:a|an|the)\s+)?(?:novel|novella|memoir|biography|autobiography|history|story|stories|short stories|essays|poems|anthology|omnibus|trilogy|duology|quartet|saga|chronicle|chronicles|collection|companion|guide|reader|edition|revised edition|expanded edition|unabridged|audiobook)$/i;
-
-const TRAILING_GROUP_RE = /^(.+?)\s*(\(([^()]+)\)|\[([^\[\]]+)\])$/;
-const TRAILING_SERIES_SEQ_RE = new RegExp(
-  `(?:[,;:\\-–—]\\s*|\\s+)(?:` +
-    `(?:(?:book|volume|vol|part|pt|episode|ep|installment|no|number)\\s+|(?:vol|pt|ep|no)\\.\\s*|#\\s*)${NUMBER_WORD}` +
-    `|(?:\\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth)\\s+(?:book|volume|vol\\.?|part)` +
-    `|\\d+(?:\\.\\d+)?` +
-  `)$`,
-  'i'
-);
-
-const SERIES_SEP_AT_RE = /^(?:\s*:\s+|\s+[·—–-]\s+)/;
-const SUBTITLE_SEP_AT_RE = /^(?:\s*:\s+|\s+[·—]\s+)/;
-
-function isNumberedPart(text: string): boolean {
-  const cleaned = text.trim();
-  return Boolean(cleaned) && (LABELLED_PART_RE.test(cleaned) || BARE_PART_NUMBER_RE.test(cleaned));
-}
-
-function isUnnumberedDescriptor(text: string): boolean {
-  const cleaned = text.trim();
-  return Boolean(cleaned) && UNNUMBERED_DESCRIPTOR_RE.test(cleaned);
-}
-
-function isNonStandaloneRemainder(text: string): boolean {
-  return isNumberedPart(text) || isUnnumberedDescriptor(text);
-}
-
-/**
- * "4: A New Hope", "IV: A New Hope", "01: Origins": a one or two digit number or a small roman
- * numeral before the colon is a volume number, not a title, so the title stays whole.
- * "300: Rise of an Empire" and "1984: A Novel" are titles and split.
- */
-const SMALL_VOLUME_NUMBER_RE = new RegExp(`^(?:${ROMAN_1_TO_39}|\\d{1,2}(?:\\.\\d)?)$`, 'i');
-
-function isDescriptorMain(text: string): boolean {
-  const cleaned = text.trim();
-  return Boolean(cleaned) && (LABELLED_PART_RE.test(cleaned) || isUnnumberedDescriptor(cleaned));
-}
-
-/**
- * Find every separator position outside (...) and [...] brackets.
- */
-function findSeparatorsOutsideBrackets(
-  text: string,
-  sepAtRe: RegExp
-): Array<{ index: number; end: number }> {
-  const out: Array<{ index: number; end: number }> = [];
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '(') {
-      parenDepth++;
-      continue;
-    }
-    if (ch === ')') {
-      if (parenDepth > 0) parenDepth--;
-      continue;
-    }
-    if (ch === '[') {
-      bracketDepth++;
-      continue;
-    }
-    if (ch === ']') {
-      if (bracketDepth > 0) bracketDepth--;
-      continue;
-    }
-    if (parenDepth === 0 && bracketDepth === 0 && i > 0) {
-      const m = text.slice(i).match(sepAtRe);
-      if (m) {
-        out.push({ index: i, end: i + m[0].length });
-        i += m[0].length - 1;
-      }
-    }
-  }
-  return out;
-}
-
-function seriesPrefixCandidates(seriesName?: string | null): string[] {
-  const raw = (seriesName || '').trim();
-  const fullNorm = normalizeTitleCompare(raw);
-  if (!fullNorm) return [];
-  const candidates = [raw];
-  const seps = findSeparatorsOutsideBrackets(raw, SERIES_SEP_AT_RE);
-  if (seps.length > 0) {
-    const first = raw.slice(0, seps[0].index).trim();
-    if (first && normalizeTitleCompare(first) !== fullNorm) {
-      candidates.push(first);
-    }
-  }
-  return candidates;
-}
-
-function matchesSeriesOrFirstSegment(candidate: string, seriesName?: string | null): boolean {
-  const candNorm = normalizeTitleCompare(candidate);
-  if (!candNorm) return false;
-  for (const s of seriesPrefixCandidates(seriesName)) {
-    if (normalizeTitleCompare(s) === candNorm) return true;
-  }
-  return false;
-}
-
-function matchLeadingCandidateWithSeparator(
-  text: string,
-  candidate: string
-): { matchedPrefix: string; rest: string } | null {
-  const candNorm = normalizeTitleCompare(candidate);
-  if (!candNorm) return null;
-  for (const sep of findSeparatorsOutsideBrackets(text, SERIES_SEP_AT_RE)) {
-    const before = text.slice(0, sep.index).trim();
-    const after = text.slice(sep.end).trim();
-    if (before && after && normalizeTitleCompare(before) === candNorm) {
-      return { matchedPrefix: before, rest: after };
-    }
-  }
-  return null;
-}
-
-function isSeriesTrailingGroup(groupText: string, seriesName?: string | null): boolean {
-  const trimmed = groupText.trim();
-  if (!trimmed || !normalizeTitleCompare(seriesName)) return false;
-  if (matchesSeriesOrFirstSegment(trimmed, seriesName)) return true;
-  const stripped = trimmed.replace(TRAILING_SERIES_SEQ_RE, '').replace(/[,;:\-–—]+$/, '').trim();
-  if (stripped && matchesSeriesOrFirstSegment(stripped, seriesName)) return true;
-  for (const cand of seriesPrefixCandidates(seriesName)) {
-    if (matchLeadingCandidateWithSeparator(trimmed, cand)) return true;
-  }
-  return false;
-}
-
-/**
- * Step 1: Peel trailing (...) and [...] groups right-to-left.
- * - Drops every group that names the book's series (exact, minus trailing sequence marker, or
- *   starting with the series name followed by a separator).
- * - First remaining non-numbered group becomes `trailingSub`; numbered parts and any further
- *   non-series groups stay in the title.
- */
-function peelTrailingTitleGroups(
-  rawTitle: string,
-  seriesName?: string | null
-): { text: string; trailingSub: string; trailingRaw: string } {
-  let working = (rawTitle || '').trim();
-  let trailingSub = '';
-  let trailingRaw = '';
-
-  while (working) {
-    const m = working.match(TRAILING_GROUP_RE);
-    if (!m) break;
-    const base = m[1].trim();
-    const rawGroup = (m[2] ?? '').trim();
-    const inner = (m[3] ?? m[4] ?? '').trim();
-    if (!base || !inner) break;
-
-    if (isSeriesTrailingGroup(inner, seriesName)) {
-      if (isDescriptorMain(base)) break;
-      working = base;
-      continue;
-    }
-
-    if (isNumberedPart(inner)) {
-      break;
-    }
-
-    if (!trailingSub) {
-      if (isDescriptorMain(base)) break;
-      trailingSub = inner;
-      trailingRaw = rawGroup;
-      working = base;
-      continue;
-    }
-
-    break;
-  }
-
-  return { text: working, trailingSub, trailingRaw };
-}
-
-/**
- * Step 2: Strip a leading series prefix (whole series name first, then its first segment),
- * each followed by a separator outside brackets. Keeps titles equal to the series name whole,
- * and refuses to strip when the remainder equals the explicit subtitle or is only a numbered
- * part / generic descriptor.
- */
-function stripLeadingSeriesPrefix(
-  text: string,
-  seriesName?: string | null,
-  explicitSubtitle = ''
-): { text: string; blockedSplit?: { main: string; sub: string } } {
-  const working = (text || '').trim();
-  const seriesNorm = normalizeTitleCompare(seriesName);
-  if (!working || !seriesNorm) return { text: working };
-
-  // A title equal to the series name stays whole (e.g. "Star Wars: Thrawn").
-  if (normalizeTitleCompare(working) === seriesNorm) {
-    return { text: working };
-  }
-
-  const explicitNorm = normalizeTitleCompare(explicitSubtitle);
-  for (const cand of seriesPrefixCandidates(seriesName)) {
-    const m = matchLeadingCandidateWithSeparator(working, cand);
-    if (!m) continue;
-    const blocked =
-      (Boolean(explicitNorm) && normalizeTitleCompare(m.rest) === explicitNorm) ||
-      isNonStandaloneRemainder(m.rest);
-    if (blocked) {
-      return { text: working, blockedSplit: { main: m.matchedPrefix, sub: m.rest } };
-    }
-    return { text: m.rest };
-  }
-
-  return { text: working };
-}
-
-/**
- * Step 3: Split at the first subtitle separator (`: `, ` · `, ` — `) that is outside brackets.
- */
-function splitSubtitleOutsideBrackets(text: string): { main: string; sub: string } | null {
-  const working = (text || '').trim();
-  if (!working) return null;
-  for (const sep of findSeparatorsOutsideBrackets(working, SUBTITLE_SEP_AT_RE)) {
-    const before = working.slice(0, sep.index).trim();
-    const after = working.slice(sep.end).trim();
-    if (before && after) {
-      return { main: before, sub: after };
-    }
-  }
-  return null;
-}
-
-/**
- * Split a book title into display main title and subtitle in three ordered steps:
- * 1. Peel trailing parenthetical/bracket groups (drop series groups; keep first non-numbered group as subtitle).
- * 2. Strip a leading series prefix (whole series name first, then its first segment) with standalone guards.
- * 3. Split any remaining subtitle at the first separator outside brackets.
- */
-export function splitDisplayTitle(
-  rawTitle?: string | null,
-  explicitSubtitle = '',
-  seriesName?: string | null
-): { main: string; sub: string } {
-  const trimmed = (rawTitle || '').trim();
-  const explicit = (explicitSubtitle || '').trim();
-  if (!trimmed) return { main: '', sub: explicit };
-
-  // 1. Trailing groups
-  const { text: afterTrailing, trailingSub, trailingRaw } = peelTrailingTitleGroups(
-    trimmed,
-    seriesName
-  );
-
-  // Title equal to the series name stays whole after trailing-group peeling.
-  const seriesNorm = normalizeTitleCompare(seriesName);
-  if (seriesNorm && normalizeTitleCompare(afterTrailing) === seriesNorm) {
-    return { main: afterTrailing, sub: explicit || trailingSub };
-  }
-
-  // 2. Leading series prefix
-  const step2 = stripLeadingSeriesPrefix(afterTrailing, seriesName, explicit);
-  if (step2.blockedSplit) {
-    const blockedSub = trailingRaw
-      ? `${step2.blockedSplit.sub} ${trailingRaw}`
-      : step2.blockedSplit.sub;
-    return {
-      main: step2.blockedSplit.main,
-      sub: explicit || blockedSub,
-    };
-  }
-
-  // 3. Subtitle split outside brackets
-  const split = splitSubtitleOutsideBrackets(step2.text);
-  if (split && !isDescriptorMain(split.main) && !SMALL_VOLUME_NUMBER_RE.test(split.main.trim())) {
-    const splitSub = trailingRaw ? `${split.sub} ${trailingRaw}` : split.sub;
-    return {
-      main: split.main,
-      sub: explicit || splitSub,
-    };
-  }
-
-  return {
-    main: step2.text,
-    sub: explicit || trailingSub,
-  };
-}
-
-/**
- * Resolve the concise display main title for a book (tiles, captions, headings, player, reader).
- */
-export function displayBookTitle(
-  rawTitle?: string | null,
-  explicitSubtitle = '',
-  seriesName?: string | null
-): string {
-  return splitDisplayTitle(rawTitle, explicitSubtitle, seriesName).main;
-}
-
-export function fmtSeq(n?: number): string {
-  if (!n || n <= 0) return '';
-  return String(Number(n.toFixed(2)));
-}
-
-export function formatShelfDuration(ms: number): string {
-  if (!ms || ms <= 0) return '0m';
-  const totalSec = Math.round(ms / 1000);
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
-}
-
 export function pickSampleCovers(
   preferred: readonly string[] | undefined,
   memberBooks: readonly BookSummary[]
@@ -934,7 +573,6 @@ export function computeBookTileStatus(
 ): TileStatus {
   const savedOffline = Boolean(opts.savedOffline);
 
-  // 1. Actively saving offline
   if (opts.activeDownload) {
     const { completedChapters, totalChapters } = opts.activeDownload;
     const pct = totalChapters > 0 ? Math.round((completedChapters / totalChapters) * 100) : 0;
@@ -942,7 +580,6 @@ export function computeBookTileStatus(
     return { icon: 'download', text, compactText: text, savedOffline };
   }
 
-  // 2. In progress
   if (book.progress && !isReadBook(book)) {
     const pct = Math.max(0, Math.min(100, Math.round(book.progress.percent)));
     const icon: IconName = isEbookOnlyBook(book) ? 'library' : 'headphones';
@@ -954,14 +591,12 @@ export function computeBookTileStatus(
     };
   }
 
-  // 3. Finished
   if (isReadBook(book)) {
     return { icon: 'check', text: 'Finished', compactText: 'Finished', savedOffline };
   }
 
-  // 4. Rendering (partial TTS render or active render job)
   const partialRender =
-    !isImported(book) &&
+    !isImportedBook(book) &&
     book.chapter_count > 0 &&
     book.rendered_chapters < book.chapter_count &&
     (book.rendered_chapters > 0 || Boolean(opts.activeRenderJob));
@@ -974,26 +609,23 @@ export function computeBookTileStatus(
     };
   }
 
-  // 5. Ready to sync
   if (isReadyToSyncBook(book)) {
     return { icon: 'refresh', text: 'Ready to sync', compactText: 'Ready to sync', savedOffline };
   }
 
-  // 6. Synced
   if (isSyncedBook(book)) {
     if (book.total_duration_ms > 0) {
-      const dur = formatShelfDuration(book.total_duration_ms);
+      const dur = fmtDuration(book.total_duration_ms);
       return { icon: 'headphones', text: `Synced · ${dur}`, compactText: dur, savedOffline };
     }
     return { icon: 'headphones', text: 'Synced', compactText: 'Synced', savedOffline };
   }
 
-  // 7. Audiobook only
   if (isAudiobookOnlyBook(book)) {
     if (book.chapter_count > 0) {
       const chWord = book.chapter_count === 1 ? 'chapter' : 'chapters';
       const compactText =
-        book.total_duration_ms > 0 ? formatShelfDuration(book.total_duration_ms) : `${book.chapter_count} ch`;
+        book.total_duration_ms > 0 ? fmtDuration(book.total_duration_ms) : `${book.chapter_count} ch`;
       return {
         icon: 'headphones',
         text: `Audio · ${book.chapter_count} ${chWord}`,
@@ -1002,20 +634,18 @@ export function computeBookTileStatus(
       };
     }
     if (book.total_duration_ms > 0) {
-      const dur = formatShelfDuration(book.total_duration_ms);
+      const dur = fmtDuration(book.total_duration_ms);
       return { icon: 'headphones', text: `Audio · ${dur}`, compactText: dur, savedOffline };
     }
     return { icon: 'headphones', text: 'Audiobook', compactText: 'Audiobook', savedOffline };
   }
 
-  // 8. Text only
   if (isEbookOnlyBook(book)) {
     return { icon: 'library', text: 'Text only', compactText: 'Text only', savedOffline };
   }
 
-  // 9. Duration / chapter fallbacks
   if (book.total_duration_ms > 0) {
-    const dur = formatShelfDuration(book.total_duration_ms);
+    const dur = fmtDuration(book.total_duration_ms);
     return { icon: 'headphones', text: dur, compactText: dur, savedOffline };
   }
   if (book.chapter_count > 0) {
@@ -1060,7 +690,7 @@ export function computeStackTileInfo(
       statusText = seq ? `On book ${seq}` : 'In progress';
       statusIcon = 'headphones';
     } else if (totalDurationMs > 0) {
-      statusText = formatShelfDuration(totalDurationMs);
+      statusText = fmtDuration(totalDurationMs);
       statusIcon = 'headphones';
     }
     return {
@@ -1073,14 +703,14 @@ export function computeStackTileInfo(
   }
 
   const col = item.collection;
-  const kindLabel = col.kind === 'universe' ? 'Universe' : col.kind === 'catalog' ? 'Catalog' : 'Collection';
+  const kindLabel = collectionKindLabel(col.kind);
   let statusText = '';
   let statusIcon: IconName | null = null;
   if (readCount > 0) {
     statusText = readCount >= n ? 'Finished' : `${readCount} of ${n} finished`;
     statusIcon = readCount >= n ? 'check' : 'collections';
   } else if (totalDurationMs > 0) {
-    statusText = formatShelfDuration(totalDurationMs);
+    statusText = fmtDuration(totalDurationMs);
     statusIcon = 'headphones';
   }
   return {
@@ -1091,10 +721,6 @@ export function computeStackTileInfo(
     statusIcon,
   };
 }
-
-// =========================================================================
-// Series, Authors, and Collections list logic
-// =========================================================================
 
 export function filterAndSortSeries(
   seriesList: readonly SeriesSummary[],
@@ -1245,7 +871,7 @@ export function computeSeriesTileInfo(series: SeriesSummary): StackTileInfo {
     statusText = seq ? `On book ${seq}` : 'In progress';
     statusIcon = 'headphones';
   } else if (series.total_duration_ms > 0) {
-    statusText = formatShelfDuration(series.total_duration_ms);
+    statusText = fmtDuration(series.total_duration_ms);
     statusIcon = 'headphones';
   }
 
@@ -1261,7 +887,7 @@ export function computeSeriesTileInfo(series: SeriesSummary): StackTileInfo {
 export function computeCollectionTileInfo(col: CollectionSummary): StackTileInfo {
   const n = col.book_count;
   const bookWord = n === 1 ? 'book' : 'books';
-  const kindLabel = col.kind === 'universe' ? 'Universe' : col.kind === 'catalog' ? 'Catalog' : 'Collection';
+  const kindLabel = collectionKindLabel(col.kind);
   let statusText = '';
   let statusIcon: IconName | null = null;
 
@@ -1269,7 +895,7 @@ export function computeCollectionTileInfo(col: CollectionSummary): StackTileInfo
     statusText = col.read_count >= n ? 'Finished' : `${col.read_count} of ${n} finished`;
     statusIcon = col.read_count >= n ? 'check' : 'collections';
   } else if (col.total_duration_ms > 0) {
-    statusText = formatShelfDuration(col.total_duration_ms);
+    statusText = fmtDuration(col.total_duration_ms);
     statusIcon = 'headphones';
   }
 

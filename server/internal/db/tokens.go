@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 const (
@@ -25,18 +27,7 @@ var (
 	ErrInvalidTokenArgs = errors.New("invalid API token parameters")
 )
 
-type APITokenRow struct {
-	ID          string `json:"id"`
-	UserID      string `json:"user_id"`
-	Name        string `json:"name"`
-	TokenPrefix string `json:"token_prefix"`
-	TokenHash   string `json:"-"`
-	Scope       string `json:"scope"` // "read" | "write"
-	CreatedAt   string `json:"created_at"`
-	LastUsedAt  string `json:"last_used_at,omitempty"`
-	ExpiresAt   string `json:"expires_at,omitempty"`
-	RevokedAt   string `json:"-"`
-}
+type APITokenRow = model.APITokenRow
 
 func HashAPIToken(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
@@ -122,7 +113,6 @@ func (d *DB) CreateAPIToken(userID, name, scope, expiresAt string) (APITokenRow,
 	return row, raw, nil
 }
 
-// ListAPITokens returns all active (non-revoked, non-expired) API tokens for userID.
 func (d *DB) ListAPITokens(userID string) ([]APITokenRow, error) {
 	userID = normUserID(userID)
 	rows, err := d.sql.Query(`
@@ -150,7 +140,6 @@ func (d *DB) ListAPITokens(userID string) ([]APITokenRow, error) {
 	return out, rows.Err()
 }
 
-// LookupActiveAPIToken hashes raw and returns the matching active, unexpired APITokenRow, or nil.
 func (d *DB) LookupActiveAPIToken(raw string) (*APITokenRow, error) {
 	raw = strings.TrimSpace(raw)
 	if !strings.HasPrefix(raw, APITokenRawPrefix) || len(raw) < APITokenDisplayPrefixLen+16 {
@@ -195,7 +184,6 @@ func (d *DB) TouchAPITokenUsed(id string) {
 	_, _ = d.sql.Exec(`UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND revoked_at = ''`, now.UTC().Format(time.RFC3339), id)
 }
 
-// RevokeAPIToken marks an active token owned by userID as revoked.
 func (d *DB) RevokeAPIToken(userID, tokenID string) (bool, error) {
 	userID = normUserID(userID)
 	tokenID = strings.TrimSpace(tokenID)

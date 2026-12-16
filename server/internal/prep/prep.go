@@ -15,14 +15,21 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/worker"
 )
 
+type LLMConfig struct {
+	Provider string
+	APIKey   string
+	Model    string
+	BaseURL  string
+}
+
 type Service struct {
-	Cfg        config.Config
+	LLM        LLMConfig
 	Lib        *library.Service
 	DB         *db.DB
 	Worker     worker.ConversionWorker
@@ -38,7 +45,7 @@ func (s *Service) httpClient() *http.Client {
 
 // Provider returns the active Auto-Prep backend ("local", "anthropic", "openai", or "" if disabled).
 func (s *Service) Provider() string {
-	p := strings.ToLower(strings.TrimSpace(s.Cfg.LLMProvider))
+	p := strings.ToLower(strings.TrimSpace(s.LLM.Provider))
 	switch p {
 	case "off", "none", "disabled":
 		return ""
@@ -48,13 +55,13 @@ func (s *Service) Provider() string {
 		}
 		return ""
 	}
-	if s.Cfg.LLMAPIKey != "" {
+	if s.LLM.APIKey != "" {
 		if p != "" {
 			return p
 		}
 		return "anthropic"
 	}
-	if s.Cfg.LLMBaseURL != "" && p == "openai" {
+	if s.LLM.BaseURL != "" && p == "openai" {
 		return "openai"
 	}
 	if p == "" && s.Worker != nil {
@@ -67,17 +74,13 @@ func (s *Service) Enabled() bool {
 	return s.Provider() != ""
 }
 
+type llmLexiconProposal struct {
+	model.LexiconEntry
+	Rationale string `json:"rationale,omitempty"`
+}
+
 type llmProposalResponse struct {
-	Lexicon []struct {
-		Word      string            `json:"word"`
-		IPA       map[string]string `json:"ipa,omitempty"`
-		IPAStr    string            `json:"ipa_str,omitempty"`
-		Respell   string            `json:"respell,omitempty"`
-		Say       string            `json:"say,omitempty"`
-		Case      bool              `json:"case,omitempty"`
-		Example   string            `json:"example,omitempty"`
-		Rationale string            `json:"rationale,omitempty"`
-	} `json:"lexicon"`
+	Lexicon       []llmLexiconProposal `json:"lexicon"`
 	SentenceEdits []struct {
 		ChapterFile string `json:"chapter_file"`
 		SentenceID  string `json:"sentence_id"`
@@ -137,7 +140,6 @@ func (s *Service) GenerateProposalsWithProgress(ctx context.Context, slug string
 			return nil, fmt.Errorf("parse scan.json: %w", err)
 		}
 
-		// Build compact prompt payload (never sends full book prose)
 		compact := buildCompactScanPayload(detail, scanDoc)
 		promptBytes, _ := json.MarshalIndent(compact, "", "  ")
 
@@ -171,15 +173,9 @@ Return ONLY valid JSON matching:
 		if strings.TrimSpace(item.Word) == "" {
 			continue
 		}
-		entry := library.LexiconEntry{
-			Word:    item.Word,
-			IPA:     item.IPA,
-			IPAStr:  item.IPAStr,
-			Respell: item.Respell,
-			Say:     item.Say,
-			Case:    item.Case,
-			Example: item.Example,
-			Note:    item.Rationale,
+		entry := item.LexiconEntry
+		if entry.Note == "" {
+			entry.Note = item.Rationale
 		}
 		pb, _ := json.Marshal(entry)
 		rows = append(rows, db.ProposalRow{
@@ -287,7 +283,6 @@ func (s *Service) ApplyProposal(slug, proposalID, action string) error {
 	return s.DB.SetProposalStatus(proposalID, "accepted")
 }
 
-// ApplyAllPendingProposals applies all pending proposals for a book in a single pass.
 func (s *Service) ApplyAllPendingProposals(slug, action string) (applied int, failed int, err error) {
 	if action != "accept" && action != "reject" {
 		return 0, 0, fmt.Errorf("invalid action %q (expected 'accept' or 'reject')", action)
@@ -398,48 +393,59 @@ func buildCompactScanPayload(detail *library.BookDetail, scanDoc map[string]any)
 	}
 }
 
-func (s *Service) callLLM(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	client := s.httpClient()
-	provider := strings.ToLower(s.Cfg.LLMProvider)
-	if provider == "" {
-		provider = "anthropic"
-	}
-
+func (s *Service) postLLMJSON(ctx context.Context, endpoint string, headers map[string]string, reqBody any, label string) ([]byte, error) {
 	const maxLLMRespBytes = 8 << 20
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMRespBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read %s response: %w", label, err)
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("%s API %d: %s", label, resp.StatusCode, string(raw))
+	}
+	return raw, nil
+}
 
+func (s *Service) callLLM(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	provider := s.Provider()
 	if provider == "anthropic" {
-		base := strings.TrimRight(s.Cfg.LLMBaseURL, "/")
+		base := strings.TrimRight(s.LLM.BaseURL, "/")
 		if base == "" {
 			base = "https://api.anthropic.com"
 		}
-		model := s.Cfg.LLMModel
-		if model == "" {
-			model = "claude-sonnet-4-20250514"
+		modelName := s.LLM.Model
+		if modelName == "" {
+			modelName = "claude-sonnet-4-20250514"
 		}
-		body, _ := json.Marshal(map[string]any{
-			"model":      model,
+		reqBody := map[string]any{
+			"model":      modelName,
 			"max_tokens": 8192,
 			"system":     systemPrompt,
 			"messages":   []map[string]string{{"role": "user", "content": userPrompt}},
-		})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/messages", bytes.NewReader(body))
+		}
+		headers := map[string]string{
+			"x-api-key":         s.LLM.APIKey,
+			"anthropic-version": "2023-06-01",
+		}
+		raw, err := s.postLLMJSON(ctx, base+"/v1/messages", headers, reqBody, "anthropic")
 		if err != nil {
 			return "", err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("x-api-key", s.Cfg.LLMAPIKey)
-		req.Header.Set("anthropic-version", "2023-06-01")
-		resp, err := client.Do(req)
-		if err != nil {
-			return "", err
-		}
-		defer resp.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMRespBytes))
-		if err != nil {
-			return "", fmt.Errorf("read anthropic response: %w", err)
-		}
-		if resp.StatusCode >= 300 {
-			return "", fmt.Errorf("anthropic API %d: %s", resp.StatusCode, string(raw))
 		}
 		var parsed struct {
 			StopReason string `json:"stop_reason"`
@@ -462,45 +468,32 @@ func (s *Service) callLLM(ctx context.Context, systemPrompt, userPrompt string) 
 		return "", errors.New("empty anthropic response")
 	}
 
-	// OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, vLLM, etc.)
-	base := strings.TrimRight(s.Cfg.LLMBaseURL, "/")
+	// OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, vLLM, etc.).
+	base := strings.TrimRight(s.LLM.BaseURL, "/")
 	if base == "" {
 		base = "https://api.openai.com/v1"
 	}
-	model := s.Cfg.LLMModel
-	if model == "" {
-		model = "gpt-4o-mini"
+	modelName := s.LLM.Model
+	if modelName == "" {
+		modelName = "gpt-4o-mini"
 	}
 	reqBody := map[string]any{
-		"model": model,
+		"model": modelName,
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userPrompt},
 		},
 	}
-	if s.Cfg.LLMBaseURL == "" || strings.Contains(strings.ToLower(base), "openai.com") {
+	if s.LLM.BaseURL == "" || strings.Contains(strings.ToLower(base), "openai.com") {
 		reqBody["response_format"] = map[string]string{"type": "json_object"}
 	}
-	body, _ := json.Marshal(reqBody)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
+	headers := map[string]string{}
+	if s.LLM.APIKey != "" {
+		headers["Authorization"] = "Bearer " + s.LLM.APIKey
+	}
+	raw, err := s.postLLMJSON(ctx, base+"/chat/completions", headers, reqBody, "openai-compatible")
 	if err != nil {
 		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if s.Cfg.LLMAPIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+s.Cfg.LLMAPIKey)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMRespBytes))
-	if err != nil {
-		return "", fmt.Errorf("read openai-compatible response: %w", err)
-	}
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("openai-compatible API %d: %s", resp.StatusCode, string(raw))
 	}
 	var parsed struct {
 		Choices []struct {

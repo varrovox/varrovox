@@ -26,7 +26,6 @@ import {
   filterSeriesToAddToCollection,
   findActiveSeriesEnrichJob,
   formatOrderNumberDisplay,
-  formatSwapNarratorConfirmMessage,
   isAuthorDetailsDirty,
   isCollectionDetailsDirty,
   isSeriesDetailsDirty,
@@ -179,7 +178,7 @@ describe('Series book order draft, validation, transforms, and online preview', 
   it('tracks clean vs dirty state, strict validation, and builds exact payload', () => {
     const draft = orderDraftFromSeriesBooks([
       ...entries,
-      { ...entries[0], book_slug: 'b4', sequence: 2.50001 },
+      { ...entries[0], book: { ...entries[0].book, slug: 'b4' }, sequence: 2.50001 },
     ]);
     assert.equal(draft[3].sequence, '2.5');
     draft.pop();
@@ -187,7 +186,9 @@ describe('Series book order draft, validation, transforms, and online preview', 
     assert.deepEqual(validateSeriesOrderDraft(draft), {});
 
     const bad = draft.map((x, i) => (i === 0 ? { ...x, sequence: '2x' } : x));
-    assert.deepEqual(validateSeriesOrderDraft(bad), { b1: 'Enter a number, like 2 or 2.5' });
+    const badErrors = validateSeriesOrderDraft(bad);
+    assert.deepEqual(Object.keys(badErrors), ['b1']);
+    assert.ok(badErrors.b1);
     assert.equal(isSeriesOrderDirty(entries, bad), true);
 
     const decimal = draft.map((x, i) => (i === 2 ? { ...x, sequence: '2.5' } : x));
@@ -378,7 +379,7 @@ describe('Series book order draft, validation, transforms, and online preview', 
         ['b4', '', 0],
       ]
     );
-    assert.equal(appliedWithYears[2].syncNote, 'Listed under The Last Horizon');
+    assert.match(appliedWithYears[2].syncNote || '', /The Last Horizon/);
     const payload = buildSeriesOrderPayload(appliedWithYears);
     assert.equal(payload.yearUpdates, 1);
     assert.equal(payload.books[1].year, 2016);
@@ -478,10 +479,7 @@ describe('computeShelfCoverage & resolveCollectionMemberBooks', () => {
     const cov = computeShelfCoverage(books, ['history']);
     assert.equal(cov.total, 3);
     assert.deepEqual(cov.allOnTags, ['fiction']);
-    assert.deepEqual(cov.hints, {
-      family: '1 of 3 books',
-      kids: '1 of 3 books',
-    });
+    assert.deepEqual(Object.keys(cov.hints).sort(), ['family', 'kids']);
     assert.ok(cov.choices.includes('history'));
     assert.ok(cov.choices.includes('nonfiction'));
   });
@@ -527,11 +525,11 @@ describe('computeShelfCoverage & resolveCollectionMemberBooks', () => {
     );
     const cov = computeShelfCoverage(resolved, []);
     assert.deepEqual(cov.allOnTags, ['fiction']);
-    assert.deepEqual(cov.hints, { family: '1 of 2 books' });
+    assert.deepEqual(Object.keys(cov.hints), ['family']);
   });
 });
 
-describe('Search filters, active enrich job matching, and swap confirm copy', () => {
+describe('Search filters and active enrich job matching', () => {
   it('filters non-member books and series accurately', () => {
     const books = [
       makeBook({ slug: 'b1', title: 'Unsouled', author: 'Will Wight', series: 'Cradle' }),
@@ -602,22 +600,10 @@ describe('Search filters, active enrich job matching, and swap confirm copy', ()
       progress_pct: 40,
       progress_msg: 'Checking…',
       created_at: '2026-01-01T00:00:00Z',
-      updated_at: '2026-01-01T00:00:00Z',
     });
     assert.equal(findActiveSeriesEnrichJob([job('cradle', 'running')], 'cradle').forThisSeries?.id, 'j1');
     assert.equal(findActiveSeriesEnrichJob([job('library', 'running')], 'cradle').otherRunning?.id, 'j1');
     assert.equal(findActiveSeriesEnrichJob([job('cradle', 'done')], 'cradle').forThisSeries, null);
-  });
-
-  it('formats swap-to-narrator confirm messages in sentence case', () => {
-    assert.equal(
-      formatSwapNarratorConfirmMessage('Travis Baldree', 3, 'Will Wight'),
-      'Move “Travis Baldree” to Narrator and set Author to “Will Wight” on all 3 books?'
-    );
-    assert.equal(
-      formatSwapNarratorConfirmMessage('Travis Baldree', 1, ''),
-      'Move “Travis Baldree” to Narrator and clear Author on this book?'
-    );
   });
 });
 

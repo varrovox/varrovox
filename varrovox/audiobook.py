@@ -7,30 +7,36 @@ and multi-file audiobook folders (e.g. `Chapter 1.m4a`..`Chapter 17.m4a`), using
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
-from .book import BOOKS
-from .epub import book_slug, slugify, toml_str, validate_slug
-from .render import probe_duration_ms
-
-AUDIO_EXTS = frozenset({
-    ".m4b", ".m4a", ".mp3", ".opus", ".flac", ".ogg", ".oga", ".wav", ".aac", ".wma",
-})
-AAC_CONTAINER_EXTS = frozenset({".m4a", ".m4b", ".mp4"})
-COVER_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
-_COVER_NAMES = ("cover", "folder", "front", "artwork", "album")
+from .alignment import build_alignment_doc, write_alignment
+from .book import (
+    BOOKS,
+    book_slug,
+    chapter_slug_stem,
+    clear_stale_outputs,
+    validate_slug,
+    write_book_toml,
+)
+from .media import (
+    AAC_CONTAINER_EXTS,
+    AUDIO_EXTS,
+    COVER_EXTS,
+    COVER_NAMES,
+    probe_duration_ms,
+    run_ffmpeg_aac,
+)
 
 _NATURAL_RE = re.compile(r"(\d+)")
 _UNABRIDGED_RE = re.compile(r"\s*[\(\[]\s*(?:unabridged|abridged|audiobook)\s*[\)\]]\s*$", re.I)
@@ -134,10 +140,6 @@ def _clean_title(raw: str) -> str:
     return " ".join(s.split())
 
 
-def _is_hidden(p: Path) -> bool:
-    return any(part.startswith(".") or part == "__MACOSX" for part in p.parts)
-
-
 def find_sidecar_cover(inputs: list[Path]) -> Path | None:
     """Look for a cover image alongside input audio files."""
     dirs: list[Path] = []
@@ -156,7 +158,7 @@ def find_sidecar_cover(inputs: list[Path]) -> Path | None:
         ]
         if not images:
             continue
-        for pref in _COVER_NAMES:
+        for pref in COVER_NAMES:
             for img in images:
                 if img.stem.lower() == pref or img.stem.lower().startswith(pref):
                     return img
@@ -328,6 +330,20 @@ def _looks_like_blurb_album(raw_album: str, raw_title: str) -> bool:
     return any(p in a for p in (". ", "! ", "? ")) or a.endswith((".", "!", "?"))
 
 
+def _parse_series_index(tags: dict[str, str], keys: tuple[str, ...]) -> float:
+    for k in keys:
+        v = (tags.get(k) or "").strip().lstrip("#").split("/", 1)[0].strip()
+        if not v:
+            continue
+        try:
+            f = float(v)
+            if math.isfinite(f) and f > 0:
+                return f
+        except ValueError:
+            pass
+    return 0.0
+
+
 def _infer_series_tags(tags: dict[str, str]) -> tuple[str, float]:
     series = ""
     for k in ("series", "series_name", "series-name", "mvnm", "movementname", "com.apple.itunes:series"):
@@ -335,28 +351,12 @@ def _infer_series_tags(tags: dict[str, str]) -> tuple[str, float]:
         if v:
             series = " ".join(v.split())
             break
-    idx = 0.0
-    for k in ("series-part", "series_part", "series_index", "mvin", "movement", "com.apple.itunes:series-part"):
-        v = (tags.get(k) or "").strip().lstrip("#").split("/", 1)[0].strip()
-        if v:
-            try:
-                f = float(v)
-                if f > 0:
-                    idx = f
-                    break
-            except ValueError:
-                pass
+    idx = _parse_series_index(
+        tags,
+        ("series-part", "series_part", "series_index", "mvin", "movement", "com.apple.itunes:series-part"),
+    )
     if series and idx == 0.0:
-        for k in ("part", "com.apple.itunes:part"):
-            v = (tags.get(k) or "").strip().lstrip("#").split("/", 1)[0].strip()
-            if v:
-                try:
-                    f = float(v)
-                    if f > 0:
-                        idx = f
-                        break
-                except ValueError:
-                    pass
+        idx = _parse_series_index(tags, ("part", "com.apple.itunes:part"))
     return series, idx
 
 
@@ -427,14 +427,12 @@ def probe_audiobook(inputs: list[Path], *, preserve_order: bool = False) -> Audi
 
     tracks = probed if preserve_order else sort_tracks(probed)
 
-    # Assign cumulative global timeline offsets
     cursor_ms = 0
     for tr in tracks:
         tr.timeline_start_ms = cursor_ms
         cursor_ms += tr.duration_ms
         tr.timeline_end_ms = cursor_ms
 
-    # Build chapter specs: expand embedded chapters when present (e.g. .m4b), else 1 chapter per track
     chapters: list[AudioChapterSpec] = []
     use_embedded = any(len(tr.chapters) >= 2 for tr in tracks) or (len(tracks) == 1 and len(tracks[0].chapters) >= 1)
     idx = 0
@@ -535,22 +533,7 @@ def _target_aac_bitrate(source_bit_rate: int = 0, channels: int = 1) -> str:
     return "96k"
 
 
-@lru_cache(maxsize=1)
-def _aac_encoder() -> str:
-    """Prefer hardware-accelerated AudioToolbox AAC (`aac_at`) on macOS when available."""
-    try:
-        out = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-encoders"],
-            capture_output=True, text=True,
-        ).stdout
-        if " aac_at " in out:
-            return "aac_at"
-    except Exception:
-        pass
-    return "aac"
-
-
-def _parallel_workers(n_tasks: int) -> int:
+def parallel_workers(n_tasks: int) -> int:
     if n_tasks <= 1:
         return 1
     return min(6, max(2, os.cpu_count() or 2), n_tasks)
@@ -563,6 +546,16 @@ def _is_mp3_source(src_path: Path, codec: str = "") -> bool:
     return not codec_l and src_path.suffix.lower() == ".mp3"
 
 
+def _hybrid_seek_args(start_ms: int, *, is_mp3: bool) -> tuple[list[str], int]:
+    """Compute `(pre_input_args, post_seek_ms)` using a 5s coarse pre-seek before exact decode.
+    For MP3s, adds `-usetoc 0` to bypass coarse 100-entry Xing TOCs and prime the bit reservoir."""
+    pre = ["-usetoc", "0"] if is_mp3 else []
+    if start_ms > 5000:
+        pre += ["-ss", f"{(start_ms - 5000) / 1000.0:.3f}"]
+        return pre, 5000
+    return pre, max(0, start_ms)
+
+
 def materialize_chapter_m4a(
     src_path: Path,
     dst_m4a: Path,
@@ -573,16 +566,11 @@ def materialize_chapter_m4a(
     codec: str = "",
     source_bit_rate: int = 0,
     channels: int = 1,
-    allow_slice_copy: bool = True,
 ) -> int:
     """Create a faststart `.m4a` chapter file by lossless remux/slice (AAC in MP4/M4B) or fast AAC encode."""
     dst_m4a.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_m4a.with_suffix(".tmp.m4a")
-    can_copy = (
-        codec.lower() == "aac"
-        and src_path.suffix.lower() in AAC_CONTAINER_EXTS
-        and (whole_file or allow_slice_copy)
-    )
+    can_copy = codec.lower() == "aac" and src_path.suffix.lower() in AAC_CONTAINER_EXTS
     if can_copy:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         if not whole_file and start_ms > 0:
@@ -599,22 +587,16 @@ def materialize_chapter_m4a(
             str(tmp_path),
         ]
         r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(f"ffmpeg chapter materialization failed for {src_path.name}:\n{r.stderr[-1500:]}")
     else:
         is_mp3 = _is_mp3_source(src_path, codec)
 
         def _build_encode_cmd(enc: str) -> list[str]:
             c = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-            # Force frame-header scan (`-usetoc 0`) on MP3 sources + hybrid seek (coarse seek
-            # 5s early to prime the MP3 bit reservoir, then frame-exact post-input seek) so long
-            # VBR MP3 files slice with 0 ms drift.
-            if is_mp3:
-                c += ["-usetoc", "0"]
-            post_seek_ms = 0
-            if start_ms > 5000:
-                c += ["-ss", f"{(start_ms - 5000) / 1000.0:.3f}"]
-                post_seek_ms = 5000
-            elif start_ms > 0:
-                post_seek_ms = start_ms
+            pre_args, post_seek_ms = _hybrid_seek_args(start_ms, is_mp3=is_mp3)
+            c += pre_args
             c += ["-i", str(src_path)]
             if post_seek_ms > 0:
                 c += ["-ss", f"{post_seek_ms / 1000.0:.3f}"]
@@ -629,15 +611,8 @@ def materialize_chapter_m4a(
             ]
             return c
 
-        enc = _aac_encoder()
-        r = subprocess.run(_build_encode_cmd(enc), capture_output=True, text=True)
-        if r.returncode != 0 and enc != "aac":
-            tmp_path.unlink(missing_ok=True)
-            r = subprocess.run(_build_encode_cmd("aac"), capture_output=True, text=True)
+        run_ffmpeg_aac(_build_encode_cmd, tmp_path, context=f"ffmpeg chapter materialization for {src_path.name}")
 
-    if r.returncode != 0:
-        tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(f"ffmpeg chapter materialization failed for {src_path.name}:\n{r.stderr[-1500:]}")
     os.replace(tmp_path, dst_m4a)
     return probe_duration_ms(dst_m4a)
 
@@ -689,17 +664,10 @@ def materialize_timeline_span_m4a(
     concat_inputs: list[str] = []
     for idx, (tr, local_s, local_e) in enumerate(pieces):
         dur_s = (local_e - local_s) / 1000.0
-        is_mp3_tr = _is_mp3_source(tr.path, tr.codec)
-        if is_mp3_tr:
-            base_cmd += ["-usetoc", "0"]
-            post_s = 0.0
-            if local_s > 5000:
-                base_cmd += ["-ss", f"{(local_s - 5000) / 1000.0:.3f}"]
-                post_s = 5.0
-            elif local_s > 0:
-                post_s = local_s / 1000.0
-            base_cmd += ["-i", str(tr.path)]
-            trim_flt = f"atrim=start={post_s:.3f}:duration={dur_s:.3f},"
+        if _is_mp3_source(tr.path, tr.codec):
+            pre_args, post_ms = _hybrid_seek_args(local_s, is_mp3=True)
+            base_cmd += pre_args + ["-i", str(tr.path)]
+            trim_flt = f"atrim=start={post_ms / 1000.0:.3f}:duration={dur_s:.3f},"
         else:
             base_cmd += ["-ss", f"{local_s / 1000.0:.3f}", "-t", f"{dur_s:.3f}", "-i", str(tr.path)]
             trim_flt = ""
@@ -719,14 +687,7 @@ def materialize_timeline_span_m4a(
             str(tmp_path),
         ]
 
-    enc = _aac_encoder()
-    r = subprocess.run(_concat_cmd(enc), capture_output=True, text=True)
-    if r.returncode != 0 and enc != "aac":
-        tmp_path.unlink(missing_ok=True)
-        r = subprocess.run(_concat_cmd("aac"), capture_output=True, text=True)
-    if r.returncode != 0:
-        tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(f"ffmpeg multi-track concat failed:\n{r.stderr[-1500:]}")
+    run_ffmpeg_aac(_concat_cmd, tmp_path, context="ffmpeg multi-track concat")
     os.replace(tmp_path, dst_m4a)
     return probe_duration_ms(dst_m4a)
 
@@ -758,6 +719,25 @@ def iter_audio_16k_mono_window_batches(
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout is not None and proc.stderr is not None
 
+    stderr_tail = bytearray()
+    _MAX_STDERR_TAIL = 4096
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_tail.extend(chunk)
+                if len(stderr_tail) > _MAX_STDERR_TAIL:
+                    del stderr_tail[:-_MAX_STDERR_TAIL]
+        except OSError:
+            pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
     read_bytes = max(65536, sample_rate * 30 * 4)  # ~30s (~1.9 MB) per read
     byte_rem = b""
     buf = np.empty(0, dtype=np.float32)
@@ -768,7 +748,6 @@ def iter_audio_16k_mono_window_batches(
 
     try:
         while True:
-            # Target enough buffered audio for up to `batch_size` full windows plus right margin
             need_end = pos + core_samples * batch_size + margin_samples
             while not eof and (buf_start + len(buf)) < need_end:
                 raw = proc.stdout.read(read_bytes)
@@ -809,7 +788,6 @@ def iter_audio_16k_mono_window_batches(
                 batch.append((chunk, pos - win_start, win_end - core_end, len(chunk)))
                 pos = core_end
 
-            # Discard samples strictly before the next window's left margin
             keep_from = max(buf_start, pos - margin_samples)
             drop = keep_from - buf_start
             if drop > 0:
@@ -826,37 +804,23 @@ def iter_audio_16k_mono_window_batches(
     finally:
         try:
             proc.stdout.close()
-        except Exception:
+        except OSError:
             pass
         if not completed_cleanly and proc.poll() is None:
-            proc.terminate()
-        stderr_bytes = b""
-        try:
-            stderr_bytes = proc.stderr.read() or b""
-        except Exception:
-            pass
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        rc = proc.wait()
+        err_thread.join(timeout=5.0)
         try:
             proc.stderr.close()
-        except Exception:
+        except OSError:
             pass
-        rc = proc.wait()
         if completed_cleanly and rc != 0:
             raise RuntimeError(
-                f"ffmpeg decode failed for {path}: {stderr_bytes.decode('utf-8', 'replace')[-1000:]}"
+                f"ffmpeg decode failed for {path}: {bytes(stderr_tail).decode('utf-8', 'replace')[-1000:]}"
             )
-
-
-def _write_json_atomic(path: Path, payload: dict):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
 
 
 def import_audio(
@@ -915,11 +879,7 @@ def import_audio(
 
     work_items: list[tuple[int, AudioChapterSpec, str, str, Path, int, int]] = []
     for pos, ch in enumerate(probe.chapters, 1):
-        base_slug = slugify(ch.title.replace("Chapter ", "ch ")) or f"ch-{pos:02d}"
-        stem = f"{pos:02d}-{base_slug}"
-        if stem in used_stems:
-            stem = f"{pos:02d}-{base_slug}-{pos}"
-        used_stems.add(stem)
+        stem = chapter_slug_stem(pos, ch.title, used_stems, width=2, fallback=f"ch-{pos:02d}")
         fname = f"{stem}.m4a"
         work_items.append((
             pos,
@@ -979,7 +939,7 @@ def import_audio(
                 })
         return pos, ch.title, fname, entry
 
-    workers = _parallel_workers(total_ch)
+    workers = parallel_workers(total_ch)
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             results = list(ex.map(_run_one, work_items))
@@ -995,54 +955,39 @@ def import_audio(
         for existing_m4a in audio_dir.glob("*.m4a"):
             if existing_m4a.name not in target_names:
                 existing_m4a.unlink(missing_ok=True)
-        for stale_dir in (book_dir / "out" / "wav", book_dir / "out" / "m4b", book_dir / "out" / "mp3", book_dir / "out" / "readaloud"):
-            if stale_dir.exists():
-                shutil.rmtree(stale_dir, ignore_errors=True)
+        clear_stale_outputs(book_dir, include_audio=False)
 
-    lines = [
-        "# Generated by `varrovox import-audio`. Edit freely.",
-        f"title = {toml_str(eff_title)}",
-        'subtitle = ""',
-        f"author = {toml_str(eff_author)}",
-        f"narrator = {toml_str(eff_narrator)}",
-        'audio_source = "imported"',
-    ]
-    if probe.series:
-        lines.append(f"series = {toml_str(probe.series)}")
-        if probe.series_index > 0:
-            lines.append(
-                f"series_index = {int(probe.series_index) if float(probe.series_index).is_integer() else probe.series_index}"
-            )
-    lines += [
-        f"year = {probe.year}",
-        f"genre = {toml_str(probe.genre or 'Audiobook')}",
-        'language = "en"',
-        'isbn = ""',
-        "identifiers = []",
-        f"description = {toml_str(probe.description)}",
-        f"cover = {toml_str(cover_name)}",
-        "",
-        'voice = ""',
-        'lang = "a"',
-        "speed = 1.0",
-        "lexicons = []",
-    ]
-    for ctitle, cfile in chapters_toml:
-        lines += ["", "[[chapters]]", f"title = {toml_str(ctitle)}", f"file = {toml_str(cfile)}"]
-    (book_dir / "book.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_book_toml(
+        book_dir / "book.toml",
+        header_comment="Generated by `varrovox import-audio`. Edit freely.",
+        title=eff_title,
+        author=eff_author,
+        narrator=eff_narrator,
+        audio_source="imported",
+        series=probe.series,
+        series_index=probe.series_index,
+        year=probe.year,
+        genre=probe.genre or "Audiobook",
+        language="en",
+        description=probe.description,
+        cover=cover_name,
+        voice="",
+        lang="a",
+        speed=1.0,
+        chapters=chapters_toml,
+    )
 
     sample_rate = probe.tracks[0].sample_rate if probe.tracks else 24000
-    align_doc = {
-        "version": 1,
-        "source": "imported",
-        "sample_rate": sample_rate,
-        "narrator": eff_narrator,
-        "voice": "",
-        "lang": "en",
-        "speed": 1.0,
-        "chapters": align_chapters,
-    }
-    _write_json_atomic(book_dir / "out" / "alignment.json", align_doc)
+    align_doc = build_alignment_doc(
+        source="imported",
+        sample_rate=sample_rate,
+        narrator=eff_narrator,
+        voice="",
+        lang="a",
+        speed=1.0,
+        chapters=align_chapters,
+    )
+    write_alignment(book_dir / "out" / "alignment.json", align_doc)
 
     if emit:
         emit({

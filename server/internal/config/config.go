@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,8 +21,7 @@ type Config struct {
 	DBPath             string
 	WatchDir           string
 	ExportM4BDir       string
-	ExportReadaloudDir string
-	// External drop-in library roots (Plex / Jellyfin / Audiobookshelf / Calibre)
+	ExportReadaloudDir   string
 	LibraryEbookDirs     []string
 	LibraryAudiobookDirs []string
 	LibraryDirs          []string
@@ -31,15 +31,16 @@ type Config struct {
 	TranscodeCacheMaxGB  int
 	PythonBin            string
 	WorkerIdleTimeout  time.Duration
-	WorkerToken        string
-	WorkerLeaseTimeout time.Duration
+	WorkerToken         string
+	WorkerLeaseTimeout  time.Duration
+	ParallelLocalAssist bool
+	DevOrigin           string
 
 	LLMProvider string
 	LLMAPIKey   string
 	LLMModel    string
 	LLMBaseURL  string
 
-	// Multi-user auth & roles
 	AuthMode           string   // "none" | "cloudflare" | "proxy"
 	CFAccessTeamDomain string   // e.g. "myteam.cloudflareaccess.com"
 	CFAccessAUD        string   // Cloudflare Access Application Audience tag
@@ -48,7 +49,6 @@ type Config struct {
 	DefaultReaderTags  []string // default allowed shelf tags for newly seen non-admin users (empty = all)
 	TrustedProxies     []string // CIDRs/IPs allowed to assert identity via ProxyUserHeader (loopback is always trusted)
 
-	// External catalog discovery (Open Library + Project Gutenberg)
 	DiscoverDisabled  bool   // set via VARROVOX_DISCOVER_ENABLED=false to turn off external discovery
 	DiscoverLibbyURL  string // optional OverDrive/Libby library base URL (VARROVOX_LIBBY_URL)
 	DiscoverUserAgent string // polite User-Agent for Open Library / Gutenberg requests
@@ -95,13 +95,15 @@ func Load() Config {
 		LibraryDirs:          splitDirList(getEnv("LIBRARY_DIRS")),
 		MediaRoot:            cleanOptionalDir(getEnv("MEDIA_ROOT")),
 		LibraryScanInterval:  15 * time.Minute,
-		AutoPublishM4B:       isEnvTrue(getEnv("AUTO_PUBLISH_M4B")),
+		AutoPublishM4B:       parseBoolEnv(getEnv("AUTO_PUBLISH_M4B"), false),
 		TranscodeCacheMaxGB:  5,
 		PythonBin:            envOr("PYTHON", detectPython(root)),
-		WorkerIdleTimeout:  5 * time.Minute,
-		WorkerToken:        strings.TrimSpace(getEnv("WORKER_TOKEN")),
-		WorkerLeaseTimeout: 60 * time.Second,
-		LLMProvider:        getEnv("LLM_PROVIDER"),
+		WorkerIdleTimeout:    5 * time.Minute,
+		WorkerToken:          strings.TrimSpace(getEnv("WORKER_TOKEN")),
+		WorkerLeaseTimeout:   60 * time.Second,
+		ParallelLocalAssist:  parseBoolEnv(getEnv("PARALLEL_LOCAL_ASSIST"), true),
+		DevOrigin:            strings.TrimSpace(getEnv("DEV_ORIGIN")),
+		LLMProvider:          getEnv("LLM_PROVIDER"),
 		LLMAPIKey:          getEnv("LLM_API_KEY"),
 		LLMModel:           getEnv("LLM_MODEL"),
 		LLMBaseURL:         getEnv("LLM_BASE_URL"),
@@ -114,7 +116,7 @@ func Load() Config {
 		DefaultReaderTags:  splitCSVLower(getEnv("DEFAULT_READER_TAGS")),
 		TrustedProxies:     splitCSVLower(getEnv("TRUSTED_PROXIES")),
 
-		DiscoverDisabled:  isEnvFalse(getEnv("DISCOVER_ENABLED")),
+		DiscoverDisabled:  !parseBoolEnv(getEnv("DISCOVER_ENABLED"), true),
 		DiscoverLibbyURL:  strings.TrimRight(strings.TrimSpace(getEnv("LIBBY_URL")), "/"),
 		DiscoverUserAgent: envOr("DISCOVER_USER_AGENT", "varrovox/1.0 (+https://varrovox.com)"),
 	}
@@ -144,15 +146,14 @@ func Load() Config {
 		}
 	}
 	if raw := strings.TrimSpace(getEnv("LIBRARY_SCAN_INTERVAL")); raw != "" {
-		if isEnvFalse(raw) || raw == "0s" {
+		if !parseBoolEnv(raw, true) || raw == "0s" {
 			cfg.LibraryScanInterval = 0
 		} else if parsed, err := time.ParseDuration(raw); err == nil && parsed >= 0 {
 			cfg.LibraryScanInterval = parsed
 		}
 	}
 	if raw := strings.TrimSpace(getEnv("TRANSCODE_CACHE_MAX_GB")); raw != "" {
-		var n int
-		if _, err := fmt.Sscanf(raw, "%d", &n); err == nil && n > 0 {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			cfg.TranscodeCacheMaxGB = n
 		}
 	}
@@ -231,21 +232,14 @@ func envOr(suffix, fallback string) string {
 	return fallback
 }
 
-func isEnvFalse(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "0", "false", "no", "off":
-		return true
-	default:
-		return false
-	}
-}
-
-func isEnvTrue(raw string) bool {
+func parseBoolEnv(raw string, defaultVal bool) bool {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes", "on":
 		return true
-	default:
+	case "0", "false", "no", "off":
 		return false
+	default:
+		return defaultVal
 	}
 }
 

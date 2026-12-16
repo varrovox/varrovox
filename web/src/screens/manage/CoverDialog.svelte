@@ -1,8 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
   import { api, bookCoverUrl, type BookDetail } from '../../lib/api';
-  import { pushBackLayer } from '../../lib/backStack';
-  import { displayBookTitle } from '../../lib/shelf';
+  import { displayBookTitle, isIMEComposing } from '../../lib/format';
   import { Button, Cover, Dialog, Field, Icon, ListRow } from '../../lib/ui';
 
   interface Props {
@@ -33,7 +32,6 @@
   let submitError = $state('');
   let uploadingFile = $state(false);
   let uploadingUrl = $state(false);
-  let backTick = $state(0);
   let wasOpen = false;
 
   let busy = $derived(uploadingFile || uploadingUrl);
@@ -60,18 +58,6 @@
   }
 
   onDestroy(revokePreview);
-
-  $effect(() => {
-    void backTick;
-    if (!open) return;
-    return pushBackLayer(() => {
-      if (busy) {
-        backTick++;
-        return;
-      }
-      open = false;
-    });
-  });
 
   $effect(() => {
     if (open && !wasOpen) {
@@ -155,7 +141,7 @@
   }
 
   function handleUrlKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !busy) {
+    if (e.key === 'Enter' && !isIMEComposing(e) && !busy) {
       e.preventDefault();
       void fetchFromUrl();
     }
@@ -166,7 +152,7 @@
   bind:open
   title="Change cover"
   subtitle={bookDisplayTitle}
-  dismissible={!busy}
+  {busy}
 >
   <div class="cd-body">
     <div class="cd-current">

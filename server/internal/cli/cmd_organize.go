@@ -11,11 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/discover"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
-
-// --- Series ---
 
 func (a *App) cmdSeries(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -47,7 +44,7 @@ func (a *App) cmdSeries(ctx context.Context, args []string) error {
 	case "sync-order":
 		return a.cmdSeriesSyncOrder(ctx, rest)
 	case "tag":
-		return a.cmdSeriesTag(ctx, rest)
+		return a.cmdBulkTagEntity(ctx, "series", rest)
 	default:
 		if a.Global.Help {
 			a.printSeriesHelp()
@@ -84,28 +81,18 @@ func (a *App) cmdSeriesList(ctx context.Context, args []string) error {
 		return err
 	}
 	var resp struct {
-		Series []map[string]any `json:"series"`
+		Series []model.SeriesSummary `json:"series"`
 	}
 	if err := c.DoJSON(ctx, http.MethodGet, "/api/series", nil, &resp); err != nil {
 		return err
 	}
 	if resp.Series == nil {
-		resp.Series = []map[string]any{}
+		resp.Series = []model.SeriesSummary{}
 	}
 	return a.emit(resp.Series, func() error {
 		rows := make([][]string, 0, len(resp.Series))
 		for _, s := range resp.Series {
-			slug, _ := s["slug"].(string)
-			name, _ := s["name"].(string)
-			count, _ := s["book_count"].(float64)
-			authors, _ := s["authors"].([]any)
-			var authStrs []string
-			for _, x := range authors {
-				if str, ok := x.(string); ok {
-					authStrs = append(authStrs, str)
-				}
-			}
-			rows = append(rows, []string{slug, truncate(name, 34), fmt.Sprintf("%d", int(count)), truncate(strings.Join(authStrs, ", "), 30)})
+			rows = append(rows, []string{s.Slug, truncate(s.Name, 34), fmt.Sprintf("%d", s.BookCount), truncate(strings.Join(s.Authors, ", "), 30)})
 		}
 		return a.emitTable([]string{"SLUG", "NAME", "BOOKS", "AUTHORS"}, rows)
 	})
@@ -216,6 +203,9 @@ func (a *App) cmdSeriesUpdate(ctx context.Context, args []string) error {
 	if len(req) == 0 {
 		return &CLIError{Code: ExitUsage, Message: "specify at least one of --name or --description"}
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPatch, "/api/series/"+url.PathEscape(pos[0]), req)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
@@ -315,7 +305,7 @@ func (a *App) cmdSeriesSetBooks(ctx context.Context, args []string) error {
 		return &CLIError{Code: ExitUsage, Message: "usage: vv series set-books <series-slug> (<book[:seq]>... | --file <path|->)"}
 	}
 	slug := pos[0]
-	var entries []db.SeriesBookOrderEntry
+	var entries []model.SeriesBookOrderEntry
 	if filePath != "" {
 		var raw []byte
 		var err error
@@ -346,7 +336,7 @@ func (a *App) cmdSeriesSetBooks(ctx context.Context, args []string) error {
 				}
 				seq = n
 			}
-			entries = append(entries, db.SeriesBookOrderEntry{BookSlug: bSlug, Sequence: seq})
+			entries = append(entries, model.SeriesBookOrderEntry{BookSlug: bSlug, Sequence: seq})
 		}
 	}
 	req := map[string]any{"books": entries, "replace_all": replaceAll}
@@ -387,7 +377,7 @@ func (a *App) cmdSeriesSyncOrder(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var preview discover.SeriesOrderPreview
+	var preview model.SeriesOrderPreview
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/series/"+url.PathEscape(slug)+"/sync-order", nil, &preview); err != nil {
 		return err
 	}
@@ -405,7 +395,7 @@ func (a *App) cmdSeriesSyncOrder(ctx context.Context, args []string) error {
 			return a.emitTable([]string{"BOOK", "SEQUENCE", "STATUS", "SOURCE"}, rows)
 		})
 	}
-	var updates []db.SeriesBookOrderEntry
+	var updates []model.SeriesBookOrderEntry
 	for _, it := range preview.Items {
 		if it.Status != "matched" && it.Status != "year_only" {
 			continue
@@ -414,7 +404,7 @@ func (a *App) cmdSeriesSyncOrder(ctx context.Context, args []string) error {
 		if it.Status == "matched" && it.SuggestedSequence > 0 {
 			seq = it.SuggestedSequence
 		}
-		entry := db.SeriesBookOrderEntry{BookSlug: it.BookSlug, Sequence: seq}
+		entry := model.SeriesBookOrderEntry{BookSlug: it.BookSlug, Sequence: seq}
 		if it.SuggestedYear > 0 {
 			y := it.SuggestedYear
 			entry.Year = &y
@@ -435,10 +425,6 @@ func (a *App) cmdSeriesSyncOrder(ctx context.Context, args []string) error {
 		fmt.Fprintf(a.Out, "Applied reading order updates to %d book(s) in %s\n", len(updates), slug)
 		return nil
 	})
-}
-
-func (a *App) cmdSeriesTag(ctx context.Context, args []string) error {
-	return a.cmdBulkTagEntity(ctx, "series", args)
 }
 
 func (a *App) cmdBulkTagEntity(ctx context.Context, entity string, args []string) error {
@@ -468,6 +454,9 @@ func (a *App) cmdBulkTagEntity(ctx context.Context, entity string, args []string
 		return &CLIError{Code: ExitUsage, Message: "specify at least one --add or --remove tag"}
 	}
 	req := map[string][]string{"add_tags": addFlat, "remove_tags": rmFlat}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/"+entity+"/"+url.PathEscape(pos[0])+"/tags", req)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
@@ -481,8 +470,6 @@ func (a *App) cmdBulkTagEntity(ctx context.Context, entity string, args []string
 		return nil
 	})
 }
-
-// --- Collections ---
 
 func (a *App) cmdCollections(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -545,27 +532,22 @@ func (a *App) cmdCollectionsList(ctx context.Context, args []string) error {
 		return err
 	}
 	var resp struct {
-		Collections []map[string]any `json:"collections"`
+		Collections []model.CollectionSummary `json:"collections"`
 	}
 	if err := c.DoJSON(ctx, http.MethodGet, "/api/collections", nil, &resp); err != nil {
 		return err
 	}
 	if resp.Collections == nil {
-		resp.Collections = []map[string]any{}
+		resp.Collections = []model.CollectionSummary{}
 	}
 	return a.emit(resp.Collections, func() error {
 		rows := make([][]string, 0, len(resp.Collections))
 		for _, col := range resp.Collections {
-			slug, _ := col["slug"].(string)
-			name, _ := col["name"].(string)
-			kind, _ := col["kind"].(string)
-			count, _ := col["book_count"].(float64)
-			shared, _ := col["is_shared"].(bool)
 			vis := "private"
-			if shared {
+			if col.IsShared {
 				vis = "shared"
 			}
-			rows = append(rows, []string{slug, truncate(name, 34), kind, vis, fmt.Sprintf("%d", int(count))})
+			rows = append(rows, []string{col.Slug, truncate(col.Name, 34), col.Kind, vis, fmt.Sprintf("%d", col.BookCount)})
 		}
 		return a.emitTable([]string{"SLUG", "NAME", "KIND", "SCOPE", "BOOKS"}, rows)
 	})
@@ -626,6 +608,9 @@ func (a *App) cmdCollectionsCreate(ctx context.Context, args []string) error {
 	} else if fs.Changed("shared") {
 		req["shared"] = sharedFlag
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/collections", req)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
@@ -678,6 +663,9 @@ func (a *App) cmdCollectionsUpdate(ctx context.Context, args []string) error {
 	}
 	if len(req) == 0 {
 		return &CLIError{Code: ExitUsage, Message: "specify at least one field to update"}
+	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPatch, "/api/collections/"+url.PathEscape(pos[0]), req)
 	}
 	c, _, err := a.client()
 	if err != nil {
@@ -750,6 +738,9 @@ func (a *App) cmdCollectionsModifyItems(ctx context.Context, args []string, meth
 		return &CLIError{Code: ExitUsage, Message: "specify at least one --book or --series"}
 	}
 	req := map[string][]string{"books": bFlat, "series": sFlat}
+	if a.Global.DryRun {
+		return a.emitDryRun(method, "/api/collections/"+url.PathEscape(pos[0])+"/items", req)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
@@ -763,8 +754,6 @@ func (a *App) cmdCollectionsModifyItems(ctx context.Context, args []string, meth
 		return nil
 	})
 }
-
-// --- Authors ---
 
 func (a *App) cmdAuthors(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -818,22 +807,18 @@ func (a *App) cmdAuthorsList(ctx context.Context, args []string) error {
 		return err
 	}
 	var resp struct {
-		Authors []map[string]any `json:"authors"`
+		Authors []model.AuthorSummary `json:"authors"`
 	}
 	if err := c.DoJSON(ctx, http.MethodGet, "/api/authors", nil, &resp); err != nil {
 		return err
 	}
 	if resp.Authors == nil {
-		resp.Authors = []map[string]any{}
+		resp.Authors = []model.AuthorSummary{}
 	}
 	return a.emit(resp.Authors, func() error {
 		rows := make([][]string, 0, len(resp.Authors))
 		for _, au := range resp.Authors {
-			slug, _ := au["slug"].(string)
-			name, _ := au["name"].(string)
-			bc, _ := au["book_count"].(float64)
-			sc, _ := au["series_count"].(float64)
-			rows = append(rows, []string{slug, truncate(name, 34), fmt.Sprintf("%d", int(bc)), fmt.Sprintf("%d", int(sc))})
+			rows = append(rows, []string{au.Slug, truncate(au.Name, 34), fmt.Sprintf("%d", au.BookCount), fmt.Sprintf("%d", au.SeriesCount)})
 		}
 		return a.emitTable([]string{"SLUG", "NAME", "BOOKS", "SERIES"}, rows)
 	})
@@ -883,6 +868,9 @@ func (a *App) cmdAuthorsUpdate(ctx context.Context, args []string) error {
 	}
 	if len(req) == 0 {
 		return &CLIError{Code: ExitUsage, Message: "specify at least one of --name or --bio"}
+	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPatch, "/api/authors/"+url.PathEscape(pos[0]), req)
 	}
 	c, _, err := a.client()
 	if err != nil {

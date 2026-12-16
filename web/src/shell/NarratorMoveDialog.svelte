@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { CleanupSuggestion } from '../lib/api';
-  import { pushBackLayer } from '../lib/backStack';
+  import { isIMEComposing } from '../lib/format';
   import { Button, Dialog, Field } from '../lib/ui';
 
   interface Props {
@@ -22,7 +22,6 @@
   let replacementAuthor = $state('');
   let submitError = $state('');
   let saving = $state(false);
-  let backTick = $state(0);
   let didConfirm = false;
   let wasOpen = false;
 
@@ -35,18 +34,6 @@
       didConfirm = false;
     }
     wasOpen = open;
-  });
-
-  $effect(() => {
-    void backTick;
-    if (!open) return;
-    return pushBackLayer(() => {
-      if (saving) {
-        backTick++;
-        return;
-      }
-      open = false;
-    });
   });
 
   async function submit() {
@@ -77,7 +64,7 @@
   bind:open
   title="Move to narrator"
   subtitle={personName || undefined}
-  dismissible={!saving}
+  busy={saving}
   onclose={handleClose}
 >
   <div class="nm-body">
@@ -91,7 +78,7 @@
       readonly={saving}
       autofocus
       onkeydown={(e) => {
-        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !saving) {
+        if (e.key === 'Enter' && !isIMEComposing(e) && !saving) {
           e.preventDefault();
           void submit();
         }

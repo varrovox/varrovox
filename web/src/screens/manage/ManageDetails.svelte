@@ -1,11 +1,12 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { api, type BookDetail, type SeriesSummary, type ServerMeta } from '../../lib/api';
-  import { normalizeGenreKey, parseGenres, toggleGenreInString } from '../../lib/genre';
+  import { isIMEComposing } from '../../lib/format';
   import { validateBookDetailsDraft, type BookDetailsDraft } from '../../lib/manage';
-  import { focusIsLost } from '../../lib/ui/focus';
+  import { focusIsLost } from '../../lib/focus';
   import { Button, ConfirmDialog, Field } from '../../lib/ui';
-  import { measureClamp } from '../detail/clamp';
+  import ClampedDescription from '../../components/ClampedDescription.svelte';
+  import GenrePicker from '../../components/GenrePicker.svelte';
 
   interface Props {
     slug: string;
@@ -44,11 +45,6 @@
   // Shown under the field as soon as it cannot be read; Save refuses while any is set.
   let errors = $derived(validateBookDetailsDraft(draft, detail.config));
 
-  const MAX_INLINE_GENRES = 10;
-
-  let descExpanded = $state(false);
-  let descOverflows = $state(false);
-  let showAllGenres = $state(false);
   let fetchingSummary = $state(false);
   let fetchSummaryError = $state('');
 
@@ -56,6 +52,11 @@
   let unlocking = $state(false);
   let unlockError = $state('');
   let refocusAfterUnlock = $state(false);
+  let headingEl = $state<HTMLHeadingElement | null>(null);
+
+  export function focusHeading() {
+    headingEl?.focus({ preventScroll: true });
+  }
 
   let lockedFields = $derived(detail.summary.locked_fields || []);
   let lockedList = $derived(lockedFields.join(', '));
@@ -67,26 +68,8 @@
     !description && Boolean(meta?.discover_enabled) && !isOffline
   );
 
-  let draftGenreKeys = $derived(
-    new Set(parseGenres(draft.genre).map((g) => normalizeGenreKey(g)))
-  );
-  let visibleGenreChoices = $derived.by(() => {
-    if (showAllGenres || allGenres.length <= MAX_INLINE_GENRES) return allGenres;
-    const top = allGenres.slice(0, MAX_INLINE_GENRES);
-    const extras = allGenres
-      .slice(MAX_INLINE_GENRES)
-      .filter((g) => draftGenreKeys.has(normalizeGenreKey(g)));
-    return extras.length > 0 ? [...top, ...extras] : top;
-  });
-  let hiddenGenreChoiceCount = $derived(
-    Math.max(0, allGenres.length - visibleGenreChoices.length)
-  );
-
   $effect(() => {
     void slug;
-    descExpanded = false;
-    descOverflows = false;
-    showAllGenres = false;
     fetchSummaryError = '';
     unlockError = '';
     unlockConfirmOpen = false;
@@ -100,7 +83,7 @@
     refocusAfterUnlock = false;
     void tick().then(() => {
       if (focusIsLost()) {
-        document.getElementById('mb-details-heading')?.focus({ preventScroll: true });
+        focusHeading();
       }
     });
   });
@@ -119,7 +102,7 @@
   }
 
   function handleFieldKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !saving && isDirty) {
+    if (e.key === 'Enter' && !isIMEComposing(e) && !saving && isDirty) {
       e.preventDefault();
       onSave();
     }
@@ -133,11 +116,6 @@
       const updated = await api.patchConfig(slug, { unlock_fields: lockedFields });
       onUpdated(updated);
       onNotify('Unlocked edited details.');
-    } catch (e: unknown) {
-      const msg = e instanceof Error && e.message ? e.message : 'Could not unlock edited details.';
-      unlockError = msg;
-      onNotify(msg, true);
-      throw e;
     } finally {
       unlocking = false;
     }
@@ -149,7 +127,6 @@
     fetchSummaryError = '';
     try {
       const res = await api.fetchBookSummary(slug);
-      descExpanded = false;
       onUpdated(res.detail);
       onNotify(`Summary added from ${res.source}.`);
     } catch (e: unknown) {
@@ -163,7 +140,7 @@
 </script>
 
 <section class="md-section" aria-labelledby="mb-details-heading">
-  <h2 id="mb-details-heading" class="md-heading" tabindex="-1">Details</h2>
+  <h2 bind:this={headingEl} id="mb-details-heading" class="md-heading" tabindex="-1">Details</h2>
 
   <div class="md-toolbar">
     <Button variant="secondary" disabled={saving} onclick={onOpenMatchMetadata}>
@@ -261,40 +238,14 @@
     </div>
 
     {#if allGenres.length > 0}
-      <div class="md-genre-picks" role="group" aria-label="Library genres">
-        {#each visibleGenreChoices as g (g.toLowerCase())}
-          {@const active = draftGenreKeys.has(normalizeGenreKey(g))}
-          <button
-            type="button"
-            class={['md-genre-chip', { 'md-genre-chip-active': active }]}
-            aria-pressed={active}
-            disabled={saving}
-            onclick={() => {
-              draft.genre = toggleGenreInString(draft.genre, g);
-            }}
-          >
-            {g}
-          </button>
-        {/each}
-        {#if hiddenGenreChoiceCount > 0}
-          <button
-            type="button"
-            class="md-genre-chip md-genre-chip-more"
-            disabled={saving}
-            onclick={() => (showAllGenres = true)}
-          >
-            +{hiddenGenreChoiceCount} more
-          </button>
-        {:else if showAllGenres && allGenres.length > MAX_INLINE_GENRES}
-          <button
-            type="button"
-            class="md-genre-chip md-genre-chip-more"
-            disabled={saving}
-            onclick={() => (showAllGenres = false)}
-          >
-            Show fewer
-          </button>
-        {/if}
+      <div class="md-genre-picks">
+        <GenrePicker
+          choices={allGenres}
+          bind:value={draft.genre}
+          disabled={saving}
+          resetKey={slug}
+          label="Library genres"
+        />
       </div>
     {/if}
 
@@ -346,28 +297,7 @@
   <div class="md-summary">
     <h3 class="md-sub-heading">Summary</h3>
     {#if description}
-      <p
-        class={['md-summary-text', { 'md-summary-clamped': !descExpanded }]}
-        use:measureClamp={{
-          text: description,
-          expanded: descExpanded,
-          onChange: (v) => {
-            descOverflows = v;
-          },
-        }}
-      >
-        {description}
-      </p>
-      {#if descOverflows || descExpanded}
-        <button
-          type="button"
-          class="md-summary-toggle"
-          aria-expanded={descExpanded}
-          onclick={() => (descExpanded = !descExpanded)}
-        >
-          {descExpanded ? 'Show less' : 'Read more'}
-        </button>
-      {/if}
+      <ClampedDescription text={description} lines={4} variant="compact" resetKey={slug} />
     {:else}
       <p class="md-muted">No summary yet.</p>
       {#if canFetchSummary}
@@ -447,54 +377,7 @@
   }
 
   .md-genre-picks {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
     margin-top: calc(var(--space-2) * -1);
-  }
-
-  .md-genre-chip {
-    min-height: var(--tap-min);
-    padding: 0 var(--space-3);
-    border-radius: var(--radius-md);
-    border: var(--border-hairline) solid var(--color-line-strong);
-    background: transparent;
-    color: var(--color-ink);
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    line-height: var(--leading-tight);
-    cursor: pointer;
-    touch-action: manipulation;
-    user-select: none;
-    -webkit-user-select: none;
-    -webkit-touch-callout: none;
-    transition:
-      background var(--duration-press) var(--ease-out),
-      border-color var(--duration-press) var(--ease-out),
-      color var(--duration-press) var(--ease-out);
-  }
-
-  .md-genre-chip-active {
-    background: var(--color-btn-bg);
-    border-color: var(--color-btn-bg);
-    color: var(--color-btn-ink);
-    font-weight: var(--weight-semibold);
-  }
-
-  .md-genre-chip-more {
-    border-color: transparent;
-    color: var(--color-ink-secondary);
-  }
-
-  .md-genre-chip:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .md-genre-chip:focus-visible {
-    outline: var(--border-indicator) solid var(--color-ink);
-    outline-offset: var(--focus-offset);
   }
 
   .md-locked {
@@ -562,46 +445,6 @@
     color: var(--color-ink-secondary);
   }
 
-  .md-summary-text {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    color: var(--color-ink-secondary);
-    overflow-wrap: break-word;
-  }
-
-  .md-summary-clamped {
-    display: -webkit-box;
-    line-clamp: 4;
-    -webkit-line-clamp: 4;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .md-summary-toggle {
-    min-height: var(--tap-min);
-    padding: 0;
-    margin: calc(var(--space-2) * -1) 0;
-    border: 0;
-    background: transparent;
-    color: var(--color-ink);
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    text-decoration: underline;
-    text-decoration-color: var(--color-line-strong);
-    text-underline-offset: var(--underline-offset);
-    cursor: pointer;
-    touch-action: manipulation;
-  }
-
-  .md-summary-toggle:focus-visible {
-    outline: var(--border-indicator) solid var(--color-ink);
-    outline-offset: var(--focus-offset);
-    border-radius: var(--radius-sm);
-  }
-
   .md-muted {
     margin: 0;
     font-family: var(--font-sans);
@@ -634,22 +477,6 @@
 
     .md-pair-year {
       grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
-    }
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    .md-summary-toggle:hover {
-      text-decoration-color: var(--color-ink);
-    }
-
-    .md-genre-chip:hover:not(.md-genre-chip-active):not(:disabled) {
-      background: var(--color-surface-subtle);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .md-genre-chip {
-      transition-duration: 0.01ms;
     }
   }
 </style>

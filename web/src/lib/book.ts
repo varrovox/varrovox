@@ -1,5 +1,16 @@
-import type { BookDetail, ChapterStatus } from './api';
+import type { AlignmentChapter, BookDetail, ChapterStatus } from './api';
+import { isAlignmentChapterSavedLocally } from './audioClips.ts';
+import {
+  fmtClockMs,
+  fmtDuration,
+  fmtFinishedRelative,
+  isAudioOnlyBook,
+  isImportedBook,
+  isReadyToSyncBook,
+} from './format.ts';
 import type { IconName } from './ui/icons';
+
+export { fmtClockMs as formatChapterClock };
 
 export type ChapterFilter = 'all' | 'rendered' | 'unrendered';
 
@@ -47,63 +58,10 @@ export interface ReaderDownloadRow {
   href: string;
 }
 
-function formatBookDuration(ms: number): string {
-  if (!ms || ms <= 0) return '0m';
-  const totalSec = Math.round(ms / 1000);
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
-}
-
-export function formatChapterClock(ms: number, round = false): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '0:00';
-  const total = round ? Math.round(ms / 1000) : Math.floor(ms / 1000);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
-}
-
-function formatFinishedRelative(iso?: string, nowMs = Date.now()): string {
-  if (!iso) return '';
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return '';
-  const diffSec = Math.max(0, Math.round((nowMs - ts) / 1000));
-  if (diffSec < 60) return 'just now';
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  const diffDay = Math.floor(diffHr / 24);
-  if (diffDay === 1) return 'yesterday';
-  if (diffDay < 7) return `${diffDay} days ago`;
-  const d = new Date(ts);
-  const now = new Date(nowMs);
-  const sameYear = d.getFullYear() === now.getFullYear();
-  const formatted = d.toLocaleDateString(
-    undefined,
-    sameYear
-      ? { month: 'short', day: 'numeric' }
-      : { month: 'short', day: 'numeric', year: 'numeric' }
-  );
-  return `on ${formatted}`;
-}
-
-/**
- * Authoritative finished predicate matching legacy BookDetail.svelte:
- * relies strictly on `detail.progress?.finished_at` (never a potentially stale summary copy).
- */
 function isFinishedBook(detail: BookDetail | null): boolean {
   return Boolean(detail?.progress?.finished_at);
 }
 
-/**
- * Compute book-kind flags identically to legacy BookDetail.svelte (lines 97–100, 632–638).
- */
 export function computeBookFlags(detail: BookDetail | null): BookFlags {
   if (!detail) {
     return {
@@ -120,14 +78,18 @@ export function computeBookFlags(detail: BookDetail | null): BookFlags {
   }
   const s = detail.summary;
   const chapters = detail.chapters || [];
-  const isImported = s.audio_source === 'imported' || detail.config?.audio_source === 'imported';
+  const isImported = isImportedBook(s) || isImportedBook(detail.config);
   const isLegacy = Boolean(s.is_legacy);
   const hasEPUB = Boolean(s.has_epub !== false && !isLegacy);
-  const isAudioOnly = Boolean(s.has_epub === false && !isLegacy && s.audio_source === 'imported');
+  const isAudioOnly = isAudioOnlyBook(s);
   const isFinished = isFinishedBook(detail);
   const needsExtract = Boolean(s.has_epub && s.epub_extracted === false);
   const hasExternalAudio = Boolean(s.has_external_audio || (detail.external_audio_tracks || 0) > 0);
-  const isReadyToSync = Boolean(hasEPUB && hasExternalAudio && !s.has_alignment);
+  const isReadyToSync = isReadyToSyncBook({
+    has_epub: hasEPUB,
+    has_external_audio: hasExternalAudio,
+    has_alignment: s.has_alignment,
+  });
   const isZeroCopySynced = Boolean(hasEPUB && detail.zero_copy_aligned && s.has_alignment);
   const unrenderedCount = chapters.filter((c) => !c.rendered).length;
 
@@ -145,7 +107,7 @@ export function computeBookFlags(detail: BookDetail | null): BookFlags {
 }
 
 /**
- * Primary CTA label chain in sentence case (matches legacy BookDetail.svelte:1419–1434).
+ * Primary CTA label chain in sentence case.
  * Returns null for legacy-format books (which have no primary action).
  */
 export function primaryBookActionLabel(detail: BookDetail): string | null {
@@ -173,7 +135,7 @@ export function buildHeroMetaFacts(detail: BookDetail): string[] {
   const flags = computeBookFlags(detail);
   const facts: string[] = [];
   if (detail.summary.total_duration_ms > 0) {
-    facts.push(formatBookDuration(detail.summary.total_duration_ms));
+    facts.push(fmtDuration(detail.summary.total_duration_ms));
   }
   const chapters = detail.chapters || [];
   const n = chapters.length;
@@ -199,7 +161,7 @@ export function computeHeroStatus(detail: BookDetail, nowMs = Date.now()): HeroS
   }
 
   if (flags.isFinished) {
-    const rel = formatFinishedRelative(detail.progress?.finished_at, nowMs);
+    const rel = fmtFinishedRelative(detail.progress?.finished_at, nowMs);
     return {
       icon: 'check',
       text: rel ? `Finished ${rel}` : 'Finished',
@@ -238,9 +200,6 @@ export function computeHeroStatus(detail: BookDetail, nowMs = Date.now()): HeroS
   return null;
 }
 
-/**
- * Filter chapters by audio availability and search query (matches BookDetail.svelte:457–470).
- */
 export function filterBookChapters(
   chapters: readonly ChapterStatus[],
   query: string,
@@ -259,9 +218,6 @@ export function filterBookChapters(
   });
 }
 
-/**
- * Current chapter predicate (matches BookDetail.svelte:1848).
- */
 export function isCurrentChapter(detail: BookDetail | null, ch: ChapterStatus): boolean {
   if (!detail || !detail.progress) return false;
   const flags = computeBookFlags(detail);
@@ -332,12 +288,12 @@ export function computeBookPosition(detail: BookDetail | null): BookPositionInfo
   let heroClock = '';
   let chapterStateLine = 'Current chapter';
   if (chapter?.rendered && positionMs > 0 && chapterDurationMs > 0) {
-    const posStr = formatChapterClock(positionMs, false);
-    const durStr = formatChapterClock(chapterDurationMs, true);
+    const posStr = fmtClockMs(positionMs, false);
+    const durStr = fmtClockMs(chapterDurationMs, true);
     heroClock = `${posStr} of ${durStr}`;
     chapterStateLine = `Paused at ${posStr} of ${durStr}`;
   } else if (chapter?.rendered && positionMs > 0) {
-    const posStr = formatChapterClock(positionMs, false);
+    const posStr = fmtClockMs(positionMs, false);
     heroClock = posStr;
     chapterStateLine = `Paused at ${posStr}`;
   }
@@ -356,15 +312,17 @@ export function computeBookPosition(detail: BookDetail | null): BookPositionInfo
   };
 }
 
-/**
- * Basename check against the locally cached offline audio file set (BookDetail.svelte:902–906).
- */
 function isChapterSavedLocally(
   audioFile: string | undefined,
   hasOfflineRecord: boolean,
-  savedAudioFiles: ReadonlySet<string>
+  savedAudioFiles: ReadonlySet<string>,
+  alignmentChapter?: AlignmentChapter | null
 ): boolean {
-  if (!audioFile || !hasOfflineRecord) return false;
+  if (!hasOfflineRecord) return false;
+  if (alignmentChapter) {
+    return isAlignmentChapterSavedLocally(alignmentChapter, savedAudioFiles);
+  }
+  if (!audioFile) return false;
   const fname = audioFile.split('/').pop() || '';
   return Boolean(fname && savedAudioFiles.has(fname));
 }
@@ -380,9 +338,15 @@ export function computeChapterAvailability(
     hasEPUB: boolean;
     hasOfflineRecord: boolean;
     savedAudioFiles: ReadonlySet<string>;
+    alignmentChapter?: AlignmentChapter | null;
   }
 ): ChapterAvailability {
-  const savedLocally = isChapterSavedLocally(ch.audio_file, opts.hasOfflineRecord, opts.savedAudioFiles);
+  const savedLocally = isChapterSavedLocally(
+    ch.audio_file,
+    opts.hasOfflineRecord,
+    opts.savedAudioFiles,
+    opts.alignmentChapter
+  );
   const canListen = Boolean(ch.rendered && (!opts.isOffline || savedLocally));
   const audioUnavailableOffline = Boolean(opts.isOffline && ch.rendered && !savedLocally);
   const canOpen = !opts.isLegacy && (opts.hasEPUB || !audioUnavailableOffline);
@@ -394,9 +358,6 @@ export function computeChapterAvailability(
   };
 }
 
-/**
- * Reader-visible downloads matching legacy BookDetail.svelte (lines 2626–2729).
- */
 export function computeReaderDownloads(detail: BookDetail): ReaderDownloadRow[] {
   const flags = computeBookFlags(detail);
   const slug = encodeURIComponent(detail.summary.slug);

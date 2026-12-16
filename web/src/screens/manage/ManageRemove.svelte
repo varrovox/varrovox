@@ -35,15 +35,9 @@
   });
 
   async function confirmReset() {
-    try {
-      const updated = await api.resetExternalBookState(slug);
-      onReset(updated);
-      onNotify(`Reset Varrovox data for “${bookTitle}”.`);
-    } catch (e: unknown) {
-      const msg = e instanceof Error && e.message ? e.message : 'Reset failed.';
-      onNotify(msg, true);
-      throw e;
-    }
+    const updated = await api.resetExternalBookState(slug);
+    onReset(updated);
+    onNotify(`Reset Varrovox data for “${bookTitle}”.`);
   }
 
   async function confirmHide() {
@@ -56,8 +50,6 @@
       pendingRemovedMsg = `Hidden “${bookTitle}” from Varrovox.`;
     } catch (e: unknown) {
       onRemovingChange?.(false);
-      const msg = e instanceof Error && e.message ? e.message : 'Could not hide book.';
-      onNotify(msg, true);
       throw e;
     }
   }
@@ -72,8 +64,6 @@
       pendingRemovedMsg = `Deleted “${bookTitle}”.`;
     } catch (e: unknown) {
       onRemovingChange?.(false);
-      const msg = e instanceof Error && e.message ? e.message : 'Delete failed.';
-      onNotify(msg, true);
       throw e;
     }
   }

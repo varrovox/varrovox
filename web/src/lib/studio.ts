@@ -9,6 +9,7 @@ import type {
   ScriptSentence,
   SharedLexiconSummary,
 } from './api';
+import { findActiveBookJob } from './format.ts';
 
 export type StudioTab =
   | 'unknown'
@@ -818,14 +819,7 @@ export function findActiveStudioJob(
   slug: string,
   kind: 'scan' | 'prep_ai'
 ): JobRow | null {
-  return (
-    jobs.find(
-      (j) =>
-        j.book_slug === slug &&
-        j.kind === kind &&
-        (j.status === 'queued' || j.status === 'running')
-    ) ?? null
-  );
+  return findActiveBookJob(jobs, slug, [kind]);
 }
 
 export function formatBulkProposalResult(

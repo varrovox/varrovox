@@ -1,3 +1,4 @@
+import { normalizeNavPath, readNavStamp } from './router.ts';
 import type { FormatFilter, ReadFilter, ShelfFilters } from './shelf';
 
 const VALID_FORMAT_FILTERS = new Set<Exclude<FormatFilter, 'all'>>([
@@ -12,20 +13,12 @@ const VALID_READ_FILTERS = new Set<Exclude<ReadFilter, 'all'>>(['unread', 'read'
 
 const SHELF_URL_DEBOUNCE_MS = 250;
 
-/**
- * Extract the raw query string (without leading `?`) from a route hash or path
- * such as `#/?q=dune&format=synced` or `/series?q=cradle`.
- */
 export function extractHashQuery(hash?: string | null): string {
   const raw = (hash || '').replace(/^#/, '');
   const qIdx = raw.indexOf('?');
   return qIdx >= 0 ? raw.slice(qIdx + 1) : '';
 }
 
-/**
- * Parse Library (`#/`) search query and filter parameters from a hash query string.
- * Unknown or invalid values fall back cleanly to defaults.
- */
 export function parseShelfFiltersFromQuery(queryString?: string | null): ShelfFilters {
   const clean = (queryString || '').replace(/^\?/, '');
   const params = new URLSearchParams(clean);
@@ -65,10 +58,6 @@ export function parseShelfFiltersFromQuery(queryString?: string | null): ShelfFi
   };
 }
 
-/**
- * Serialize Library (`#/`) search query and filters into a canonical normalized hash path
- * (omitting empty/default values so an unfiltered library stays `/`).
- */
 export function formatShelfPath(filters: ShelfFilters): string {
   const params = new URLSearchParams();
   const q = (filters.query || '').trim();
@@ -93,10 +82,6 @@ export function formatShelfPath(filters: ShelfFilters): string {
   return qs ? `/?${qs}` : '/';
 }
 
-/**
- * Parse search query and sort selection for secondary shelf tabs
- * (`#/series`, `#/authors`, `#/collections`).
- */
 export function parseListQuery<S extends string>(
   queryString: string | null | undefined,
   validSorts: readonly S[],
@@ -110,10 +95,6 @@ export function parseListQuery<S extends string>(
   return { query, sortBy };
 }
 
-/**
- * Serialize search query and non-default sort for secondary shelf tabs
- * (`#/series`, `#/authors`, `#/collections`).
- */
 export function formatListPath<S extends string>(
   basePath: '/series' | '/authors' | '/collections',
   state: { query: string; sortBy: S },
@@ -131,32 +112,16 @@ export interface RouteUrlSyncEnv {
   isBackLayerOrphaned: () => boolean;
   readNavStamp: (state: unknown) => number | null;
   normalizePath: (raw?: string | null) => string;
-}
-
-function defaultNormalizePath(raw?: string | null): string {
-  const stripped = (raw || '').replace(/^#/, '').trim();
-  if (!stripped || stripped === '/') return '/';
-  const qIdx = stripped.indexOf('?');
-  const rawPath = qIdx >= 0 ? stripped.slice(0, qIdx) : stripped;
-  const rawQuery = qIdx >= 0 ? stripped.slice(qIdx + 1) : '';
-  let normPath = '/';
-  if (rawPath && rawPath !== '/') {
-    const withSlash = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-    normPath = withSlash.length > 1 ? withSlash.replace(/\/+$/, '') || '/' : '/';
-  }
-  return rawQuery ? `${normPath}?${rawQuery}` : normPath;
-}
-
-function defaultReadNavStamp(state: unknown): number | null {
-  if (!state || typeof state !== 'object') return null;
-  const raw = (state as Record<string, unknown>).__vvNav;
-  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : null;
+  setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeout: (id: ReturnType<typeof setTimeout>) => void;
 }
 
 let syncEnv: RouteUrlSyncEnv = {
   isBackLayerOrphaned: () => false,
-  readNavStamp: defaultReadNavStamp,
-  normalizePath: defaultNormalizePath,
+  readNavStamp,
+  normalizePath: normalizeNavPath,
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimeout: (id) => globalThis.clearTimeout(id),
 };
 
 export function configureRouteUrlSync(partial: Partial<RouteUrlSyncEnv>): void {
@@ -195,17 +160,6 @@ export function resyncActiveRouteUrl(): void {
   activeSync?.resync();
 }
 
-/** Reset module-level state; exported for unit tests only. */
-export function _resetRouteUrlSyncForTests(): void {
-  activeSync?.destroy();
-  activeSync = null;
-  syncEnv = {
-    isBackLayerOrphaned: () => false,
-    readNavStamp: defaultReadNavStamp,
-    normalizePath: defaultNormalizePath,
-  };
-}
-
 /**
  * Keeps the active history entry's hash URL synchronized with a shelf screen's
  * search query and filter state using `history.replaceState`:
@@ -223,7 +177,7 @@ export function createRouteUrlSync(opts: RouteUrlSyncOptions): RouteUrlSync {
 
   const clearTimer = () => {
     if (timer !== null) {
-      clearTimeout(timer);
+      syncEnv.clearTimeout(timer);
       timer = null;
     }
   };
@@ -264,7 +218,7 @@ export function createRouteUrlSync(opts: RouteUrlSyncOptions): RouteUrlSync {
     }
     dirty = true;
     clearTimer();
-    timer = setTimeout(() => {
+    timer = syncEnv.setTimeout(() => {
       timer = null;
       applyNow(false);
     }, debounceMs);

@@ -13,8 +13,8 @@ import re
 from dataclasses import dataclass
 from lxml import etree, html as lxml_html
 
-XHTML_NS = "http://www.w3.org/1999/xhtml"
-EPUB_NS = "http://www.idpf.org/2007/ops"
+from .xmlutil import EPUB_NS, XHTML_NS, localname, safe_xml_parser
+
 XML_BUILTINS = frozenset({"amp", "lt", "gt", "quot", "apos"})
 
 BLOCK_TAGS = frozenset({
@@ -79,13 +79,6 @@ BOUNDARY_RE = re.compile(
 )
 
 
-def localname(el: etree._Element) -> str:
-    tag = el.tag
-    if not isinstance(tag, str):
-        return ""
-    return tag.rsplit("}", 1)[-1].lower()
-
-
 def _replace_html_entity(m: re.Match) -> str:
     name = m.group(1)
     if name.lower() in XML_BUILTINS:
@@ -119,7 +112,7 @@ def parse_xhtml(raw: bytes) -> etree._Element:
     text_no_decl = re.sub(r"^\s*<\?xml[^?]*\?>\s*", "", text, flags=re.I)
     text_no_dt = re.sub(r"<!DOCTYPE\s+[^[>]*(?:\[[^\]]*\])?\s*>\s*", "", text_no_decl, count=1, flags=re.I | re.S)
 
-    parser = etree.XMLParser(recover=False, resolve_entities=False, remove_comments=False)
+    parser = safe_xml_parser(recover=False, remove_comments=False)
     try:
         root = etree.fromstring(text_no_dt.encode("utf-8"), parser=parser)
     except etree.XMLSyntaxError:
@@ -258,7 +251,6 @@ def split_sentences(text: str) -> list[tuple[int, int]]:
     for m in BOUNDARY_RE.finditer(text):
         punct = m.group("punct")
         close = m.group("close")
-        ws_start = m.start("ws")
         next_pos = m.end("ws")
         if next_pos >= n:
             continue
@@ -277,21 +269,12 @@ def split_sentences(text: str) -> list[tuple[int, int]]:
             cuts.append(next_pos)
             continue
 
-        # Single period checks (abbreviations, initials, dotted acronyms)
         if punct == ".":
             word = _prev_word(text, m.start("punct"))
             w_low = word.lower().strip(".")
-            # Dotted multi-letter abbreviations like U.S., A.D., Ph.D., e.g., i.e.
+            # Dotted multi-letter abbreviations (U.S., Ph.D., e.g.): only a.m./p.m./B.C./A.D. may end a sentence
             if "." in word and re.fullmatch(r"(?:[A-Za-z]{1,3}\.)+[A-Za-z]{1,3}", word):
-                # e.g., "U.S. Open", "Ph.D. thesis", "e.g. putts" -> don't split unless end-of-sentence
-                if w_low in ("e.g", "i.e", "a.m", "p.m", "u.s", "u.k", "ph.d", "b.c", "a.d", "d.c"):
-                    # Only split after U.S./A.D./B.C./a.m./p.m. if clearly starting a new sentence?
-                    # Conservative: never split on e.g./i.e./U.S./U.K.; split on a.m./p.m./A.D./B.C. only before non-name?
-                    if w_low in ("e.g", "i.e", "u.s", "u.k", "ph.d", "d.c"):
-                        continue
-                    if not (next_ch and next_ch.isupper()):
-                        continue
-                else:
+                if w_low not in ("a.m", "p.m", "b.c", "a.d") or not (next_ch and next_ch.isupper()):
                     continue
             if w_low in ABBREV_NEVER_SPLIT:
                 continue
@@ -347,7 +330,6 @@ class _Run:
     in_small: bool = False
     in_italic: bool = False
     in_bold: bool = False
-    after_sep_inline: bool = False
 
 
 @dataclass
@@ -357,7 +339,7 @@ class Segment:
     spine_href: str
     block_index: int
     paragraph_index: int
-    kind: str  # "heading" | "para" | "caption"
+    kind: str  # "heading" | "para"
     display_text: str
     spoken_text: str
     css_class: str
@@ -452,7 +434,7 @@ def _flatten_block(block_el: etree._Element, is_heading: bool) -> list[_Run]:
             else:
                 if is_heading and el is block_el and prev_sep and lname in SEPARATED_INLINE:
                     # Adjacent <strong>/<span> children in headings represent line breaks
-                    runs.append(_Run(kind="opaque", text=" ", stack=stack, node=None, after_sep_inline=True))
+                    runs.append(_Run(kind="opaque", text=" ", stack=stack, node=None))
                     spoken_acc.append(" ")
                 node_seq += 1
                 c_stack = stack + ((child.tag, tuple(child.attrib.items()), node_seq),)
@@ -506,7 +488,6 @@ def _display_from_slice(slice_items: list[_Run]) -> str:
 
 def _append_runs_to_parent(parent: etree._Element, items: list[_Run], emitted_ids: set[int]):
     """Reconstruct minimal nested inline XML elements inside `parent` without duplicating `id`."""
-    # Track currently open wrapper stack: [(stack_entry, element), ...]
     open_stack: list[tuple[tuple, etree._Element]] = []
 
     def append_text(target: etree._Element, txt: str):
@@ -520,9 +501,7 @@ def _append_runs_to_parent(parent: etree._Element, items: list[_Run], emitted_id
 
     for r in items:
         if r.kind == "opaque" and r.node is None:
-            # Synthetic heading separator only — not a real DOM node
             continue
-        # Match common prefix of open_stack and r.stack
         common = 0
         while common < len(open_stack) and common < len(r.stack) and open_stack[common][0] == r.stack[common]:
             common += 1
@@ -550,7 +529,6 @@ def _slice_runs(runs: list[_Run], char_map: list[tuple[int, int]], start: int, e
     if start >= end:
         return []
     out: list[_Run] = []
-    # Map each run index -> [lo, hi) char range covered inside [start, end)
     first_run, _ = char_map[start]
     last_run, _ = char_map[end - 1]
     run_ranges: dict[int, list[int]] = {}
@@ -582,7 +560,6 @@ def _rebuild_block_dom(
     seg_ids: list[str],
 ):
     """Replace `block_el` children with sentence `<span id="...">` wrappers, preserving all markup."""
-    # Clear existing content of block_el (keep its own tag & attributes)
     block_el.text = None
     for child in list(block_el):
         block_el.remove(child)
@@ -590,9 +567,6 @@ def _rebuild_block_dom(
     span_tag = f"{{{XHTML_NS}}}span" if isinstance(block_el.tag, str) and block_el.tag.startswith(f"{{{XHTML_NS}}}") else "span"
     emitted_ids: set[int] = set()
 
-    # Build a flat list of (run_idx, char_offset_or_None) tokens so nothing before, between,
-    # or after sentence spans (whitespace, page anchors, trailing footnotes) is ever lost.
-    # For each run, know which plain-text indices it maps to.
     run_plain_bounds: dict[int, tuple[int, int]] = {}
     for pos, (ri, _) in enumerate(char_map):
         if ri not in run_plain_bounds:
@@ -600,21 +574,15 @@ def _rebuild_block_dom(
         else:
             run_plain_bounds[ri] = (run_plain_bounds[ri][0], pos + 1)
 
-    # Walk all runs in exact document order, emitting pieces outside spans directly onto block_el
-    # and pieces inside span k inside `<span id=seg_ids[k]>`.
-    # First map each plain-text char index -> span index (or -1 if outside all spans).
     char_to_span = [-1] * len(char_map)
     for si, (a, b) in enumerate(spans):
         for p in range(a, b):
             char_to_span[p] = si
 
-    # Emit sequence of (span_idx_or_neg1, _Run)
     emitted_items: list[tuple[int, _Run]] = []
     last_span_seen = -1
     for ri, r in enumerate(runs):
         if r.kind == "opaque":
-            # Determine if this opaque node sits strictly inside an active sentence span
-            # by checking the next text run that has plain chars.
             next_span = -1
             for rj in range(ri + 1, len(runs)):
                 if rj in run_plain_bounds:
@@ -627,12 +595,10 @@ def _rebuild_block_dom(
             continue
 
         if ri not in run_plain_bounds:
-            # Pure non-plain text run (shouldn't happen for kind="text" with non-empty text)
             emitted_items.append((-1, r))
             continue
 
         p_lo, p_hi = run_plain_bounds[ri]
-        # Group consecutive chars in this run by their char_to_span assignment
         pos = p_lo
         while pos < p_hi:
             si = char_to_span[pos]
@@ -649,7 +615,6 @@ def _rebuild_block_dom(
                 last_span_seen = si
             pos = q
 
-    # Group contiguous emitted_items by span_idx and write into block_el
     i = 0
     while i < len(emitted_items):
         si = emitted_items[i][0]
@@ -803,10 +768,6 @@ def _collect_leaf_blocks_with_anchors(body: etree._Element) -> list[tuple[etree.
     return leaves
 
 
-def _collect_leaf_blocks(body: etree._Element) -> list[etree._Element]:
-    return [el for el, _ in _collect_leaf_blocks_with_anchors(body)]
-
-
 def segment_xhtml(raw: bytes, spine_index: int, spine_href: str) -> tuple[bytes, list[BlockResult]]:
     """Parse one spine XHTML file, wrap sentences with `p{spine:03d}-s{seq:04d}`, and return
     `(tagged_xhtml_bytes, block_results)` in a single deterministic pass.
@@ -835,7 +796,6 @@ def segment_xhtml(raw: bytes, spine_index: int, spine_href: str) -> tuple[bytes,
         if is_pagebreak(el):
             continue
         cls = el.get("class", "").strip()
-        # Record any images inside this leaf block
         imgs = [c for c in el.iter() if localname(c) == "img"]
         for img in imgs:
             alt = img.get("alt") or posixpath.basename(img.get("src", ""))
@@ -844,7 +804,6 @@ def segment_xhtml(raw: bytes, spine_index: int, spine_href: str) -> tuple[bytes,
                 anchor_ids=claim_carry(),
             ))
 
-        # Preliminary heading check using flattened runs (non-heading pass first)
         raw_runs = _flatten_block(el, is_heading=False)
         plain_check = _spoken_from_slice(raw_runs, is_heading=False).replace("*", "").strip()
         # Skip empty blocks and pure typographic scene-break ornaments (e.g. "· · ·", "— — —", "❖")
@@ -863,7 +822,6 @@ def segment_xhtml(raw: bytes, spine_index: int, spine_href: str) -> tuple[bytes,
         )
         runs = _flatten_block(el, is_heading=True) if is_heading else raw_runs
 
-        # Build plain string and char_map (plain_pos -> (run_idx, char_offset_in_run))
         plain_chars: list[str] = []
         char_map: list[tuple[int, int]] = []
         for ri, r in enumerate(runs):
@@ -872,7 +830,6 @@ def segment_xhtml(raw: bytes, spine_index: int, spine_href: str) -> tuple[bytes,
                     plain_chars.append(ch)
                     char_map.append((ri, ci))
             elif r.text:
-                # <br/> or heading inline separator -> space in plain text for splitting
                 plain_chars.append(" ")
                 char_map.append((ri, 0))
         plain = "".join(plain_chars)

@@ -1,11 +1,6 @@
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  _resetBackStackForTests,
-  getCurrentBackLayerId,
-  initBackStack,
-  pushBackLayer,
-} from '../src/lib/backStack.ts';
+import { createBackStack, type BackStack } from '../src/lib/backStack.ts';
 import { LeaveGuardController } from '../src/lib/leaveGuard.ts';
 
 interface HistoryEntry {
@@ -18,11 +13,28 @@ function createFakeBrowser(initialEntries: HistoryEntry[]) {
   let index = entries.length - 1;
   const popListeners: Array<() => void> = [];
   const beforeUnloadListeners: Array<(e: BeforeUnloadEvent) => void> = [];
+  const microtasks: Array<() => void> = [];
+  const timers = new Map<number, () => void>();
+  let nextTimerId = 1;
   let pendingBackSteps = 0;
-  let scheduled = false;
+  let backScheduled = false;
+
+  const scheduleMicrotask = (fn: () => void) => {
+    microtasks.push(fn);
+  };
+
+  const fakeSetTimeout = (fn: () => void, _ms: number): ReturnType<typeof setTimeout> => {
+    const id = nextTimerId++;
+    timers.set(id, fn);
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+
+  const fakeClearTimeout = (id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id as unknown as number);
+  };
 
   const flushBacks = () => {
-    scheduled = false;
+    backScheduled = false;
     while (pendingBackSteps > 0) {
       pendingBackSteps--;
       if (index > 0) {
@@ -57,9 +69,9 @@ function createFakeBrowser(initialEntries: HistoryEntry[]) {
       },
       back() {
         pendingBackSteps++;
-        if (!scheduled) {
-          scheduled = true;
-          queueMicrotask(flushBacks);
+        if (!backScheduled) {
+          backScheduled = true;
+          scheduleMicrotask(flushBacks);
         }
       },
     },
@@ -75,11 +87,15 @@ function createFakeBrowser(initialEntries: HistoryEntry[]) {
     },
   };
 
-  const drain = async () => {
-    for (let i = 0; i < 8; i++) {
-      await Promise.resolve();
-      if (scheduled) flushBacks();
-      await new Promise((r) => setTimeout(r, 0));
+  const drain = () => {
+    let steps = 0;
+    while (microtasks.length > 0 || pendingBackSteps > 0) {
+      if (++steps > 200) throw new Error('LeaveGuard browser queue did not settle');
+      if (microtasks.length > 0) {
+        microtasks.shift()!();
+      } else if (pendingBackSteps > 0) {
+        flushBacks();
+      }
     }
   };
 
@@ -104,6 +120,10 @@ function createFakeBrowser(initialEntries: HistoryEntry[]) {
   return {
     fakeWindow,
     entries,
+    scheduleMicrotask,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    pendingTimerCount: () => timers.size,
     getIndex: () => index,
     getUrl: () => entries[index].url,
     getState: () => entries[index].state,
@@ -114,13 +134,11 @@ function createFakeBrowser(initialEntries: HistoryEntry[]) {
 
 describe('LeaveGuardController', () => {
   const prevWindow = globalThis.window;
-
-  beforeEach(() => {
-    _resetBackStackForTests();
-  });
+  let activeBackStack: BackStack | null = null;
 
   afterEach(() => {
-    _resetBackStackForTests();
+    activeBackStack?.destroy();
+    activeBackStack = null;
     (globalThis as any).window = prevWindow;
   });
 
@@ -129,56 +147,62 @@ describe('LeaveGuardController', () => {
       initialUrls.map((url, i) => ({ url, state: { __vvNav: i + 1 } }))
     );
     (globalThis as any).window = browser.fakeWindow;
-    initBackStack();
+    const backStack = createBackStack();
+    backStack.init();
+    activeBackStack = backStack;
     const guard = new LeaveGuardController({
-      pushBackLayer,
-      getLayerId: getCurrentBackLayerId,
+      pushBackLayer: backStack.pushBackLayer,
+      getLayerId: backStack.getCurrentBackLayerId,
+      scheduleMicrotask: browser.scheduleMicrotask,
+      setTimeout: browser.setTimeout,
+      clearTimeout: browser.clearTimeout,
     });
     let promptOpen = false;
     guard.onPromptChange((open) => {
       promptOpen = open;
     });
-    return { browser, guard, isPromptOpen: () => promptOpen };
+    return { browser, backStack, guard, isPromptOpen: () => promptOpen };
   }
 
   it('allows leaving immediately when clean and attaches no beforeunload or back layer', () => {
-    const { browser, guard, isPromptOpen } = setup();
+    const { browser, backStack, guard, isPromptOpen } = setup();
     let ran = false;
     guard.requestLeave(() => {
       ran = true;
     });
     assert.equal(ran, true);
     assert.equal(isPromptOpen(), false);
-    assert.equal(getCurrentBackLayerId(), 0);
+    assert.equal(backStack.getCurrentBackLayerId(), 0);
     assert.equal(browser.fireBeforeUnload().listenerCount, 0);
   });
 
-  it('arms beforeunload and back sentinel while dirty, and clears both on Save/Discard', async () => {
-    const { browser, guard } = setup();
+  it('arms beforeunload and back sentinel while dirty, and clears both on Save/Discard', () => {
+    const { browser, backStack, guard } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
 
     assert.equal(guard.isDirty(), true);
-    assert.ok(getCurrentBackLayerId() > 0);
+    assert.ok(backStack.getCurrentBackLayerId() > 0);
     const bu = browser.fireBeforeUnload();
     assert.equal(bu.prevented, true);
     assert.equal(bu.returnValue, '');
 
     // Clearing dirty (Save or Discard) pops the sentinel back to the base entry.
     guard.setDirty(id, false);
-    await browser.drain();
+    browser.drain();
 
     assert.equal(guard.isDirty(), false);
-    assert.equal(getCurrentBackLayerId(), 0);
+    assert.equal(backStack.getCurrentBackLayerId(), 0);
     assert.equal(browser.getIndex(), 1);
     assert.equal(browser.fireBeforeUnload().listenerCount, 0);
+    assert.equal(browser.pendingTimerCount(), 0);
   });
 
-  it('guards in-app navigation: Keep editing keeps history and draft intact; Leave runs action in one step', async () => {
-    const { browser, guard, isPromptOpen } = setup();
+  it('guards in-app navigation: Keep editing keeps history and draft intact; Leave runs action in one step', () => {
+    const { browser, backStack, guard, isPromptOpen } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
-    const sentinelId = getCurrentBackLayerId();
+    const sentinelId = backStack.getCurrentBackLayerId();
     const beforeLen = browser.entries.length;
     const beforeIdx = browser.getIndex();
 
@@ -191,12 +215,13 @@ describe('LeaveGuardController', () => {
 
     // Keep editing
     guard.cancelPrompt();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), false);
     assert.equal(navigated, false);
     assert.equal(guard.isDirty(), true);
     assert.equal(browser.getIndex(), beforeIdx);
-    assert.equal(getCurrentBackLayerId(), sentinelId);
+    assert.equal(backStack.getCurrentBackLayerId(), sentinelId);
+    assert.equal(browser.pendingTimerCount(), 0);
 
     // Now try again and Leave
     guard.requestLeave(() => {
@@ -205,80 +230,84 @@ describe('LeaveGuardController', () => {
     assert.equal(isPromptOpen(), true);
     guard.prepareConfirmLeave();
     guard.finishConfirmLeave();
-    await browser.drain();
+    browser.drain();
 
     assert.equal(isPromptOpen(), false);
     assert.equal(navigated, true);
     assert.equal(guard.isDirty(), false);
-    assert.equal(getCurrentBackLayerId(), 0);
+    assert.equal(backStack.getCurrentBackLayerId(), 0);
     assert.equal(browser.getIndex(), 1); // landed cleanly on Entry 2 before action runs
     assert.ok(beforeLen >= 3);
+    assert.equal(browser.pendingTimerCount(), 0);
   });
 
-  it('guards browser Back: Keep editing re-arms sentinel with unchanged history; Leave steps back once', async () => {
-    const { browser, guard, isPromptOpen } = setup();
+  it('guards browser Back: Keep editing re-arms sentinel with unchanged history; Leave steps back once', () => {
+    const { browser, backStack, guard, isPromptOpen } = setup();
     const id = guard.createId('series');
     guard.setDirty(id, true);
     const lenWithSentinel = browser.entries.length;
 
     // Browser Back pops sentinel and opens prompt
     browser.fakeWindow.history.back();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), true);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo/manage');
 
     // Keep editing -> re-arms sentinel, still on manage page, history length unchanged
     guard.cancelPrompt();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), false);
     assert.equal(guard.isDirty(), true);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo/manage');
     assert.equal(browser.entries.length, lenWithSentinel);
-    assert.ok(getCurrentBackLayerId() > 0);
+    assert.ok(backStack.getCurrentBackLayerId() > 0);
+    assert.equal(browser.pendingTimerCount(), 0);
 
     // Browser Back again -> open prompt -> press Browser Back ON prompt (acts as Keep editing)
     browser.fakeWindow.history.back();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), true);
 
     browser.fakeWindow.history.back();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), false);
     assert.equal(guard.isDirty(), true);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo/manage');
-    assert.ok(getCurrentBackLayerId() > 0);
+    assert.ok(backStack.getCurrentBackLayerId() > 0);
 
     // Browser Back a third time -> Leave -> steps back to Entry 1 (/books/foo) in one step
     browser.fakeWindow.history.back();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), true);
 
     guard.prepareConfirmLeave();
     guard.finishConfirmLeave();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), false);
     assert.equal(browser.getIndex(), 0);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo');
-    assert.equal(getCurrentBackLayerId(), 0);
+    assert.equal(backStack.getCurrentBackLayerId(), 0);
+    assert.equal(browser.pendingTimerCount(), 0);
   });
 
-  it('does not prompt when a draft goes clean and dirty again before the sentinel has popped', async () => {
-    const { browser, guard, isPromptOpen } = setup();
+  it('does not prompt when a draft goes clean and dirty again before the sentinel has popped', () => {
+    const { browser, backStack, guard, isPromptOpen } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
     guard.setDirty(id, false);
     guard.setDirty(id, true);
-    await browser.drain();
+    browser.drain();
 
     assert.equal(isPromptOpen(), false);
     assert.equal(guard.isDirty(), true);
-    assert.ok(getCurrentBackLayerId() > 0);
+    assert.ok(backStack.getCurrentBackLayerId() > 0);
     assert.equal(browser.getIndex(), 2);
     assert.equal(browser.fireBeforeUnload().prevented, true);
+    assert.equal(browser.pendingTimerCount(), 0);
   });
 
-  it('closes the prompt when the draft is gone while it is open', async () => {
-    const { browser, guard, isPromptOpen } = setup();
+  it('closes the prompt when the draft is gone while it is open', () => {
+    const { browser, backStack, guard, isPromptOpen } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
     let ran = false;
@@ -288,44 +317,45 @@ describe('LeaveGuardController', () => {
     assert.equal(isPromptOpen(), true);
 
     guard.unregister(id);
-    await browser.drain();
+    browser.drain();
 
     assert.equal(isPromptOpen(), false);
     assert.equal(ran, false);
-    assert.equal(getCurrentBackLayerId(), 0);
+    assert.equal(backStack.getCurrentBackLayerId(), 0);
     assert.equal(browser.getIndex(), 1);
     assert.equal(browser.fireBeforeUnload().listenerCount, 0);
+    assert.equal(browser.pendingTimerCount(), 0);
   });
 
-  it('closes only an open dialog on Back while keeping the dirty page guarded', async () => {
-    const { browser, guard, isPromptOpen } = setup();
+  it('closes only an open dialog on Back while keeping the dirty page guarded', () => {
+    const { browser, backStack, guard, isPromptOpen } = setup();
     const id = guard.createId('audio');
     guard.setDirty(id, true);
 
     let dialogOpen = true;
-    const releaseDialog = pushBackLayer(() => {
+    const releaseDialog = backStack.pushBackLayer(() => {
       dialogOpen = false;
     });
 
     // First Back closes ONLY the dialog
     browser.fakeWindow.history.back();
-    await browser.drain();
+    browser.drain();
     assert.equal(dialogOpen, false);
     assert.equal(isPromptOpen(), false);
     assert.equal(guard.isDirty(), true);
-    assert.ok(getCurrentBackLayerId() > 0);
+    assert.ok(backStack.getCurrentBackLayerId() > 0);
     releaseDialog();
 
     // Second Back triggers leave guard
     browser.fakeWindow.history.back();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), true);
   });
 
-  it('unwinds a stacked AudioChapters choosing layer cleanly when leaving on browser Back', async () => {
-    const { browser, guard, isPromptOpen } = setup();
+  it('unwinds a stacked AudioChapters choosing layer cleanly when leaving on browser Back', () => {
+    const { browser, backStack, guard, isPromptOpen } = setup();
     let choosing = true;
-    let releaseChoosing: (() => void) | null = pushBackLayer(() => {
+    let releaseChoosing: (() => void) | null = backStack.pushBackLayer(() => {
       choosing = false;
     });
 
@@ -338,28 +368,29 @@ describe('LeaveGuardController', () => {
 
     // Back pops leave sentinel -> opens prompt
     browser.fakeWindow.history.back();
-    await browser.drain();
+    browser.drain();
     assert.equal(isPromptOpen(), true);
     assert.equal(choosing, true);
 
     // Confirm Leave -> discards choosing (orphans L_choose), skips it, lands on /books/foo
     guard.prepareConfirmLeave();
     guard.finishConfirmLeave();
-    await browser.drain();
+    browser.drain();
 
     assert.equal(choosing, false);
     assert.equal(browser.getIndex(), 0);
     assert.equal(browser.getUrl(), 'http://app/#/books/foo');
-    assert.equal(getCurrentBackLayerId(), 0);
+    assert.equal(backStack.getCurrentBackLayerId(), 0);
+    assert.equal(browser.pendingTimerCount(), 0);
   });
 
-  it('handles ManageSheet handoff to Leave prompt without self-closing', async () => {
-    const { browser, guard, isPromptOpen } = setup();
+  it('handles ManageSheet handoff to Leave prompt without self-closing', () => {
+    const { browser, backStack, guard, isPromptOpen } = setup();
     const id = guard.createId('book');
     guard.setDirty(id, true);
 
     // ManageSheet opens on top of dirty page
-    const releaseManage = pushBackLayer(() => {});
+    const releaseManage = backStack.pushBackLayer(() => {});
 
     // ManageSheet clicks Choose books -> closes sheet AND calls requestLeave in same tick
     let wentToShelf = false;
@@ -368,7 +399,7 @@ describe('LeaveGuardController', () => {
     });
     // Sheet releases its back layer AFTER requestLeave pushed L_confirm
     releaseManage();
-    await browser.drain();
+    browser.drain();
 
     assert.equal(isPromptOpen(), true);
     assert.equal(wentToShelf, false);
@@ -376,15 +407,16 @@ describe('LeaveGuardController', () => {
     // Confirm Leave -> skips orphaned ManageSheet + sentinel, lands on base entry and runs action
     guard.prepareConfirmLeave();
     guard.finishConfirmLeave();
-    await browser.drain();
+    browser.drain();
 
     assert.equal(wentToShelf, true);
     assert.equal(browser.getIndex(), 1);
-    assert.equal(getCurrentBackLayerId(), 0);
+    assert.equal(backStack.getCurrentBackLayerId(), 0);
+    assert.equal(browser.pendingTimerCount(), 0);
   });
 
-  it('keeps guard armed when one of two drafts clears or a Save fails, and clears on delete exit', async () => {
-    const { browser, guard, isPromptOpen } = setup();
+  it('keeps guard armed when one of two drafts clears or a Save fails, and clears on delete exit', () => {
+    const { browser, backStack, guard, isPromptOpen } = setup();
     const audioId = guard.createId('audio');
     const chaptersId = guard.createId('chapters');
 
@@ -394,9 +426,9 @@ describe('LeaveGuardController', () => {
 
     // Clearing chapters keeps audio dirty -> guard stays armed
     guard.setDirty(chaptersId, false);
-    await browser.drain();
+    browser.drain();
     assert.equal(guard.isDirty(), true);
-    assert.ok(getCurrentBackLayerId() > 0);
+    assert.ok(backStack.getCurrentBackLayerId() > 0);
     assert.equal(browser.fireBeforeUnload().prevented, true);
 
     // Failed save leaves audioId dirty -> still prompts
@@ -406,15 +438,16 @@ describe('LeaveGuardController', () => {
     });
     assert.equal(isPromptOpen(), true);
     guard.cancelPrompt();
-    await browser.drain();
+    browser.drain();
     assert.equal(left, false);
     assert.equal(guard.isDirty(), true);
 
     // Programmatic exit after successful delete clears everything cleanly without prompt
     guard.clearAllForProgrammaticExit();
-    await browser.drain();
+    browser.drain();
     assert.equal(guard.isDirty(), false);
-    assert.equal(getCurrentBackLayerId(), 0);
+    assert.equal(backStack.getCurrentBackLayerId(), 0);
     assert.equal(browser.fireBeforeUnload().listenerCount, 0);
+    assert.equal(browser.pendingTimerCount(), 0);
   });
 });

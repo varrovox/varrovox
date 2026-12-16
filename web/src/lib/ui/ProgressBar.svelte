@@ -1,17 +1,13 @@
 <script lang="ts">
   interface Props {
-    /** Progress percentage from 0 to 100. */
     value: number;
-    /** Required accessible label describing what position is shown. */
     label: string;
-    variant?: 'bar' | 'hairline';
-    /** 'narrator' (amber, default) for reading/listening position only; 'neutral' for storage, uploads, downloads, and jobs. */
+    /** 'narrator' (amber) for reading/listening position only; 'neutral' for storage, uploads, downloads, and jobs. */
     tone?: 'narrator' | 'neutral';
-    /** When true, omits aria-valuenow and shows a calm indeterminate indicator. */
     indeterminate?: boolean;
   }
 
-  let { value, label, variant = 'bar', tone = 'narrator', indeterminate = false }: Props = $props();
+  let { value, label, tone = 'narrator', indeterminate = false }: Props = $props();
 
   let clamped = $derived(Math.max(0, Math.min(100, Math.round(Number.isFinite(value) ? value : 0))));
 </script>
@@ -19,7 +15,6 @@
 <div
   class={[
     'vv-progress',
-    `vv-progress-${variant}`,
     `vv-progress-${tone}`,
     { 'vv-progress-indeterminate': indeterminate },
   ]}
@@ -35,36 +30,25 @@
 <style>
   .vv-progress {
     width: 100%;
-    overflow: hidden;
-  }
-
-  .vv-progress-bar {
     height: var(--bar-height);
     border-radius: var(--radius-sm);
     background: var(--color-narrator-track);
+    overflow: hidden;
   }
 
-  .vv-progress-bar.vv-progress-neutral {
+  .vv-progress-neutral {
     background: var(--color-line);
-  }
-
-  .vv-progress-hairline {
-    height: var(--border-indicator);
-    background: transparent;
   }
 
   .vv-progress-fill {
     height: 100%;
+    border-radius: var(--radius-sm);
     background: var(--color-narrator);
     transition: width var(--duration-ui) var(--ease-out);
   }
 
   .vv-progress-neutral .vv-progress-fill {
     background: var(--color-ink);
-  }
-
-  .vv-progress-bar .vv-progress-fill {
-    border-radius: var(--radius-sm);
   }
 
   .vv-progress-indeterminate .vv-progress-fill {

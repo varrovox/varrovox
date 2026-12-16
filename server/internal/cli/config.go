@@ -9,7 +9,11 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 )
+
+const defaultProfileName = "default"
 
 type Profile struct {
 	URL            string `toml:"url" json:"url"`
@@ -66,34 +70,8 @@ func SaveConfigFile(path string, cfg ConfigFile) error {
 	if err := enc.Encode(cfg); err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".config-*.toml")
-	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		cleanup()
-		return fmt.Errorf("replace config %s: %w", path, err)
+	if err := fsutil.AtomicWriteFileMode(path, buf.Bytes(), 0o600, true); err != nil {
+		return fmt.Errorf("write config %s: %w", path, err)
 	}
 	return nil
 }
@@ -158,7 +136,7 @@ func ResolveConfig(configPath string, opts GlobalOpts, getenv func(string) strin
 		profileName = strings.TrimSpace(cf.DefaultProfile)
 	}
 	if profileName == "" {
-		profileName = "default"
+		profileName = defaultProfileName
 	}
 
 	prof := cf.Profiles[profileName]

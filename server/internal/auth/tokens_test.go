@@ -11,6 +11,7 @@ import (
 
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 func TestAuthenticator_BearerTokensAndCFServiceTokenGuard(t *testing.T) {
@@ -20,7 +21,7 @@ func TestAuthenticator_BearerTokensAndCFServiceTokenGuard(t *testing.T) {
 	}
 	defer database.Close()
 
-	if _, err := database.EnsureUser(DefaultUserID, "Local Admin", "admin", nil, true); err != nil {
+	if _, err := database.EnsureUser(model.DefaultUserID, "Local Admin", "admin", nil, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.EnsureUser("dad@family.test", "Dad", "admin", nil, false); err != nil {
@@ -30,7 +31,7 @@ func TestAuthenticator_BearerTokensAndCFServiceTokenGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, defaultRaw, err := database.CreateAPIToken(DefaultUserID, "Local CLI", "write", "")
+	_, defaultRaw, err := database.CreateAPIToken(model.DefaultUserID, "Local CLI", "write", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +49,7 @@ func TestAuthenticator_BearerTokensAndCFServiceTokenGuard(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/books", nil)
 	req.Header.Set("Authorization", "Bearer "+defaultRaw)
 	u, err := noneAuth.Authenticate(req)
-	if err != nil || !u.IsAdmin || u.ID != DefaultUserID || u.TokenScope != "write" {
+	if err != nil || !u.IsAdmin || u.ID != model.DefaultUserID || u.TokenScope != "write" {
 		t.Fatalf("none mode valid bearer failed: u=%+v err=%v", u, err)
 	}
 	for _, badHdr := range []string{"Bearer", "Bearer invalid", "Basic abc", "Bearer a b"} {

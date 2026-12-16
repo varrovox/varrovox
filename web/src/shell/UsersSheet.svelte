@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { api, fmtRelativeTimeInline, type UserRow } from '../lib/api';
+  import { api, type UserRow } from '../lib/api';
+  import { fmtRelativeTimeInline } from '../lib/format';
   import { formatPersonActivity, formatPersonMeta } from '../lib/personForm';
   import {
     Button,
@@ -38,6 +39,7 @@
   let removeConfirmOpen = $state(false);
   let removeFocusIdx = 0;
 
+  let dialogRef = $state<Dialog | null>(null);
   let sheetScopeEl = $state<HTMLDivElement | null>(null);
   let loadSeq = 0;
   let wasOpen = false;
@@ -46,14 +48,6 @@
     if (mode === 'cloudflare') return 'Sign-in via Cloudflare Access';
     if (mode === 'proxy') return 'Sign-in via proxy';
     return 'Local mode · no sign-in';
-  }
-
-  function personMeta(u: UserRow): string {
-    return formatPersonMeta(u);
-  }
-
-  function lastSeenText(u: UserRow): string {
-    return formatPersonActivity(u, fmtRelativeTimeInline);
   }
 
   async function load(silent = false) {
@@ -72,8 +66,7 @@
       loadError = '';
       if (retryingFromError) {
         await tick();
-        const heading = sheetScopeEl?.querySelector<HTMLElement>('dialog[open] .vv-dialog-title');
-        heading?.focus({ preventScroll: true });
+        dialogRef?.focusTitle();
       }
     } catch (e: unknown) {
       if (seq === loadSeq) {
@@ -144,14 +137,16 @@
 
 <div class="usr-sheet-scope" bind:this={sheetScopeEl}>
   <Dialog
+    bind:this={dialogRef}
     bind:open
     title="Family and users"
     subtitle={hasLoadedOnce ? authLabel(authMode) : undefined}
     placement="end"
+    width="wide"
   >
     {#if loading && !hasLoadedOnce && !loadError}
       <div class="usr-loading" role="status" aria-busy="true">
-        <span class="usr-sr-only">Loading people</span>
+        <span class="sr-only">Loading people</span>
         <div class="usr-sk-row">
           <Skeleton width="title" />
           <Skeleton width="short" size="sm" />
@@ -203,8 +198,8 @@
                 {#if u.display_name && u.display_name !== u.id}
                   <p class="usr-id">{u.id}</p>
                 {/if}
-                <p class="usr-meta">{personMeta(u)}</p>
-                <p class="usr-seen usr-tabular">{lastSeenText(u)}</p>
+                <p class="usr-meta">{formatPersonMeta(u)}</p>
+                <p class="usr-seen usr-tabular">{formatPersonActivity(u, fmtRelativeTimeInline)}</p>
                 <div class="usr-actions">
                   <Button
                     variant="ghost"
@@ -263,23 +258,10 @@
 <style>
   .usr-sheet-scope {
     display: contents;
-    --dialog-side-w: var(--dialog-side-w-wide);
   }
 
   .usr-focus-slot {
     display: contents;
-  }
-
-  .usr-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .usr-loading {

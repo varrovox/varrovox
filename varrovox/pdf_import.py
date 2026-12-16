@@ -16,37 +16,32 @@ import html
 import io
 import logging
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 
-from .convert import (
+from .epub_build import (
     ChapterContent,
     ConversionResult,
     ConvertedBook,
     DRMProtectedError,
-    _clean_title,
-    _clean_xml_text,
-    _title_from_filename,
     build_epub3,
+    dehyphenate_join,
 )
+from .phonemes import LIGATURES
 from .roman import roman_to_int
+from .xmlutil import (
+    clean_title,
+    clean_xml_text,
+    title_from_filename,
+)
 
 # Safety cap preventing multi-thousand-page PDFs from wedging the single-threaded worker
 MAX_PDF_PAGES = 2000
 
-# Common typographic ligatures that trip up phonemizers / pronunciation scans
-_LIGATURES = str.maketrans({
-    "\ufb00": "ff",
-    "\ufb01": "fi",
-    "\ufb02": "fl",
-    "\ufb03": "ffi",
-    "\ufb04": "ffl",
-    "\ufb05": "st",
-    "\ufb06": "st",
-    "\u00a0": " ",
-})
+_LIGATURES = str.maketrans({**LIGATURES, "\u00a0": " "})
 
 _ARABIC_PAGE_NUM_RE = re.compile(
     r"^\s*(?:[-–—•·|]\s*)?(?:p(?:g|age)?\.?\s*)?\d{1,5}(?:\s*(?:of|/)\s*\d{1,5})?(?:\s*[-–—•·|])?\s*$",
@@ -65,12 +60,6 @@ _SECTION_HEADING_RE = re.compile(
     r"|^\s*(?:[IVXLCDM]{1,5}\.\s+[A-Z]|(?:prologue|epilogue|preface|introduction|abstract|summary|background|argument|discussion|conclusion|references|bibliography|table of contents|statement of)\b)",
     re.I,
 )
-_KEEP_HYPHEN_PREFIXES = frozenset({
-    "self", "well", "co", "non", "pre", "post", "re", "ex", "anti", "multi",
-    "semi", "sub", "mid", "cross", "half", "all", "vice", "inter", "intra",
-    "over", "under", "counter", "pseudo", "quasi", "ultra", "super", "neo",
-    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-})
 _TERMINAL_PUNCT = (".", "!", "?", ":", "”", '"', "’", ")", "]", "…")
 _TOC_DOT_LEADER_RE = re.compile(r"\.{4,}\s*\d+\s*$")
 
@@ -123,7 +112,7 @@ def _is_page_number_line(text: str) -> bool:
 
 
 def _normalize_line_text(raw: str) -> str:
-    s = _clean_xml_text(raw).translate(_LIGATURES)
+    s = clean_xml_text(raw).translate(_LIGATURES)
     s = re.sub(r"[ \t\r\f\v]+", " ", s).strip()
     return s
 
@@ -140,14 +129,14 @@ def _decode_pdf_meta_val(val) -> str:
         if val.startswith((b"\xfe\xff", b"\xff\xfe")):
             try:
                 return val.decode("utf-16").strip()
-            except Exception:
+            except UnicodeDecodeError:
                 pass
-        for enc in ("utf-8", "cp1252", "latin-1"):
+        for enc in ("utf-8", "cp1252"):
             try:
                 return val.decode(enc).strip()
-            except Exception:
+            except UnicodeDecodeError:
                 continue
-        return val.decode("utf-8", errors="replace").strip()
+        return val.decode("latin-1").strip()
     return str(val).strip()
 
 
@@ -184,21 +173,25 @@ def _render_pdf_cover(src_path: Path, max_width: int = 600, max_height: int = 12
             if bitmap is not None:
                 try:
                     bitmap.close()
-                except Exception:
+                except (OSError, RuntimeError):
                     pass
             if page is not None:
                 try:
                     page.close()
-                except Exception:
+                except (OSError, RuntimeError):
                     pass
             pdf.close()
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        print(f"warning: PDF cover render failed for {src_path.name}: {exc}", file=sys.stderr)
         return None
 
 
-def _extract_metadata_and_outlines(src_path: Path) -> tuple[dict, list[tuple[int, str, int]], int]:
-    """Read PDF info metadata, page count, and top-level outlines -> [(level, title, page_num_1based)]."""
+def _extract_pdf_document(src_path: Path) -> tuple[dict, list[tuple[int, str, int]], list[_PdfPageData]]:
+    """Single-pass extraction of PDF info metadata, layout pages, and top-level outlines."""
+    from pdfminer.converter import PDFPageAggregator
+    from pdfminer.layout import LAParams
     from pdfminer.pdfdocument import PDFDocument, PDFEncryptionError, PDFNoOutlines, PDFPasswordIncorrect
+    from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
     from pdfminer.pdfpage import PDFPage
     from pdfminer.pdfparser import PDFParser
     from pdfminer.pdftypes import PDFObjRef, resolve1
@@ -207,6 +200,8 @@ def _extract_metadata_and_outlines(src_path: Path) -> tuple[dict, list[tuple[int
     logging.getLogger("pdfminer").setLevel(logging.ERROR)
     meta = {"title": "", "author": "", "description": "", "year": 0}
     outlines: list[tuple[int, str, int]] = []
+    pages: list[_PdfPageData] = []
+    laparams = LAParams(line_margin=0.4, char_margin=2.0, word_margin=0.1, boxes_flow=0.5)
 
     with src_path.open("rb") as f:
         parser = PDFParser(f)
@@ -233,34 +228,54 @@ def _extract_metadata_and_outlines(src_path: Path) -> tuple[dict, list[tuple[int
                 if m_yr:
                     meta["year"] = int(m_yr.group(1))
 
+        rsrcmgr = PDFResourceManager(caching=True)
+        device = PDFPageAggregator(rsrcmgr, laparams=laparams)
+        interpreter = PDFPageInterpreter(rsrcmgr, device)
         page_id_to_num: dict[int, int] = {}
-        page_count = 0
+
         for idx, page in enumerate(PDFPage.create_pages(doc), 1):
-            page_count = idx
-            if page_count > MAX_PDF_PAGES:
+            if idx > MAX_PDF_PAGES:
                 raise ValueError(
                     f"{src_path.name} exceeds the {MAX_PDF_PAGES}-page PDF import limit."
                 )
             if hasattr(page, "pageid") and page.pageid is not None:
                 page_id_to_num[page.pageid] = idx
+            interpreter.process_page(page)
+            lt_page = device.get_result()
+            w = float(lt_page.width) or 612.0
+            h = float(lt_page.height) or 792.0
+            lines: list[_PdfLine] = []
+            img_areas: list[float] = []
+            _collect_page_items(lt_page, idx, h, lines, img_areas)
+            page_area = max(1.0, w * h)
+            img_ratio = min(1.0, sum(img_areas) / page_area)
+            words = sum(len(ln.text.split()) for ln in lines)
+            pages.append(_PdfPageData(
+                page_num=idx,
+                width=w,
+                height=h,
+                lines=lines,
+                image_area_ratio=img_ratio,
+                raw_word_count=words,
+            ))
 
         try:
             for level, title, dest, action, _se in doc.get_outlines():
-                clean_t = _clean_title(_decode_pdf_meta_val(title), fallback="")
+                clean_t = clean_title(_decode_pdf_meta_val(title), fallback="")
                 if not clean_t:
                     continue
                 page_num = _resolve_outline_page(doc, dest, action, page_id_to_num, resolve1, PDFObjRef, PSLiteral)
                 if page_num > 0:
                     outlines.append((int(level), clean_t, page_num))
-        except PDFNoOutlines:
-            pass
-        except Exception:
+        except (PDFNoOutlines, TypeError, ValueError, KeyError, IndexError):
             pass
 
-    return meta, outlines, page_count
+    return meta, outlines, pages
 
 
 def _resolve_outline_page(doc, dest, action, page_id_to_num: dict[int, int], resolve1, PDFObjRef, PSLiteral) -> int:
+    from pdfminer.psexceptions import PSException
+
     try:
         target = dest
         if target is None and action is not None:
@@ -281,7 +296,7 @@ def _resolve_outline_page(doc, dest, action, page_id_to_num: dict[int, int], res
                     return page_id_to_num[first.objid]
             elif isinstance(first, int) and first >= 0:
                 return first + 1
-    except Exception:
+    except (PSException, KeyError, IndexError, TypeError, ValueError, AttributeError):
         pass
     return 0
 
@@ -342,26 +357,6 @@ def _collect_page_items(container, page_num: int, page_h: float, lines_out: list
                 img_areas.append(max(0.0, float((elem.x1 - elem.x0) * (elem.y1 - elem.y0))))
         elif isinstance(elem, LTContainer):
             _collect_page_items(elem, page_num, page_h, lines_out, img_areas)
-
-
-def _extract_pages_layout(src_path: Path) -> list[_PdfPageData]:
-    from pdfminer.high_level import extract_pages
-    from pdfminer.layout import LAParams
-
-    logging.getLogger("pdfminer").setLevel(logging.ERROR)
-    laparams = LAParams(line_margin=0.4, char_margin=2.0, word_margin=0.1, boxes_flow=0.5)
-    pages: list[_PdfPageData] = []
-    for idx, lt_page in enumerate(extract_pages(str(src_path), laparams=laparams, maxpages=MAX_PDF_PAGES), 1):
-        w = float(lt_page.width) or 612.0
-        h = float(lt_page.height) or 792.0
-        lines: list[_PdfLine] = []
-        img_areas: list[float] = []
-        _collect_page_items(lt_page, idx, h, lines, img_areas)
-        page_area = max(1.0, w * h)
-        img_ratio = min(1.0, sum(img_areas) / page_area)
-        words = sum(len(ln.text.split()) for ln in lines)
-        pages.append(_PdfPageData(page_num=idx, width=w, height=h, lines=lines, image_area_ratio=img_ratio, raw_word_count=words))
-    return pages
 
 
 def _strip_running_headers_footers_and_margin_nums(pages: list[_PdfPageData]) -> None:
@@ -540,22 +535,6 @@ def _order_page_lines_with_columns(pg: _PdfPageData, body_size: float) -> list[t
     return ordered
 
 
-def _dehyphenate_join(prev_text: str, next_text: str) -> str:
-    prev_text = prev_text.rstrip()
-    next_text = next_text.lstrip()
-    if not prev_text:
-        return next_text
-    if not next_text:
-        return prev_text
-    if prev_text.endswith("\u00ad"):
-        return prev_text[:-1] + next_text
-    if prev_text.endswith("-") and not prev_text.endswith(("--", " -")) and next_text[0].islower():
-        m = re.search(r"([A-Za-z]+)-$", prev_text)
-        if m and m.group(1).lower() not in _KEEP_HYPHEN_PREFIXES:
-            return prev_text[:-1] + next_text
-    return prev_text + " " + next_text
-
-
 def _estimate_body_font_size(pages: list[_PdfPageData]) -> float:
     weights: Counter[float] = Counter()
     for pg in pages:
@@ -597,11 +576,8 @@ def _reconstruct_blocks(pages: list[_PdfPageData], body_size: float) -> tuple[li
                 in_footnotes = True
                 fn_lines.append(ln)
             else:
-                if in_footnotes and ln.top > pg.height * 0.70 and is_small:
-                    fn_lines.append(ln)
-                else:
-                    in_footnotes = False
-                    body_entries.append((ln, cl, cr))
+                in_footnotes = False
+                body_entries.append((ln, cl, cr))
 
         if fn_lines:
             cur_fn = ""
@@ -610,7 +586,7 @@ def _reconstruct_blocks(pages: list[_PdfPageData], body_size: float) -> tuple[li
                     footnotes.append(_Block(kind="footnote", text=cur_fn.strip(), page_num=pg.page_num))
                     cur_fn = fl.text
                 else:
-                    cur_fn = _dehyphenate_join(cur_fn, fl.text)
+                    cur_fn = dehyphenate_join(cur_fn, fl.text)
             if cur_fn.strip():
                 footnotes.append(_Block(kind="footnote", text=cur_fn.strip(), page_num=pg.page_num))
 
@@ -661,7 +637,7 @@ def _reconstruct_blocks(pages: list[_PdfPageData], body_size: float) -> tuple[li
                     and 0.0 <= vgap <= max(ln.font_size * 0.9, para_gap_thresh)
                     and len(blocks[-1].text) + len(txt) <= 180
                 ):
-                    blocks[-1].text = _dehyphenate_join(blocks[-1].text, txt)
+                    blocks[-1].text = dehyphenate_join(blocks[-1].text, txt)
                     if h_kind == "h1":
                         blocks[-1].kind = "h1"
                 else:
@@ -710,7 +686,7 @@ def _reconstruct_blocks(pages: list[_PdfPageData], body_size: float) -> tuple[li
                         can_merge = True
 
             if can_merge:
-                blocks[-1].text = _dehyphenate_join(blocks[-1].text, txt)
+                blocks[-1].text = dehyphenate_join(blocks[-1].text, txt)
             else:
                 blocks.append(_Block(kind=kind, text=txt, page_num=pg.page_num, is_italic=ln.is_italic))
             prev_entry = (ln, col_left, col_right)
@@ -729,7 +705,7 @@ def _blocks_to_html(blocks: list[_Block], page_footnotes: list[_Block] | None = 
             in_ul = False
 
     for blk in blocks:
-        esc = html.escape(_clean_xml_text(blk.text), quote=False)
+        esc = html.escape(clean_xml_text(blk.text), quote=False)
         if blk.kind == "h1":
             close_ul()
             out.append(f"<h1>{esc}</h1>")
@@ -741,7 +717,7 @@ def _blocks_to_html(blocks: list[_Block], page_footnotes: list[_Block] | None = 
                 out.append("<ul>")
                 in_ul = True
             cleaned_li = re.sub(r"^[•▪◦‣–—*-]\s+", "", blk.text)
-            out.append(f"<li>{html.escape(_clean_xml_text(cleaned_li), quote=False)}</li>")
+            out.append(f"<li>{html.escape(clean_xml_text(cleaned_li), quote=False)}</li>")
         elif blk.kind == "blockquote":
             close_ul()
             out.append(f"<blockquote><p>{esc}</p></blockquote>")
@@ -754,7 +730,7 @@ def _blocks_to_html(blocks: list[_Block], page_footnotes: list[_Block] | None = 
     close_ul()
 
     if page_footnotes:
-        fn_items = "\n".join(f"  <p>{html.escape(_clean_xml_text(f.text), quote=False)}</p>" for f in page_footnotes)
+        fn_items = "\n".join(f"  <p>{html.escape(clean_xml_text(f.text), quote=False)}</p>" for f in page_footnotes)
         out.append(f'<aside class="footnote">\n{fn_items}\n</aside>')
     return "\n".join(out)
 
@@ -783,7 +759,16 @@ def _split_pdf_into_chapters(
                 picked.append(fn)
         return picked
 
-    # 1. Prefer top-level PDF outlines/bookmarks when >= 2 distinct start pages exist
+    def build_chapters(groups: list[tuple[str, list[_Block], int]]) -> list[ChapterContent]:
+        last_idx = len(groups) - 1
+        return [
+            ChapterContent(
+                title=t,
+                body_html=_blocks_to_html(blks, take_footnotes_up_to(p_hi, include_all_remaining=(i == last_idx))),
+            )
+            for i, (t, blks, p_hi) in enumerate(groups)
+        ]
+
     top_level = min((lvl for lvl, _, _ in outlines), default=1)
     top_outlines = [(t, p) for lvl, t, p in outlines if lvl == top_level and 1 <= p <= total_pages]
     dedup_outlines: list[tuple[str, int]] = []
@@ -806,15 +791,8 @@ def _split_pdf_into_chapters(
             if ch_blocks:
                 raw_groups.append((ch_title, ch_blocks, p_end))
         if raw_groups:
-            return [
-                ChapterContent(
-                    title=t,
-                    body_html=_blocks_to_html(blks, take_footnotes_up_to(p_hi, include_all_remaining=(i == len(raw_groups) - 1))),
-                )
-                for i, (t, blks, p_hi) in enumerate(raw_groups)
-            ]
+            return build_chapters(raw_groups)
 
-    # 2. Split on detected h1 headings (or h2 if >= 2 and no h1s)
     h1_indices = [i for i, b in enumerate(blocks) if b.kind == "h1"]
     split_indices = h1_indices if len(h1_indices) >= 2 else [i for i, b in enumerate(blocks) if b.kind in ("h1", "h2")]
     if len(split_indices) >= 2:
@@ -829,26 +807,20 @@ def _split_pdf_into_chapters(
                 raw_groups.append((cur_title, cur_blocks, cur_blocks[-1].page_num))
                 cur_blocks = []
                 cur_words = 0
-                cur_title = _clean_title(blk.text, fallback=f"Section {len(raw_groups) + 1}")
+                cur_title = clean_title(blk.text, fallback=f"Section {len(raw_groups) + 1}")
             elif idx in split_set and not cur_blocks:
-                cur_title = _clean_title(blk.text, fallback=cur_title)
+                cur_title = clean_title(blk.text, fallback=cur_title)
             cur_blocks.append(blk)
             cur_words += len(blk.text.split())
         if cur_blocks:
             raw_groups.append((cur_title, cur_blocks, cur_blocks[-1].page_num))
         if len(raw_groups) >= 2:
-            return [
-                ChapterContent(
-                    title=t,
-                    body_html=_blocks_to_html(blks, take_footnotes_up_to(p_hi, include_all_remaining=(i == len(raw_groups) - 1))),
-                )
-                for i, (t, blks, p_hi) in enumerate(raw_groups)
-            ]
+            return build_chapters(raw_groups)
 
-    # 3. Balanced chunking for long unheaded PDFs so rendering/playback stay snappy
+    # Balanced chunking for long unheaded PDFs so rendering/playback stay snappy
     total_words = sum(len(b.text.split()) for b in blocks)
     if total_words <= 3500:
-        return [ChapterContent(title=fallback_title, body_html=_blocks_to_html(blocks, take_footnotes_up_to(total_pages, True)))]
+        return build_chapters([(fallback_title, blocks, total_pages)])
 
     target_words = 2500
     raw_groups = []
@@ -867,13 +839,7 @@ def _split_pdf_into_chapters(
         p_lo, p_hi = cur_blocks[0].page_num, cur_blocks[-1].page_num
         label = f"Part {len(raw_groups) + 1} (Pages {p_lo}–{p_hi})" if p_hi > p_lo else f"Part {len(raw_groups) + 1} (Page {p_lo})"
         raw_groups.append((label, cur_blocks, p_hi))
-    return [
-        ChapterContent(
-            title=t,
-            body_html=_blocks_to_html(blks, take_footnotes_up_to(p_hi, include_all_remaining=(i == len(raw_groups) - 1))),
-        )
-        for i, (t, blks, p_hi) in enumerate(raw_groups)
-    ]
+    return build_chapters(raw_groups)
 
 
 def convert_pdf_to_epub(src_path: Path, out_epub: Path, source_format: str = "pdf") -> ConversionResult:
@@ -881,8 +847,7 @@ def convert_pdf_to_epub(src_path: Path, out_epub: Path, source_format: str = "pd
     src_path = Path(src_path)
     out_epub = Path(out_epub)
 
-    meta, outlines, _page_count = _extract_metadata_and_outlines(src_path)
-    pages = _extract_pages_layout(src_path)
+    meta, outlines, pages = _extract_pdf_document(src_path)
     total_pages = len(pages)
     if total_pages == 0:
         raise ValueError(f"{src_path.name} has no pages.")
@@ -907,12 +872,12 @@ def convert_pdf_to_epub(src_path: Path, out_epub: Path, source_format: str = "pd
             "It may be scanned or contain only headers/images."
         )
 
-    fallback_title = _title_from_filename(src_path)
-    title = _clean_title(meta.get("title") or "", fallback="")
+    fallback_title = title_from_filename(src_path)
+    title = clean_title(meta.get("title") or "", fallback="")
     looks_like_filename = bool(title) and title.lower() in {src_path.stem.lower(), src_path.name.lower(), fallback_title.lower()}
     if not title or looks_like_filename or re.match(r"^(?:microsoft word|untitled|document\d*|slide\s*\d+|.*\.docx?)$", title, re.I):
         first_h = next((b.text for b in blocks[:5] if b.kind == "h1" and 4 <= len(b.text) <= 140), "")
-        title = _clean_title(first_h, fallback=title or fallback_title)
+        title = clean_title(first_h, fallback=title or fallback_title)
 
     chapters = _split_pdf_into_chapters(blocks, footnotes, outlines, total_pages, title)
     cover = _render_pdf_cover(src_path)
@@ -937,7 +902,6 @@ def convert_pdf_to_epub(src_path: Path, out_epub: Path, source_format: str = "pd
         year=int(meta.get("year") or 0),
         cover=cover,
         chapters=chapters,
-        warnings=warnings,
     )
     build_epub3(book, out_epub)
     return ConversionResult(epub_path=out_epub, source_format=source_format, warnings=warnings)

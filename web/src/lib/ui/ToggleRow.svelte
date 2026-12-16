@@ -1,6 +1,5 @@
 <script lang="ts">
   interface Props {
-    /** Required accessible switch label. */
     label: string;
     hint?: string;
     checked?: boolean;

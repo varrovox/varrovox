@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import json
+import shutil
 import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
 import soundfile as sf
@@ -53,6 +53,10 @@ def _ffprobe_json(path: Path) -> dict:
 
 
 class TestM4BProvenanceAndDirectPublish(unittest.TestCase):
+    def setUp(self):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not available")
+
     def test_package_preserves_itunes_tags_cover_art_permissions_and_stamps_freeform_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -83,15 +87,14 @@ class TestM4BProvenanceAndDirectPublish(unittest.TestCase):
 
             publish_dest = root / "plex-audiobooks" / "J.R.R. Tolkien" / "The Hobbit (1937)" / "The Hobbit.m4b"
 
-            with mock.patch.object(book_mod, "BOOKS", books_dir):
-                book = book_mod.Book.load(str(bdir))
-                artifacts = package_mod.package(
-                    book,
-                    m4b=True,
-                    mp3=False,
-                    readaloud=False,
-                    m4b_out_path=publish_dest,
-                )
+            book = book_mod.Book.load(bdir)
+            artifacts = package_mod.package(
+                book,
+                m4b=True,
+                mp3=False,
+                readaloud=False,
+                m4b_out_path=publish_dest,
+            )
 
             self.assertEqual(Path(artifacts["m4b"]), publish_dest)
             self.assertTrue(publish_dest.exists())
@@ -145,9 +148,8 @@ class TestM4BProvenanceAndDirectPublish(unittest.TestCase):
                 'audio_source = "imported"\n' + (bdir / "book.toml").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
-            with mock.patch.object(book_mod, "BOOKS", books_dir):
-                book2 = book_mod.Book.load(str(bdir))
-                package_mod.package(book2, m4b=True, mp3=False, readaloud=False, m4b_out_path=publish_dest)
+            book2 = book_mod.Book.load(bdir)
+            package_mod.package(book2, m4b=True, mp3=False, readaloud=False, m4b_out_path=publish_dest)
             probe2 = _ffprobe_json(publish_dest)
             tags2 = {k.lower(): v for k, v in (probe2.get("format", {}).get("tags") or {}).items()}
             self.assertEqual(tags2.get("varrovox_slug"), "the-hobbit")

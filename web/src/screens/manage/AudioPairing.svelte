@@ -1,13 +1,13 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { api, type BookDetail, type JobRow } from '../../lib/api';
-  import { ACCEPTED_EBOOK_EXTENSIONS } from '../../lib/importFiles';
+  import {
+    ACCEPTED_AUDIO_AND_COVER_EXTENSIONS,
+    ACCEPTED_EBOOK_EXTENSIONS,
+  } from '../../lib/importFormats';
   import type { ManageAudioState } from '../../lib/manageAudio';
   import { Button, ConfirmDialog, Field, Icon, ListRow, ProgressBar, focusIsLost } from '../../lib/ui';
   import LinkBookDialog from './LinkBookDialog.svelte';
-
-  const AUDIO_ACCEPT =
-    '.m4b,.m4a,.mp3,.opus,.flac,.ogg,.oga,.wav,.aac,.wma,.jpg,.jpeg,.png,.webp';
 
   interface Props {
     slug: string;
@@ -242,42 +242,26 @@
     const reqSlug = slug;
     const prevMode = audioState.pairingMode;
     actionError = '';
-    try {
-      const res = await api.unlinkBook(reqSlug);
-      if (slug !== reqSlug) return;
-      confirmedFromMode = prevMode;
-      if (res.book) {
-        onUpdated(res.book);
-      } else {
-        await onReload();
-      }
-      onNotify('Unlinked audiobook into a separate book.');
-    } catch (e: unknown) {
-      if (slug !== reqSlug) return;
-      const msg = e instanceof Error && e.message ? e.message : 'Could not unlink audiobook.';
-      actionError = msg;
-      onNotify(msg, true);
-      throw e;
+    const res = await api.unlinkBook(reqSlug);
+    if (slug !== reqSlug) return;
+    confirmedFromMode = prevMode;
+    if (res.book) {
+      onUpdated(res.book);
+    } else {
+      await onReload();
     }
+    onNotify('Unlinked audiobook into a separate book.');
   }
 
   async function confirmRevert() {
     const reqSlug = slug;
     const prevMode = audioState.pairingMode;
     actionError = '';
-    try {
-      const updated = await api.revertToTTS(reqSlug);
-      if (slug !== reqSlug) return;
-      confirmedFromMode = prevMode;
-      onUpdated(updated);
-      onNotify('Switched back to AI narration.');
-    } catch (e: unknown) {
-      if (slug !== reqSlug) return;
-      const msg = e instanceof Error && e.message ? e.message : 'Could not switch to AI voice.';
-      actionError = msg;
-      onNotify(msg, true);
-      throw e;
-    }
+    const updated = await api.revertToTTS(reqSlug);
+    if (slug !== reqSlug) return;
+    confirmedFromMode = prevMode;
+    onUpdated(updated);
+    onNotify('Switched back to AI narration.');
   }
 
   function handleAfterModeConfirm() {
@@ -325,7 +309,7 @@
   <input
     bind:this={audioInputEl}
     type="file"
-    accept={AUDIO_ACCEPT}
+    accept={ACCEPTED_AUDIO_AND_COVER_EXTENSIONS}
     multiple
     hidden
     onchange={(e) => void handleFilesChosen((e.target as HTMLInputElement).files, 'audio')}
@@ -338,19 +322,7 @@
     onchange={(e) => void handleFilesChosen((e.target as HTMLInputElement).files, 'epub')}
   />
 
-  {#if audioState.pairingMode === 'add-audio'}
-    <p class="apair-lead">Add an audiobook</p>
-
-    <Field
-      label="Narrator"
-      placeholder="Optional narrator name"
-      readonly={uploading}
-      bind:value={narratorInput}
-      onkeydown={(e) => {
-        if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) return;
-      }}
-    />
-
+  {#snippet uploadProgress()}
     {#if uploading}
       <div class="apair-upload" role="status" aria-live="polite">
         <div class="apair-upload-head">
@@ -360,6 +332,19 @@
         <ProgressBar tone="neutral" value={uploadPct} label={uploadStatusText} />
       </div>
     {/if}
+  {/snippet}
+
+  {#if audioState.pairingMode === 'add-audio'}
+    <p class="apair-lead">Add an audiobook</p>
+
+    <Field
+      label="Narrator"
+      placeholder="Optional narrator name"
+      readonly={uploading}
+      bind:value={narratorInput}
+    />
+
+    {@render uploadProgress()}
 
     <div class="apair-rows">
       <ListRow
@@ -382,15 +367,7 @@
   {:else if audioState.pairingMode === 'add-epub'}
     <p class="apair-lead">Add the text</p>
 
-    {#if uploading}
-      <div class="apair-upload" role="status" aria-live="polite">
-        <div class="apair-upload-head">
-          <span class="apair-upload-text">{uploadStatusText}</span>
-          <span class="apair-upload-pct">{uploadPct}%</span>
-        </div>
-        <ProgressBar tone="neutral" value={uploadPct} label={uploadStatusText} />
-      </div>
-    {/if}
+    {@render uploadProgress()}
 
     <div class="apair-rows">
       <ListRow
@@ -419,15 +396,7 @@
         : 'Not synced yet.'}
     </p>
 
-    {#if uploading}
-      <div class="apair-upload" role="status" aria-live="polite">
-        <div class="apair-upload-head">
-          <span class="apair-upload-text">{uploadStatusText}</span>
-          <span class="apair-upload-pct">{uploadPct}%</span>
-        </div>
-        <ProgressBar tone="neutral" value={uploadPct} label={uploadStatusText} />
-      </div>
-    {/if}
+    {@render uploadProgress()}
 
     <div class="apair-action-list">
       {#if audioState.pairingCanSync}

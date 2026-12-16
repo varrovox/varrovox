@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 type ProgressFunc func(event map[string]any)
@@ -27,15 +29,10 @@ type ExtractResult struct {
 }
 
 type ExtractOpts struct {
-	EPUB     string
-	Slug     string
-	Force    bool
-	CopyEPUB bool
-}
-
-// ExternalExtractor is an optional extension on ConversionWorker supporting zero-copy EPUB extraction.
-type ExternalExtractor interface {
-	ExtractWithOpts(ctx context.Context, opts ExtractOpts) (*ExtractResult, error)
+	EPUB     string `json:"epub"`
+	Slug     string `json:"slug"`
+	Force    bool   `json:"force"`
+	CopyEPUB bool   `json:"copy_epub"`
 }
 
 type SayResult struct {
@@ -55,15 +52,10 @@ type PackageResult struct {
 }
 
 type PackageOpts struct {
-	M4B        bool
-	MP3        bool
-	Readaloud  bool
-	M4BOutPath string
-}
-
-// ExternalPackager is an optional extension on ConversionWorker supporting direct M4B publishing.
-type ExternalPackager interface {
-	PackageWithOpts(ctx context.Context, slug string, opts PackageOpts, onProgress ProgressFunc) (*PackageResult, error)
+	M4B        bool   `json:"m4b"`
+	MP3        bool   `json:"mp3"`
+	Readaloud  bool   `json:"readaloud"`
+	M4BOutPath string `json:"m4b_out_path,omitempty"`
 }
 
 type WorkerStatus struct {
@@ -74,24 +66,13 @@ type WorkerStatus struct {
 	Remote  []RemoteWorkerInfo `json:"remote,omitempty"`
 }
 
-type SayOverride struct {
-	Word    string            `json:"word"`
-	IPA     map[string]string `json:"ipa,omitempty"`
-	IPAStr  string            `json:"ipa_str,omitempty"`
-	PH      map[string]string `json:"ph,omitempty"`
-	PHStr   string            `json:"ph_str,omitempty"`
-	Say     string            `json:"say,omitempty"`
-	Respell string            `json:"respell,omitempty"`
-	Case    bool              `json:"case,omitempty"`
-}
-
 type ImportAudioOpts struct {
 	Audio    []string `json:"audio"`
 	Slug     string   `json:"slug,omitempty"`
 	Title    string   `json:"title,omitempty"`
 	Author   string   `json:"author,omitempty"`
 	Narrator string   `json:"narrator,omitempty"`
-	Force    bool     `json:"force,omitempty"`
+	Force    bool     `json:"force"`
 }
 
 type AlignOpts struct {
@@ -102,7 +83,7 @@ type AlignOpts struct {
 	Slug     string   `json:"slug,omitempty"`
 	Narrator string   `json:"narrator,omitempty"`
 	Model    string   `json:"model,omitempty"`
-	Force    bool     `json:"force,omitempty"`
+	Force    bool     `json:"force"`
 	CopyEPUB *bool    `json:"copy_epub,omitempty"`
 	ZeroCopy bool     `json:"zero_copy,omitempty"`
 	UseCache *bool    `json:"use_cache,omitempty"`
@@ -111,14 +92,16 @@ type AlignOpts struct {
 // ConversionWorker abstracts local Python Kokoro execution vs. remote pull-based GPU workers.
 type ConversionWorker interface {
 	Extract(ctx context.Context, epubPath, slug string, force bool) (*ExtractResult, error)
+	ExtractWithOpts(ctx context.Context, opts ExtractOpts) (*ExtractResult, error)
 	ImportAudio(ctx context.Context, opts ImportAudioOpts, onProgress ProgressFunc) (*ExtractResult, error)
 	Align(ctx context.Context, opts AlignOpts, onProgress ProgressFunc) (map[string]any, error)
 	Scan(ctx context.Context, slug string) (map[string]any, error)
 	Prep(ctx context.Context, slug string, onProgress ProgressFunc) (json.RawMessage, error)
-	Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *SayOverride) (*SayResult, error)
+	Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *model.LexiconEntry) (*SayResult, error)
 	Proof(ctx context.Context, slug string, compare bool, outPath string) (*ProofResult, error)
 	Render(ctx context.Context, slug string, only []int, onProgress ProgressFunc) (map[string]any, error)
 	Package(ctx context.Context, slug string, m4b, mp3, readaloud bool, onProgress ProgressFunc) (*PackageResult, error)
+	PackageWithOpts(ctx context.Context, slug string, opts PackageOpts, onProgress ProgressFunc) (*PackageResult, error)
 	Status() WorkerStatus
 	Close() error
 }
@@ -149,7 +132,7 @@ func NewLocalWorker(pythonBin, rootDir, booksDir, lexiconsDir, cacheDir string, 
 	if idleTimeout <= 0 {
 		idleTimeout = 5 * time.Minute
 	}
-	w := &LocalWorker{
+	return &LocalWorker{
 		PythonBin:   pythonBin,
 		RootDir:     rootDir,
 		BooksDir:    booksDir,
@@ -158,8 +141,6 @@ func NewLocalWorker(pythonBin, rootDir, booksDir, lexiconsDir, cacheDir string, 
 		IdleTimeout: idleTimeout,
 		sem:         make(chan struct{}, 1),
 	}
-	w.semInit.Do(func() {})
-	return w
 }
 
 func (w *LocalWorker) getSem() chan struct{} {
@@ -237,7 +218,6 @@ func (w *LocalWorker) ensureStarted(ctx context.Context) error {
 		return fmt.Errorf("start varrovox worker (%s): %w", w.PythonBin, err)
 	}
 
-	// Forward Python worker stderr to Go logs
 	go func() {
 		sc := bufio.NewScanner(stderr)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -352,7 +332,6 @@ func (w *LocalWorker) scheduleIdleShutdown() {
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
 		default:
-			// An RPC is currently running; it will reschedule idle shutdown when done.
 			return
 		}
 		w.procMu.Lock()
@@ -384,7 +363,6 @@ func (w *LocalWorker) scheduleIdleShutdown() {
 }
 
 func (w *LocalWorker) Close() error {
-	// Mark closed and signal any running worker immediately so active calls unwind fast.
 	w.procMu.Lock()
 	w.closed = true
 	if w.idleTimer != nil {
@@ -406,7 +384,18 @@ func (w *LocalWorker) Close() error {
 	return nil
 }
 
-func (w *LocalWorker) call(ctx context.Context, req map[string]any, onProgress ProgressFunc) (json.RawMessage, error) {
+type rpcRequest interface {
+	setID(string)
+}
+
+type rpcHeader struct {
+	ID  string `json:"id"`
+	Cmd string `json:"cmd"`
+}
+
+func (h *rpcHeader) setID(id string) { h.ID = id }
+
+func (w *LocalWorker) call(ctx context.Context, req rpcRequest, onProgress ProgressFunc) (json.RawMessage, error) {
 	if err := w.acquire(ctx); err != nil {
 		return nil, err
 	}
@@ -429,7 +418,7 @@ func (w *LocalWorker) call(ctx context.Context, req map[string]any, onProgress P
 	defer w.scheduleIdleShutdown()
 
 	reqID := uuid.NewString()
-	req["id"] = reqID
+	req.setID(reqID)
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -486,8 +475,6 @@ func (w *LocalWorker) call(ctx context.Context, req map[string]any, onProgress P
 		}
 		if msg.Type == "result" {
 			stopWatcher()
-			// If cancellation raced right as the result arrived and killed the process,
-			// ensure it gets reaped if context was cancelled.
 			if ctx.Err() != nil {
 				w.procMu.Lock()
 				w.killAndReapLocked()
@@ -505,7 +492,6 @@ func (w *LocalWorker) call(ctx context.Context, req map[string]any, onProgress P
 		}
 	}
 
-	// sc.Scan() has exited, so stdout is no longer being read; safe to join watcher and reap.
 	stopWatcher()
 	scanErr := sc.Err()
 	w.procMu.Lock()
@@ -531,13 +517,14 @@ func (w *LocalWorker) Extract(ctx context.Context, epubPath, slug string, force 
 }
 
 func (w *LocalWorker) ExtractWithOpts(ctx context.Context, opts ExtractOpts) (*ExtractResult, error) {
-	raw, err := w.call(ctx, map[string]any{
-		"cmd":       "extract",
-		"epub":      opts.EPUB,
-		"slug":      opts.Slug,
-		"force":     opts.Force,
-		"copy_epub": opts.CopyEPUB,
-	}, nil)
+	req := &struct {
+		rpcHeader
+		ExtractOpts
+	}{
+		rpcHeader:   rpcHeader{Cmd: "extract"},
+		ExtractOpts: opts,
+	}
+	raw, err := w.call(ctx, req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -546,22 +533,12 @@ func (w *LocalWorker) ExtractWithOpts(ctx context.Context, opts ExtractOpts) (*E
 }
 
 func (w *LocalWorker) ImportAudio(ctx context.Context, opts ImportAudioOpts, onProgress ProgressFunc) (*ExtractResult, error) {
-	req := map[string]any{
-		"cmd":   "import_audio",
-		"audio": opts.Audio,
-		"force": opts.Force,
-	}
-	if opts.Slug != "" {
-		req["slug"] = opts.Slug
-	}
-	if opts.Title != "" {
-		req["title"] = opts.Title
-	}
-	if opts.Author != "" {
-		req["author"] = opts.Author
-	}
-	if opts.Narrator != "" {
-		req["narrator"] = opts.Narrator
+	req := &struct {
+		rpcHeader
+		ImportAudioOpts
+	}{
+		rpcHeader:       rpcHeader{Cmd: "import_audio"},
+		ImportAudioOpts: opts,
 	}
 	raw, err := w.call(ctx, req, onProgress)
 	if err != nil {
@@ -572,39 +549,12 @@ func (w *LocalWorker) ImportAudio(ctx context.Context, opts ImportAudioOpts, onP
 }
 
 func (w *LocalWorker) Align(ctx context.Context, opts AlignOpts, onProgress ProgressFunc) (map[string]any, error) {
-	req := map[string]any{
-		"cmd":   "align",
-		"force": opts.Force,
-	}
-	if opts.Book != "" {
-		req["book"] = opts.Book
-	}
-	if opts.EPUB != "" {
-		req["epub"] = opts.EPUB
-	}
-	if len(opts.Audio) > 0 {
-		req["audio"] = opts.Audio
-	}
-	if len(opts.TrackIDs) > 0 {
-		req["track_ids"] = opts.TrackIDs
-	}
-	if opts.Slug != "" {
-		req["slug"] = opts.Slug
-	}
-	if opts.Narrator != "" {
-		req["narrator"] = opts.Narrator
-	}
-	if opts.Model != "" {
-		req["model"] = opts.Model
-	}
-	if opts.CopyEPUB != nil {
-		req["copy_epub"] = *opts.CopyEPUB
-	}
-	if opts.ZeroCopy {
-		req["zero_copy"] = true
-	}
-	if opts.UseCache != nil {
-		req["use_cache"] = *opts.UseCache
+	req := &struct {
+		rpcHeader
+		AlignOpts
+	}{
+		rpcHeader: rpcHeader{Cmd: "align"},
+		AlignOpts: opts,
 	}
 	raw, err := w.call(ctx, req, onProgress)
 	if err != nil {
@@ -615,7 +565,14 @@ func (w *LocalWorker) Align(ctx context.Context, opts AlignOpts, onProgress Prog
 }
 
 func (w *LocalWorker) Scan(ctx context.Context, slug string) (map[string]any, error) {
-	raw, err := w.call(ctx, map[string]any{"cmd": "scan", "book": slug}, nil)
+	req := &struct {
+		rpcHeader
+		Book string `json:"book"`
+	}{
+		rpcHeader: rpcHeader{Cmd: "scan"},
+		Book:      slug,
+	}
+	raw, err := w.call(ctx, req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -624,48 +581,71 @@ func (w *LocalWorker) Scan(ctx context.Context, slug string) (map[string]any, er
 }
 
 func (w *LocalWorker) Prep(ctx context.Context, slug string, onProgress ProgressFunc) (json.RawMessage, error) {
-	return w.call(ctx, map[string]any{"cmd": "prep", "book": slug}, onProgress)
+	req := &struct {
+		rpcHeader
+		Book string `json:"book"`
+	}{
+		rpcHeader: rpcHeader{Cmd: "prep"},
+		Book:      slug,
+	}
+	return w.call(ctx, req, onProgress)
 }
 
-func (w *LocalWorker) Say(ctx context.Context, slug, text string, rawFlag bool, voice, lang string, speed float64, outPath string, override *SayOverride) (*SayResult, error) {
-	req := map[string]any{
-		"cmd":  "say",
-		"book": slug,
-		"text": text,
-		"raw":  rawFlag,
-		"out":  outPath,
+type sayOverrideWire struct {
+	Word    string `json:"word"`
+	IPA     any    `json:"ipa,omitempty"`
+	PH      any    `json:"ph,omitempty"`
+	Say     string `json:"say,omitempty"`
+	Respell string `json:"respell,omitempty"`
+	Case    bool   `json:"case,omitempty"`
+}
+
+func buildSayOverrideWire(ov *model.LexiconEntry) *sayOverrideWire {
+	if ov == nil || ov.Word == "" {
+		return nil
 	}
-	if voice != "" {
-		req["voice"] = voice
+	w := &sayOverrideWire{
+		Word:    ov.Word,
+		Say:     ov.Say,
+		Respell: ov.Respell,
+		Case:    ov.Case,
 	}
-	if lang != "" {
-		req["lang"] = lang
+	if len(ov.IPA) > 0 {
+		w.IPA = ov.IPA
+	} else if ov.IPAStr != "" {
+		w.IPA = ov.IPAStr
+	}
+	if len(ov.PH) > 0 {
+		w.PH = ov.PH
+	} else if ov.PHStr != "" {
+		w.PH = ov.PHStr
+	}
+	return w
+}
+
+func (w *LocalWorker) Say(ctx context.Context, slug, text string, rawFlag bool, voice, lang string, speed float64, outPath string, override *model.LexiconEntry) (*SayResult, error) {
+	req := &struct {
+		rpcHeader
+		Book     string           `json:"book"`
+		Text     string           `json:"text"`
+		Raw      bool             `json:"raw"`
+		Out      string           `json:"out"`
+		Voice    string           `json:"voice,omitempty"`
+		Lang     string           `json:"lang,omitempty"`
+		Speed    float64          `json:"speed,omitempty"`
+		Override *sayOverrideWire `json:"override,omitempty"`
+	}{
+		rpcHeader: rpcHeader{Cmd: "say"},
+		Book:      slug,
+		Text:      text,
+		Raw:       rawFlag,
+		Out:       outPath,
+		Voice:     voice,
+		Lang:      lang,
+		Override:  buildSayOverrideWire(override),
 	}
 	if speed > 0 {
-		req["speed"] = speed
-	}
-	if override != nil && override.Word != "" {
-		ov := map[string]any{"word": override.Word}
-		if len(override.IPA) > 0 {
-			ov["ipa"] = override.IPA
-		} else if override.IPAStr != "" {
-			ov["ipa"] = override.IPAStr
-		}
-		if len(override.PH) > 0 {
-			ov["ph"] = override.PH
-		} else if override.PHStr != "" {
-			ov["ph"] = override.PHStr
-		}
-		if override.Say != "" {
-			ov["say"] = override.Say
-		}
-		if override.Respell != "" {
-			ov["respell"] = override.Respell
-		}
-		if override.Case {
-			ov["case"] = true
-		}
-		req["override"] = ov
+		req.Speed = speed
 	}
 	raw, err := w.call(ctx, req, nil)
 	if err != nil {
@@ -676,12 +656,18 @@ func (w *LocalWorker) Say(ctx context.Context, slug, text string, rawFlag bool, 
 }
 
 func (w *LocalWorker) Proof(ctx context.Context, slug string, compare bool, outPath string) (*ProofResult, error) {
-	raw, err := w.call(ctx, map[string]any{
-		"cmd":     "proof",
-		"book":    slug,
-		"compare": compare,
-		"out":     outPath,
-	}, nil)
+	req := &struct {
+		rpcHeader
+		Book    string `json:"book"`
+		Compare bool   `json:"compare"`
+		Out     string `json:"out"`
+	}{
+		rpcHeader: rpcHeader{Cmd: "proof"},
+		Book:      slug,
+		Compare:   compare,
+		Out:       outPath,
+	}
+	raw, err := w.call(ctx, req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -690,9 +676,14 @@ func (w *LocalWorker) Proof(ctx context.Context, slug string, compare bool, outP
 }
 
 func (w *LocalWorker) Render(ctx context.Context, slug string, only []int, onProgress ProgressFunc) (map[string]any, error) {
-	req := map[string]any{"cmd": "render", "book": slug}
-	if len(only) > 0 {
-		req["only"] = only
+	req := &struct {
+		rpcHeader
+		Book string `json:"book"`
+		Only []int  `json:"only,omitempty"`
+	}{
+		rpcHeader: rpcHeader{Cmd: "render"},
+		Book:      slug,
+		Only:      only,
 	}
 	raw, err := w.call(ctx, req, onProgress)
 	if err != nil {
@@ -711,15 +702,15 @@ func (w *LocalWorker) Package(ctx context.Context, slug string, m4b, mp3, readal
 }
 
 func (w *LocalWorker) PackageWithOpts(ctx context.Context, slug string, opts PackageOpts, onProgress ProgressFunc) (*PackageResult, error) {
-	req := map[string]any{
-		"cmd":       "package",
-		"book":      slug,
-		"m4b":       opts.M4B,
-		"mp3":       opts.MP3,
-		"readaloud": opts.Readaloud,
-	}
-	if strings.TrimSpace(opts.M4BOutPath) != "" {
-		req["m4b_out_path"] = strings.TrimSpace(opts.M4BOutPath)
+	opts.M4BOutPath = strings.TrimSpace(opts.M4BOutPath)
+	req := &struct {
+		rpcHeader
+		Book string `json:"book"`
+		PackageOpts
+	}{
+		rpcHeader:   rpcHeader{Cmd: "package"},
+		Book:        slug,
+		PackageOpts: opts,
 	}
 	raw, err := w.call(ctx, req, onProgress)
 	if err != nil {

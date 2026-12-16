@@ -5,6 +5,7 @@
     type DiscoverItem,
   } from '../../lib/api';
   import { coverImageAttrs, evictLoadedCover, markCoverLoaded } from '../../lib/coverCache';
+  import { covers } from '../../lib/covers.svelte';
   import { Button, Icon, Skeleton } from '../../lib/ui';
 
   interface Props {
@@ -18,7 +19,6 @@
     openLibraryFailed: boolean;
     isAdmin: boolean;
     activeGutenbergImports: Record<number, ActiveImportState>;
-    failedCovers: ReadonlySet<string>;
     showAllFree: boolean;
     showAllMore: boolean;
     previewLimit: number;
@@ -26,7 +26,6 @@
     onToggleShowAllMore: () => void;
     onPreview: (item: DiscoverItem) => void;
     onImportGutenberg: (item: DiscoverItem) => void;
-    onCoverError: (id: string) => void;
   }
 
   let {
@@ -40,7 +39,6 @@
     openLibraryFailed,
     isAdmin,
     activeGutenbergImports,
-    failedCovers,
     showAllFree,
     showAllMore,
     previewLimit,
@@ -48,7 +46,6 @@
     onToggleShowAllMore,
     onPreview,
     onImportGutenberg,
-    onCoverError,
   }: Props = $props();
 
   let visibleFree = $derived(showAllFree ? freeItems : freeItems.slice(0, previewLimit));
@@ -83,7 +80,7 @@
     <div class="discover-list">
       {#each visibleFree as item (item.id)}
         {@const impState = item.gutenberg_id ? activeGutenbergImports[item.gutenberg_id] : undefined}
-        {@const showCover = Boolean(item.cover_url) && !failedCovers.has(item.id)}
+        {@const coverSrc = covers.forExternalUrl(`disc:${item.id}`, item.cover_url)}
         <div class="discover-row">
           <button
             type="button"
@@ -91,18 +88,18 @@
             onclick={() => onPreview(item)}
           >
             <span class="discover-thumb" aria-hidden="true">
-              {#if showCover && item.cover_url}
-                {@const imgAttrs = coverImageAttrs(item.cover_url)}
+              {#if coverSrc}
+                {@const imgAttrs = coverImageAttrs(coverSrc)}
                 <img
                   class="discover-thumb-img"
-                  src={item.cover_url}
+                  src={coverSrc}
                   alt=""
                   loading={imgAttrs.loading}
                   decoding={imgAttrs.decoding}
-                  onload={() => markCoverLoaded(item.cover_url)}
+                  onload={() => markCoverLoaded(coverSrc)}
                   onerror={() => {
-                    evictLoadedCover(item.cover_url);
-                    onCoverError(item.id);
+                    evictLoadedCover(coverSrc);
+                    covers.markExternalFailed(`disc:${item.id}`, coverSrc);
                   }}
                 />
               {:else}
@@ -175,7 +172,7 @@
     {:else if moreItems.length > 0}
       <div class="discover-list">
         {#each visibleMore as item (item.id)}
-          {@const showCover = Boolean(item.cover_url) && !failedCovers.has(item.id)}
+          {@const coverSrc = covers.forExternalUrl(`disc:${item.id}`, item.cover_url)}
           <div class="discover-row">
             <button
               type="button"
@@ -183,18 +180,18 @@
               onclick={() => onPreview(item)}
             >
               <span class="discover-thumb" aria-hidden="true">
-                {#if showCover && item.cover_url}
-                  {@const imgAttrs = coverImageAttrs(item.cover_url)}
+                {#if coverSrc}
+                  {@const imgAttrs = coverImageAttrs(coverSrc)}
                   <img
                     class="discover-thumb-img"
-                    src={item.cover_url}
+                    src={coverSrc}
                     alt=""
                     loading={imgAttrs.loading}
                     decoding={imgAttrs.decoding}
-                    onload={() => markCoverLoaded(item.cover_url)}
+                    onload={() => markCoverLoaded(coverSrc)}
                     onerror={() => {
-                      evictLoadedCover(item.cover_url);
-                      onCoverError(item.id);
+                      evictLoadedCover(coverSrc);
+                      covers.markExternalFailed(`disc:${item.id}`, coverSrc);
                     }}
                   />
                 {:else}

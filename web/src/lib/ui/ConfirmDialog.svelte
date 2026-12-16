@@ -1,13 +1,10 @@
 <script lang="ts">
-  import { pushBackLayer } from '../backStack';
   import Button from './Button.svelte';
   import Dialog from './Dialog.svelte';
 
   interface Props {
     open?: boolean;
-    /** Required concise question or action title. */
     title: string;
-    /** Plain-language explanation of what will happen. */
     message: string;
     confirmLabel?: string;
     cancelLabel?: string;
@@ -38,7 +35,6 @@
 
   let confirming = $state(false);
   let errorMessage = $state('');
-  let backTick = $state(0);
   let didConfirm = false;
   let isBusy = $derived(busy || confirming);
 
@@ -47,19 +43,6 @@
       didConfirm = false;
       errorMessage = '';
     }
-  });
-
-  // Back button closes the confirm dialog, except while its action is running.
-  $effect(() => {
-    void backTick;
-    if (!open || !manageBackLayer) return;
-    return pushBackLayer(() => {
-      if (isBusy) {
-        backTick++;
-        return;
-      }
-      open = false;
-    });
   });
 
   async function handleConfirm() {
@@ -99,7 +82,8 @@
   bind:open
   {title}
   closeLabel={cancelLabel}
-  dismissible={!isBusy}
+  busy={isBusy}
+  {manageBackLayer}
   onclose={handleDialogClose}
 >
   <p class="vv-confirm-message">{message}</p>

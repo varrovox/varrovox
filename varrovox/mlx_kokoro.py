@@ -28,9 +28,11 @@ from pathlib import Path
 import numpy as np
 
 from .book import env_get
+from .device import KOKORO_REPO, hf_download_cached, parse_voice_spec
 
 _MLX_AVAILABLE: bool | None = None
 _BILSTM_KERNEL = None
+_FAST_MODULE_CLASSES: tuple | None = None
 
 # Fused 1024-thread Metal BiLSTM kernel for Kokoro's hidden_size=256 BiLSTMs.
 # Grid: (1024, 2, B) -> tg.y=0 runs forward (0..T-1), tg.y=1 runs backward (T-1..0) in parallel.
@@ -108,20 +110,6 @@ def is_mlx_available() -> bool:
     return _MLX_AVAILABLE
 
 
-def clear_mlx_cache():
-    """Release unused MLX Metal cache buffers without unloading resident model weights."""
-    mx = sys.modules.get("mlx.core")
-    if mx is None:
-        return
-    try:
-        if hasattr(mx, "clear_cache"):
-            mx.clear_cache()
-        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
-            mx.metal.clear_cache()
-    except Exception:
-        pass
-
-
 def _get_bilstm_kernel():
     global _BILSTM_KERNEL
     if _BILSTM_KERNEL is None:
@@ -136,10 +124,10 @@ def _get_bilstm_kernel():
     return _BILSTM_KERNEL
 
 
-def _resolve_vocoder_dtype(explicit: str | None = None):
+def _resolve_vocoder_dtype():
     import mlx.core as mx
 
-    raw = (explicit or env_get("MLX_VOCODER_DTYPE", "fp16")).strip().lower()
+    raw = env_get("MLX_VOCODER_DTYPE", "fp16").strip().lower()
     if raw in ("fp16", "float16", "f16", "half"):
         return mx.float16
     if raw in ("bf16", "bfloat16"):
@@ -149,16 +137,7 @@ def _resolve_vocoder_dtype(explicit: str | None = None):
     raise ValueError(f"Unsupported VARROVOX_MLX_VOCODER_DTYPE={raw!r} (expected fp16, bf16, or fp32)")
 
 
-def _hf_download_cached_first(repo_id: str, filename: str) -> str:
-    from huggingface_hub import hf_hub_download
-
-    try:
-        return hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=True)
-    except Exception:
-        return hf_hub_download(repo_id=repo_id, filename=filename)
-
-
-def load_mlx_voice_pack(pipe, voice: str, parse_voice_spec):
+def load_mlx_voice_pack(pipe, voice: str):
     """Load a Kokoro voice tensor or weighted blend from `pipe` as an FP32 `mx.array`."""
     import mlx.core as mx
 
@@ -179,31 +158,221 @@ def load_mlx_voice_pack(pipe, voice: str, parse_voice_spec):
     return pack
 
 
+class _FastPolyphaseUpsample:
+    """Exact polyphase GEMM replacement for ConvTranspose1d when kernel_size == 2 * stride."""
+
+    def __init__(self, orig, dt):
+        import mlx.core as mx
+        from mlx_audio.tts.models.kokoro.istftnet import weight_norm
+
+        w = weight_norm(orig.weight_v.astype(mx.float32), orig.weight_g.astype(mx.float32), dim=0).astype(dt)
+        w_t = w.T  # (C_out, K, C_in)
+        self.c_out, self.k, self.c_in = w_t.shape
+        self.stride = int(orig.stride)
+        self.padding = int(orig.padding)
+        if self.k != 2 * self.stride:
+            raise ValueError(f"Expected k == 2 * stride, got k={self.k}, stride={self.stride}")
+        self.W_mat = w_t.transpose(2, 1, 0).reshape(self.c_in, self.k * self.c_out)
+        self.bias = orig.bias.astype(dt).reshape(1, 1, -1) if orig.bias is not None else None
+        mx.eval(self.W_mat)
+        if self.bias is not None:
+            mx.eval(self.bias)
+
+    def __call__(self, x_nlc):
+        import mlx.core as mx
+
+        if x_nlc.dtype != self.W_mat.dtype:
+            x_nlc = x_nlc.astype(self.W_mat.dtype)
+        B, L, _ = x_nlc.shape
+        s = self.stride
+        p = self.padding
+        y = (x_nlc @ self.W_mat).reshape(B, L, 2, s, self.c_out)
+        a = y[:, :, 0, :, :]
+        bp = y[:, :, 1, :, :]
+        mid = a[:, 1:, :, :] + bp[:, :-1, :, :]
+        full = mx.concatenate([a[:, :1, :, :], mid, bp[:, -1:, :, :]], axis=1)
+        full = full.reshape(B, (L + 1) * s, self.c_out)
+        out = full[:, p : (L + 1) * s - p, :]
+        return out + self.bias if self.bias is not None else out
+
+
+def _get_fast_module_classes():
+    """Build and cache MLX replacement subclasses once (keeps import safe when `mlx` isn't installed)."""
+    global _FAST_MODULE_CLASSES
+    if _FAST_MODULE_CLASSES is not None:
+        return _FAST_MODULE_CLASSES
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_audio.tts.models.kokoro.istftnet import AdaIN1d, ConvWeighted, weight_norm
+    from mlx_audio.tts.models.kokoro.modules import LSTM
+
+    kernel = _get_bilstm_kernel()
+
+    class _FastBiLSTM(nn.Module):
+        def __init__(self, orig: LSTM, dt):
+            super().__init__()
+            self.hidden_size = orig.hidden_size
+            self._dt = dt
+            self.Wx_both_T = mx.concatenate([orig.Wx_forward, orig.Wx_backward], axis=0).T.astype(dt)
+            if orig.bias_ih_forward is not None and orig.bias_hh_forward is not None:
+                b_f = orig.bias_ih_forward + orig.bias_hh_forward
+                b_b = orig.bias_ih_backward + orig.bias_hh_backward
+                self.b_both = mx.concatenate([b_f, b_b], axis=0).astype(dt)
+            else:
+                self.b_both = None
+            self.Wh_both = mx.stack([orig.Wh_forward.T, orig.Wh_backward.T], axis=0).astype(dt)
+            mx.eval(self.Wx_both_T, self.Wh_both)
+            if self.b_both is not None:
+                mx.eval(self.b_both)
+
+        def __call__(self, x, *args, **kwargs):
+            if x.ndim == 2:
+                x = mx.expand_dims(x, axis=0)
+            if x.dtype != self._dt:
+                x = x.astype(self._dt)
+            B, T, _ = x.shape
+            if T == 0:
+                return mx.zeros((B, 0, 2 * self.hidden_size), dtype=self._dt), None
+            xp = mx.addmm(self.b_both, x, self.Wx_both_T) if self.b_both is not None else (x @ self.Wx_both_T)
+            out = kernel(
+                inputs=[xp, self.Wh_both],
+                template=[("T_W", self._dt)],
+                grid=(1024, 2, B),
+                threadgroup=(1024, 1, 1),
+                output_shapes=[(B, T, 2 * self.hidden_size)],
+                output_dtypes=[self._dt],
+            )[0]
+            return out, None
+
+    class _FoldedConvWeighted(ConvWeighted):
+        def __init__(self, orig: ConvWeighted, dt):
+            nn.Module.__init__(self)
+            self.stride = orig.stride
+            self.padding = orig.padding
+            self.dilation = orig.dilation
+            self.groups = orig.groups
+            w = weight_norm(orig.weight_v.astype(mx.float32), orig.weight_g.astype(mx.float32), dim=0).astype(dt)
+            self.w = w
+            self.w_T = w.T if w.ndim == 3 else w
+            self.b = orig.bias.astype(dt).reshape(1, 1, -1) if orig.bias is not None else None
+            mx.eval(self.w, self.w_T)
+            if self.b is not None:
+                mx.eval(self.b)
+
+        def __call__(self, x, conv):
+            if x.dtype != self.w.dtype:
+                x = x.astype(self.w.dtype)
+            w_use = self.w if (x.shape[-1] == self.w.shape[-1] or self.groups > 1) else self.w_T
+            y = conv(
+                x,
+                w_use,
+                stride=self.stride,
+                padding=self.padding,
+                dilation=self.dilation,
+                groups=self.groups,
+            )
+            return y + self.b if self.b is not None else y
+
+    class _FastAdaIN1d(AdaIN1d):
+        def __init__(self, orig: AdaIN1d, dt):
+            nn.Module.__init__(self)
+            self.norm = orig.norm
+            self.fc = orig.fc
+            self.fc.weight = self.fc.weight.astype(dt)
+            if self.fc.bias is not None:
+                self.fc.bias = self.fc.bias.astype(dt)
+            self._c = int(orig.norm.num_features)
+            self._eps = float(orig.norm.eps)
+
+        def __call__(self, x, s):
+            h = mx.expand_dims(self.fc(s), axis=2)
+            gamma = h[:, : self._c, :]
+            beta = h[:, self._c :, :]
+            xn = mx.fast.layer_norm(x, None, None, self._eps)
+            return (1 + gamma) * xn + beta
+
+    _FAST_MODULE_CLASSES = (_FastBiLSTM, _FoldedConvWeighted, _FastAdaIN1d, LSTM, ConvWeighted, AdaIN1d)
+    return _FAST_MODULE_CLASSES
+
+
+def _patch_and_cast(obj, dt, skip_names=()):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    FastBiLSTM, FoldedConvWeighted, FastAdaIN1d, LSTM, ConvWeighted, AdaIN1d = _get_fast_module_classes()
+    if isinstance(obj, (FastBiLSTM, FoldedConvWeighted, FastAdaIN1d)):
+        return None
+    if isinstance(obj, list):
+        new_items = []
+        changed = False
+        for item in obj:
+            if isinstance(item, LSTM) and item.hidden_size == 256:
+                new_items.append(FastBiLSTM(item, dt))
+                changed = True
+            elif isinstance(item, ConvWeighted):
+                new_items.append(FoldedConvWeighted(item, dt))
+                changed = True
+            elif isinstance(item, AdaIN1d):
+                new_items.append(FastAdaIN1d(item, dt))
+                changed = True
+            elif isinstance(item, (nn.Module, list)):
+                res = _patch_and_cast(item, dt)
+                new_items.append(res if res is not None else item)
+                if res is not None:
+                    changed = True
+            elif isinstance(item, mx.array) and mx.issubdtype(item.dtype, mx.floating):
+                new_items.append(item.astype(dt))
+                changed = True
+            else:
+                new_items.append(item)
+        return new_items if changed else None
+
+    if not isinstance(obj, nn.Module):
+        return None
+
+    for k, v in list(obj.items()):
+        if k in skip_names:
+            continue
+        if isinstance(v, LSTM) and v.hidden_size == 256:
+            obj[k] = FastBiLSTM(v, dt)
+        elif isinstance(v, ConvWeighted):
+            obj[k] = FoldedConvWeighted(v, dt)
+        elif isinstance(v, AdaIN1d):
+            obj[k] = FastAdaIN1d(v, dt)
+        elif isinstance(v, nn.Module):
+            _patch_and_cast(v, dt)
+        elif isinstance(v, list):
+            patched = _patch_and_cast(v, dt)
+            if patched is not None:
+                obj[k] = patched
+        elif isinstance(v, mx.array) and mx.issubdtype(v.dtype, mx.floating):
+            obj[k] = v.astype(dt)
+    return None
+
+
 class MLXKokoroModel:
     """Optimized hybrid FP32-frontend / FP16-vocoder Kokoro-82M wrapper on Apple MLX."""
 
     device = "mlx"
 
-    def __init__(self, repo_id: str = "hexgrad/Kokoro-82M", vocoder_dtype: str | None = None):
+    def __init__(self, repo_id: str = KOKORO_REPO):
         import mlx.core as mx
-        import mlx.nn as nn
         import torch
-        from mlx_audio.tts.models.kokoro.istftnet import AdaIN1d, ConvWeighted, leaky_relu, weight_norm
+        from mlx_audio.tts.models.kokoro.istftnet import ConvWeighted, leaky_relu
         from mlx_audio.tts.models.kokoro.kokoro import Model, ModelConfig
-        from mlx_audio.tts.models.kokoro.modules import LSTM
 
         self.repo_id = repo_id
         self._frontend_dt = mx.float32
-        self._vocoder_dt = _resolve_vocoder_dtype(vocoder_dtype)
+        self._vocoder_dt = _resolve_vocoder_dtype()
         self._leaky_relu = leaky_relu
 
-        cfg_path = _hf_download_cached_first(repo_id, "config.json")
-        pth_path = _hf_download_cached_first(repo_id, "kokoro-v1_0.pth")
+        cfg_path = hf_download_cached(repo_id, "config.json")
+        pth_path = hf_download_cached(repo_id, "kokoro-v1_0.pth")
 
         cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
         model = Model(ModelConfig.from_dict(cfg), repo_id=repo_id)
 
-        # Convert PyTorch checkpoint weights into MLX arrays using mlx_audio's own sanitizer
         raw = torch.load(pth_path, map_location="cpu", weights_only=True)
         flat: dict[str, mx.array] = {}
         for top_k, state_dict in raw.items():
@@ -217,127 +386,6 @@ class MLXKokoroModel:
         del sanitized
         model.eval()
 
-        # Define instance-scoped fast replacement modules (zero global monkey-patching)
-        kernel = _get_bilstm_kernel()
-
-        class _FastBiLSTM(nn.Module):
-            def __init__(self, orig: LSTM, dt):
-                super().__init__()
-                self.hidden_size = orig.hidden_size
-                self._dt = dt
-                self.Wx_both_T = mx.concatenate([orig.Wx_forward, orig.Wx_backward], axis=0).T.astype(dt)
-                if orig.bias_ih_forward is not None and orig.bias_hh_forward is not None:
-                    b_f = orig.bias_ih_forward + orig.bias_hh_forward
-                    b_b = orig.bias_ih_backward + orig.bias_hh_backward
-                    self.b_both = mx.concatenate([b_f, b_b], axis=0).astype(dt)
-                else:
-                    self.b_both = None
-                self.Wh_both = mx.stack([orig.Wh_forward.T, orig.Wh_backward.T], axis=0).astype(dt)
-                mx.eval(self.Wx_both_T, self.Wh_both)
-                if self.b_both is not None:
-                    mx.eval(self.b_both)
-
-            def __call__(self, x, *args, **kwargs):
-                if x.ndim == 2:
-                    x = mx.expand_dims(x, axis=0)
-                if x.dtype != self._dt:
-                    x = x.astype(self._dt)
-                B, T, _ = x.shape
-                if T == 0:
-                    return mx.zeros((B, 0, 2 * self.hidden_size), dtype=self._dt), None
-                if self.b_both is not None:
-                    xp = mx.addmm(self.b_both, x, self.Wx_both_T)
-                else:
-                    xp = x @ self.Wx_both_T
-                out = kernel(
-                    inputs=[xp, self.Wh_both],
-                    template=[("T_W", self._dt)],
-                    grid=(1024, 2, B),
-                    threadgroup=(1024, 1, 1),
-                    output_shapes=[(B, T, 2 * self.hidden_size)],
-                    output_dtypes=[self._dt],
-                )[0]
-                return out, None
-
-        class _FoldedConvWeighted(ConvWeighted):
-            def __init__(self, orig: ConvWeighted, dt):
-                nn.Module.__init__(self)
-                self.stride = orig.stride
-                self.padding = orig.padding
-                self.dilation = orig.dilation
-                self.groups = orig.groups
-                w = weight_norm(orig.weight_v.astype(mx.float32), orig.weight_g.astype(mx.float32), dim=0).astype(dt)
-                self.w = w
-                self.w_T = w.T if w.ndim == 3 else w
-                self.b = orig.bias.astype(dt).reshape(1, 1, -1) if orig.bias is not None else None
-                mx.eval(self.w, self.w_T)
-                if self.b is not None:
-                    mx.eval(self.b)
-
-            def __call__(self, x, conv):
-                if x.dtype != self.w.dtype:
-                    x = x.astype(self.w.dtype)
-                w_use = self.w if (x.shape[-1] == self.w.shape[-1] or self.groups > 1) else self.w_T
-                y = conv(
-                    x,
-                    w_use,
-                    stride=self.stride,
-                    padding=self.padding,
-                    dilation=self.dilation,
-                    groups=self.groups,
-                )
-                return y + self.b if self.b is not None else y
-
-        class _FastAdaIN1d(AdaIN1d):
-            def __init__(self, orig: AdaIN1d, dt):
-                nn.Module.__init__(self)
-                self.norm = orig.norm
-                self.fc = orig.fc
-                self.fc.weight = self.fc.weight.astype(dt)
-                if self.fc.bias is not None:
-                    self.fc.bias = self.fc.bias.astype(dt)
-                self._c = int(orig.norm.num_features)
-                self._eps = float(orig.norm.eps)
-
-            def __call__(self, x, s):
-                h = mx.expand_dims(self.fc(s), axis=2)
-                gamma = h[:, : self._c, :]
-                beta = h[:, self._c :, :]
-                xn = mx.fast.layer_norm(x, None, None, self._eps)
-                return (1 + gamma) * xn + beta
-
-        class _FastPolyphaseUpsample:
-            """Exact polyphase GEMM replacement for ConvTranspose1d when kernel_size == 2 * stride."""
-
-            def __init__(self, orig: ConvWeighted, dt):
-                w = weight_norm(orig.weight_v.astype(mx.float32), orig.weight_g.astype(mx.float32), dim=0).astype(dt)
-                w_t = w.T  # (C_out, K, C_in)
-                self.c_out, self.k, self.c_in = w_t.shape
-                self.stride = int(orig.stride)
-                self.padding = int(orig.padding)
-                if self.k != 2 * self.stride:
-                    raise ValueError(f"Expected k == 2 * stride, got k={self.k}, stride={self.stride}")
-                self.W_mat = w_t.transpose(2, 1, 0).reshape(self.c_in, self.k * self.c_out)
-                self.bias = orig.bias.astype(dt).reshape(1, 1, -1) if orig.bias is not None else None
-                mx.eval(self.W_mat)
-                if self.bias is not None:
-                    mx.eval(self.bias)
-
-            def __call__(self, x_nlc):
-                if x_nlc.dtype != self.W_mat.dtype:
-                    x_nlc = x_nlc.astype(self.W_mat.dtype)
-                B, L, _ = x_nlc.shape
-                s = self.stride
-                p = self.padding
-                y = (x_nlc @ self.W_mat).reshape(B, L, 2, s, self.c_out)
-                a = y[:, :, 0, :, :]
-                bp = y[:, :, 1, :, :]
-                mid = a[:, 1:, :, :] + bp[:, :-1, :, :]
-                full = mx.concatenate([a[:, :1, :, :], mid, bp[:, -1:, :, :]], axis=1)
-                full = full.reshape(B, (L + 1) * s, self.c_out)
-                out = full[:, p : (L + 1) * s - p, :]
-                return out + self.bias if self.bias is not None else out
-
         # Pre-build polyphase upsamplers before folding generator.ups
         self._poly_ups: list[object | None] = []
         for up in model.decoder.generator.ups:
@@ -345,56 +393,6 @@ class MLXKokoroModel:
                 self._poly_ups.append(_FastPolyphaseUpsample(up, self._vocoder_dt))
             else:
                 self._poly_ups.append(None)
-
-        def _patch_and_cast(obj, dt, skip_names=()):
-            if isinstance(obj, (_FastBiLSTM, _FoldedConvWeighted, _FastAdaIN1d)):
-                return
-            if isinstance(obj, list):
-                new_items = []
-                changed = False
-                for item in obj:
-                    if isinstance(item, LSTM) and item.hidden_size == 256:
-                        new_items.append(_FastBiLSTM(item, dt))
-                        changed = True
-                    elif isinstance(item, ConvWeighted):
-                        new_items.append(_FoldedConvWeighted(item, dt))
-                        changed = True
-                    elif isinstance(item, AdaIN1d):
-                        new_items.append(_FastAdaIN1d(item, dt))
-                        changed = True
-                    elif isinstance(item, (nn.Module, list)):
-                        res = _patch_and_cast(item, dt)
-                        new_items.append(res if res is not None else item)
-                        if res is not None:
-                            changed = True
-                    elif isinstance(item, mx.array) and mx.issubdtype(item.dtype, mx.floating):
-                        new_items.append(item.astype(dt))
-                        changed = True
-                    else:
-                        new_items.append(item)
-                return new_items if changed else None
-
-            if not isinstance(obj, nn.Module):
-                return None
-
-            for k, v in list(obj.items()):
-                if k in skip_names:
-                    continue
-                if isinstance(v, LSTM) and v.hidden_size == 256:
-                    obj[k] = _FastBiLSTM(v, dt)
-                elif isinstance(v, ConvWeighted):
-                    obj[k] = _FoldedConvWeighted(v, dt)
-                elif isinstance(v, AdaIN1d):
-                    obj[k] = _FastAdaIN1d(v, dt)
-                elif isinstance(v, nn.Module):
-                    _patch_and_cast(v, dt)
-                elif isinstance(v, list):
-                    patched = _patch_and_cast(v, dt)
-                    if patched is not None:
-                        obj[k] = patched
-                elif isinstance(v, mx.array) and mx.issubdtype(v.dtype, mx.floating):
-                    obj[k] = v.astype(dt)
-            return None
 
         # Frontend stays FP32 (bit-exact pred_dur & F0); decoder + generator Conv1d run in vocoder_dt.
         # Generator m_source (SineGen phase accumulation) and stft/istft stay FP32.

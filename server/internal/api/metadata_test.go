@@ -18,9 +18,10 @@ import (
 	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/discover"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/prep"
 )
 
@@ -59,13 +60,15 @@ func setupMetadataTestServer(t *testing.T) (*api.Server, *db.DB, string) {
 		TrustedProxies:  []string{"192.0.2.0/24"},
 	}
 	lib := &library.Service{BooksDir: booksDir, CacheDir: cacheDir, DB: database}
-	hub := jobs.NewHub()
+	hub := events.NewHub()
+	t.Cleanup(hub.Close)
 	w := &fakeWorker{}
-	p := &prep.Service{Cfg: cfg, Lib: lib, DB: database}
+	p := &prep.Service{Lib: lib, DB: database}
 	jm := jobs.NewManager(database, lib, w, p, hub)
 	t.Cleanup(func() { jm.Close() })
 
-	srv := api.New(cfg, database, lib, w, jm, p, hub)
+	srv := api.New(cfg, database, lib, w, nil, jm, p, hub)
+	t.Cleanup(srv.Close)
 	jpeg := makeTestJPEG()
 	srv.Discover.HTTPClient = &http.Client{
 		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
@@ -171,7 +174,7 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 		t.Fatalf("metadata search failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var searchRes struct {
-		Candidates []discover.MetadataCandidate `json:"candidates"`
+		Candidates []model.MetadataCandidate `json:"candidates"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &searchRes); err != nil || len(searchRes.Candidates) == 0 {
 		t.Fatalf("expected candidates, got err=%v body=%s", err, rec.Body.String())
@@ -201,7 +204,7 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 		t.Fatalf("candidate-detail failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var detRes struct {
-		Candidate discover.MetadataCandidate `json:"candidate"`
+		Candidate model.MetadataCandidate `json:"candidate"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &detRes)
 	if detRes.Candidate.Year != 2006 || detRes.Candidate.ISBN != "9781782514602" {
@@ -258,7 +261,7 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("stats failed: %d", rec.Code)
 	}
-	var st db.MetadataStats
+	var st model.MetadataStats
 	_ = json.Unmarshal(rec.Body.Bytes(), &st)
 	if st.TotalBooks != 3 || st.MissingCover != 1 {
 		t.Fatalf("expected 3 total, 1 missing cover (deadly-dragons), got %+v", st)
@@ -272,19 +275,7 @@ func TestMetadataSearchApplyCoverUploadAndBulkEnrich(t *testing.T) {
 	}
 	var job db.JobRow
 	_ = json.Unmarshal(rec.Body.Bytes(), &job)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		cur, _ := database.GetJob(job.ID)
-		if cur != nil && (cur.Status == "done" || cur.Status == "failed") {
-			job = *cur
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if job.Status != "done" {
-		t.Fatalf("expected enrich job done, got status=%q err=%q", job.Status, job.Error)
-	}
+	waitForJobStatus(t, database, job.ID, "done")
 
 	dd, _ := database.GetBook("deadly-dragons")
 	if dd == nil || dd.Author != "Cressida Cowell" || dd.Narrator != "David Tennant" || dd.CoverPath == "" || dd.Series != "How to Train Your Dragon" || dd.SeriesIndex != 6 {
@@ -359,7 +350,7 @@ func TestSeriesSyncOrderAndYearSaveLock(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for sync-order, got %d %s", rec.Code, rec.Body.String())
 	}
-	var prev discover.SeriesOrderPreview
+	var prev model.SeriesOrderPreview
 	if err := json.Unmarshal(rec.Body.Bytes(), &prev); err != nil {
 		t.Fatalf("decode preview: %v", err)
 	}

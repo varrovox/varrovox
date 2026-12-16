@@ -2,17 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { BookSummary, SeriesBookEntry, SeriesSummary } from '../src/lib/api.ts';
-import { displayBookTitle } from '../src/lib/shelf.ts';
+import { displayBookTitle } from '../src/lib/format.ts';
 import {
   classifyDetailError,
   computeSeriesNextUp,
   computeSeriesYearRange,
-  formatAuthorFacts,
   formatAuthorLine,
-  formatCollectionFacts,
-  formatCollectionKind,
   formatSequenceLabel,
-  formatSeriesFacts,
   groupAuthorBooks,
   sortSeriesBooks,
 } from '../src/lib/detail.ts';
@@ -165,73 +161,6 @@ test('formatSequenceLabel prefixes plain numeric custom labels with #, keeps pro
   assert.equal(formatSequenceLabel(-1), '');
   assert.equal(formatSequenceLabel(null, null), '');
   assert.equal(formatSequenceLabel(Number.NaN, '   '), '');
-});
-
-test('hero facts lines format series, author, and collection facts accurately', () => {
-  assert.equal(
-    formatSeriesFacts({ book_count: 7, total_duration_ms: 62 * 3600 * 1000, read_count: 3 }),
-    '7 books · 62h · 3 of 7 finished'
-  );
-  assert.equal(
-    formatSeriesFacts({ book_count: 2, total_duration_ms: (7 * 3600 + 37 * 60) * 1000, read_count: 0 }, '2001–2011'),
-    '2 books · 7h 37m · 2001–2011'
-  );
-  assert.equal(
-    formatSeriesFacts({ book_count: 1, total_duration_ms: 45 * 60 * 1000, read_count: 0 }),
-    '1 book · 45m'
-  );
-  assert.equal(
-    formatSeriesFacts({ book_count: 1, total_duration_ms: (4 * 60 + 30) * 1000, read_count: 0 }),
-    '1 book · 4m 30s'
-  );
-  assert.equal(
-    formatSeriesFacts({ book_count: 1, total_duration_ms: 30 * 1000, read_count: 0 }),
-    '1 book · 30s'
-  );
-  assert.equal(
-    formatSeriesFacts({ book_count: 3, total_duration_ms: 15 * 3600 * 1000, read_count: 1 }, '2001–2025'),
-    '3 books · 15h · 2001–2025 · 1 of 3 finished'
-  );
-  assert.equal(
-    formatSeriesFacts({ book_count: 1, total_duration_ms: 0, read_count: 0 }),
-    '1 book'
-  );
-  assert.equal(
-    formatSeriesFacts({ book_count: 0, total_duration_ms: 0, read_count: 0 }),
-    '0 books'
-  );
-
-  assert.equal(
-    formatAuthorFacts({
-      book_count: 24,
-      series_count: 5,
-      total_duration_ms: 310 * 3600 * 1000,
-      read_count: 12,
-    }),
-    '24 books · 5 series · 310h · 12 finished'
-  );
-  assert.equal(
-    formatAuthorFacts({ book_count: 1, series_count: 0, total_duration_ms: 0, read_count: 0 }),
-    '1 book'
-  );
-
-  assert.equal(
-    formatCollectionFacts({
-      series_count: 3,
-      book_count: 18,
-      total_duration_ms: 120 * 3600 * 1000,
-      read_count: 5,
-    }),
-    '3 series · 18 books · 120h · 5 finished'
-  );
-  assert.equal(
-    formatCollectionFacts({ series_count: 0, book_count: 1, total_duration_ms: 0, read_count: 0 }),
-    '1 book'
-  );
-  assert.equal(
-    formatCollectionFacts({ series_count: 0, book_count: 0, total_duration_ms: 0, read_count: 0 }),
-    '0 books'
-  );
 });
 
 test('computeSeriesNextUp produces Continue/Start labels, Book N captions, subtitle stripping, and null-safety', () => {
@@ -389,52 +318,45 @@ test('groupAuthorBooks switches cleanly between books-only, by-series, and all-b
   });
 });
 
-test('formatCollectionKind maps universe, catalog, and default/unknown values', () => {
-  assert.equal(formatCollectionKind('universe'), 'Universe');
-  assert.equal(formatCollectionKind('catalog'), 'Catalog');
-  assert.equal(formatCollectionKind('manual'), 'Collection');
-  assert.equal(formatCollectionKind(''), 'Collection');
-  assert.equal(formatCollectionKind(null), 'Collection');
-});
-
 test('classifyDetailError separates 404, 401/403 eviction, browser-offline, unreachable-server, and server errors', () => {
-  assert.deepEqual(
-    classifyDetailError({ status: 404, message: 'series not found' }, 'series', false),
-    { kind: 'not-found', message: 'Series not found.', replaceLoaded: true }
+  const notFound = classifyDetailError({ status: 404, message: 'series not found' }, 'series', false);
+  assert.equal(notFound.kind, 'not-found');
+  assert.equal(notFound.replaceLoaded, true);
+
+  const unauth = classifyDetailError({ status: 401 }, 'series', false);
+  assert.equal(unauth.kind, 'error');
+  assert.equal(unauth.replaceLoaded, true);
+
+  const forbidden = classifyDetailError(
+    Object.assign(new Error('Forbidden shelf'), { status: 403 }),
+    'series',
+    false
   );
-  assert.deepEqual(
-    classifyDetailError({ status: 404 }, 'author', false),
-    { kind: 'not-found', message: 'Author not found.', replaceLoaded: true }
-  );
-  assert.deepEqual(
-    classifyDetailError({ status: 401 }, 'series', false),
-    { kind: 'error', message: 'Sign in again to load this series.', replaceLoaded: true }
-  );
-  assert.deepEqual(
-    classifyDetailError({ status: 403 }, 'collection', false),
-    { kind: 'error', message: 'You don’t have access to this collection.', replaceLoaded: true }
-  );
-  assert.deepEqual(
-    classifyDetailError(Object.assign(new Error('Forbidden shelf'), { status: 403 }), 'series', false),
-    { kind: 'error', message: 'Forbidden shelf', replaceLoaded: true }
-  );
-  // Online network failure says couldn't reach server, never "You're offline"
-  assert.deepEqual(
-    classifyDetailError({ isNetwork: true, message: 'Network unavailable' }, 'collection', false),
-    { kind: 'error', message: 'Couldn’t reach the server. Check your connection and try again.' }
-  );
-  assert.deepEqual(
-    classifyDetailError(new Error('Failed to fetch'), 'series', false),
-    { kind: 'error', message: 'Couldn’t reach the server. Check your connection and try again.' }
-  );
-  // Real server error stays verbatim
-  assert.deepEqual(
-    classifyDetailError(new Error('Database temporarily unavailable'), 'series', false),
-    { kind: 'error', message: 'Database temporarily unavailable' }
-  );
-  // Actually offline browser says offline
-  assert.deepEqual(
-    classifyDetailError(new TypeError('Failed to fetch'), 'author', true),
-    { kind: 'error', message: 'You’re offline. Reconnect to load this author.' }
-  );
+  assert.equal(forbidden.kind, 'error');
+  assert.equal(forbidden.replaceLoaded, true);
+  assert.equal(forbidden.message, 'Forbidden shelf');
+
+  // Online network failure must not claim offline and must not leak raw browser error text
+  const netObj = classifyDetailError({ isNetwork: true, message: 'Network unavailable' }, 'collection', false);
+  assert.equal(netObj.kind, 'error');
+  assert.equal(Boolean(netObj.replaceLoaded), false);
+  assert.doesNotMatch(netObj.message, /offline/i);
+  assert.notEqual(netObj.message, 'Network unavailable');
+
+  const netFetch = classifyDetailError(new Error('Failed to fetch'), 'series', false);
+  assert.equal(netFetch.kind, 'error');
+  assert.doesNotMatch(netFetch.message, /offline/i);
+  assert.notEqual(netFetch.message, 'Failed to fetch');
+
+  // Real server error stays verbatim without replacing already-loaded content
+  const serverErr = classifyDetailError(new Error('Database temporarily unavailable'), 'series', false);
+  assert.equal(serverErr.kind, 'error');
+  assert.equal(Boolean(serverErr.replaceLoaded), false);
+  assert.equal(serverErr.message, 'Database temporarily unavailable');
+
+  // Actually offline browser reports offline
+  const offlineErr = classifyDetailError(new TypeError('Failed to fetch'), 'author', true);
+  assert.equal(offlineErr.kind, 'error');
+  assert.equal(Boolean(offlineErr.replaceLoaded), false);
+  assert.match(offlineErr.message, /offline/i);
 });

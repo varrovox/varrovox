@@ -11,11 +11,10 @@
   import {
     Button,
     ConfirmDialog,
-    Field,
-    IconButton,
     focusAfterRowRemoval,
     focusIsLost,
   } from '../../lib/ui';
+  import SearchInput from '../../components/SearchInput.svelte';
 
   interface Props {
     lexicon: LexiconDoc | null;
@@ -44,12 +43,12 @@
   let removeConfirmOpen = $state(false);
   let listEl = $state<HTMLDivElement | null>(null);
   let addBtnWrapEl = $state<HTMLDivElement | null>(null);
-  let searchWrapEl = $state<HTMLDivElement | null>(null);
+  let searchRef = $state<SearchInput | null>(null);
 
   async function clearQuery() {
     query = '';
     await tick();
-    searchWrapEl?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+    searchRef?.focus({ preventScroll: true });
   }
 
   $effect(() => {
@@ -103,22 +102,13 @@
   </p>
 {:else}
   <div class="sf-controls">
-    <div class={['sf-search', { 'sf-search-clearable': Boolean(query) }]} bind:this={searchWrapEl}>
-      <Field
-        label="Filter fixes"
-        hideLabel
-        type="search"
-        inputmode="search"
-        leadingIcon="search"
-        placeholder={`Filter ${allEntries.length} fixes`}
-        bind:value={query}
-      />
-      {#if query}
-        <span class="sf-clear-btn">
-          <IconButton icon="x" label="Clear filter" variant="ghost" onclick={() => void clearQuery()} />
-        </span>
-      {/if}
-    </div>
+    <SearchInput
+      bind:this={searchRef}
+      label="Filter fixes"
+      placeholder={`Filter ${allEntries.length} fixes`}
+      clearLabel="Clear filter"
+      bind:value={query}
+    />
   </div>
 
   {#if filtered.length === 0}
@@ -229,27 +219,6 @@
 
   .sf-controls {
     padding: var(--space-2) 0 var(--space-2);
-  }
-
-  .sf-search {
-    position: relative;
-  }
-
-  .sf-search-clearable :global(.vv-control) {
-    padding-right: var(--space-10);
-  }
-
-  .sf-search :global(.vv-control::-webkit-search-cancel-button),
-  .sf-search :global(.vv-control::-webkit-search-decoration) {
-    -webkit-appearance: none;
-    appearance: none;
-  }
-
-  .sf-clear-btn {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: inline-flex;
   }
 
   .sf-list {

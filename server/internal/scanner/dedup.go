@@ -1,34 +1,18 @@
 package scanner
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
 
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 )
 
 // DedupeSummary reports external books auto-hidden or auto-restored against managed books.
 type DedupeSummary struct {
 	AutoHidden   int `json:"auto_hidden"`
 	AutoRestored int `json:"auto_restored"`
-}
-
-func fileSHA256Hex(filePath string) (string, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func managedAudioDuplicateMatch(m, ext db.BookRow) bool {
@@ -98,7 +82,7 @@ func (s *Service) DedupeExternalAgainstManaged() DedupeSummary {
 				if st, stErr := os.Stat(origPath); stErr == nil && st.Mode().IsRegular() {
 					managedEPUBSizes[st.Size()] = true
 					if sha == "" {
-						if computed, hErr := fileSHA256Hex(origPath); hErr == nil && computed != "" {
+						if computed, hErr := fsutil.SHA256File(origPath); hErr == nil && computed != "" {
 							sha = computed
 							b.EpubSHA256 = computed
 							_ = s.DB.SetBookEpubSHA256(b.Slug, computed)
@@ -126,7 +110,7 @@ func (s *Service) DedupeExternalAgainstManaged() DedupeSummary {
 			return ""
 		}
 		src, srcErr := s.DB.GetBookSource(ext.Slug, "epub")
-		if srcErr != nil || src == nil || src.Missing || src.SourcePath == "" || !library.IsEPUBExt(src.SourcePath) {
+		if srcErr != nil || src == nil || src.Missing || src.SourcePath == "" || !fsutil.IsEPUBExt(src.SourcePath) {
 			return ""
 		}
 		// Fast prefilter: only hash files whose size or KOReader partial MD5 matches a managed book
@@ -141,7 +125,7 @@ func (s *Service) DedupeExternalAgainstManaged() DedupeSummary {
 		if !shouldHash {
 			return ""
 		}
-		sha, hErr := fileSHA256Hex(src.SourcePath)
+		sha, hErr := fsutil.SHA256File(src.SourcePath)
 		if hErr != nil || sha == "" {
 			return ""
 		}

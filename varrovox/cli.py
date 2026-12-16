@@ -64,7 +64,7 @@ def main(argv=None):
     s.add_argument("--slug", help="book slug when extracting via --epub")
     s.add_argument("--force", action="store_true", help="overwrite existing script/ and book.toml when using --epub")
     s.add_argument("--narrator", help="override narrator name in book.toml / alignment.json")
-    s.add_argument("--model", default="facebook/wav2vec2-base-960h", help="HuggingFace CTC acoustic model ID")
+    s.add_argument("--model", default=None, help="HuggingFace CTC acoustic model ID (default: wav2vec2-base-960h)")
     s.add_argument("--device", help="PyTorch device override (cuda, xpu, mps, cpu)")
     s.add_argument("--batch-size", type=int, help="batch size of 30s audio windows")
     s.add_argument("--no-cache", action="store_true", help="ignore cached ASR transcript and re-transcribe")
@@ -162,7 +162,8 @@ def main(argv=None):
 
     if args.cmd == "import-audio":
         from .audiobook import import_audio
-        emit = (lambda ev: print(json.dumps(ev, ensure_ascii=False), flush=True)) if args.json else None
+        from .book import emit_event
+        emit = emit_event if args.json else None
         d = import_audio(
             [Path(x) for x in args.audio],
             slug=args.slug,
@@ -178,9 +179,10 @@ def main(argv=None):
 
     if args.cmd == "align":
         from .align import pair_and_align
-        from .audiobook import AUDIO_EXTS
-        from .book import BOOKS
+        from .book import resolve_book_dir
         from .convert import ALL_EBOOK_EXTS
+        from .ctc import DEFAULT_CTC_MODEL
+        from .media import AUDIO_EXTS
 
         book_ref = args.book
         epub_path = Path(args.epub).expanduser() if args.epub else None
@@ -192,7 +194,7 @@ def main(argv=None):
             if epub_path is None and p.is_file() and p.suffix.lower() in ALL_EBOOK_EXTS:
                 epub_path = p
                 continue
-            is_book_dir = (p / "book.toml").exists() or ((BOOKS / raw / "book.toml").exists() and not p.exists())
+            is_book_dir = (resolve_book_dir(raw) / "book.toml").exists() and (not p.exists() or p.is_dir())
             if idx == 0 and book_ref is None and is_book_dir and not (p.is_file() and p.suffix.lower() in AUDIO_EXTS):
                 book_ref = raw
                 continue
@@ -204,7 +206,7 @@ def main(argv=None):
             audio_inputs=audio_paths,
             slug=args.slug,
             force_extract=args.force,
-            model_id=args.model,
+            model_id=args.model or DEFAULT_CTC_MODEL,
             device=args.device,
             batch_size=args.batch_size,
             narrator=args.narrator,
@@ -234,10 +236,15 @@ def main(argv=None):
             )
     elif args.cmd == "say":
         from .render import say
-        say(book, args.text, raw=args.raw)
+        res = say(book, args.text, raw=args.raw)
+        print(res["phonemes"])
+        print(f"-> {res['audio_path']}")
     elif args.cmd == "proof":
         from .render import proof
-        proof(book, compare=args.compare)
+        res = proof(book, compare=args.compare)
+        for item in res["entries"]:
+            print(f"{item['word']:18s} {item['example']}\n{'':18s} {item['phonemes']}")
+        print(f"-> {res['audio_path']}" + ("  (each example: before, then after)" if args.compare else ""))
     elif args.cmd in ("render", "build"):
         from .render import render
         only = {int(x) for x in args.only.split(",")} if args.only else None

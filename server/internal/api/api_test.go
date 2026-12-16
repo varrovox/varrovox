@@ -18,8 +18,10 @@ import (
 	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/prep"
 	"github.com/varrovox/varrovox/server/internal/worker"
 )
@@ -31,7 +33,7 @@ type fakeSayCall struct {
 	Voice    string
 	Lang     string
 	Speed    float64
-	Override *worker.SayOverride
+	Override *model.LexiconEntry
 }
 
 type fakeWorker struct {
@@ -49,13 +51,16 @@ func (f *fakeWorker) Extract(ctx context.Context, epubPath, slug string, force b
 	}
 	return &worker.ExtractResult{Slug: "demo", BookDir: "/tmp/demo"}, nil
 }
+func (f *fakeWorker) ExtractWithOpts(ctx context.Context, opts worker.ExtractOpts) (*worker.ExtractResult, error) {
+	return f.Extract(ctx, opts.EPUB, opts.Slug, opts.Force)
+}
 func (f *fakeWorker) Scan(ctx context.Context, slug string) (map[string]any, error) {
 	return map[string]any{"unknown": 1}, nil
 }
 func (f *fakeWorker) Prep(ctx context.Context, slug string, onProgress worker.ProgressFunc) (json.RawMessage, error) {
 	return json.RawMessage(`{"lexicon":[],"sentence_edits":[],"sentence_skips":[]}`), nil
 }
-func (f *fakeWorker) Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *worker.SayOverride) (*worker.SayResult, error) {
+func (f *fakeWorker) Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *model.LexiconEntry) (*worker.SayResult, error) {
 	f.mu.Lock()
 	f.lastSay = fakeSayCall{Slug: slug, Text: text, Raw: raw, Voice: voice, Lang: lang, Speed: speed, Override: override}
 	f.mu.Unlock()
@@ -78,6 +83,9 @@ func (f *fakeWorker) Render(ctx context.Context, slug string, only []int, onProg
 func (f *fakeWorker) Package(ctx context.Context, slug string, m4b, mp3, readaloud bool, onProgress worker.ProgressFunc) (*worker.PackageResult, error) {
 	return &worker.PackageResult{Artifacts: map[string]string{}}, nil
 }
+func (f *fakeWorker) PackageWithOpts(ctx context.Context, slug string, opts worker.PackageOpts, onProgress worker.ProgressFunc) (*worker.PackageResult, error) {
+	return f.Package(ctx, slug, opts.M4B, opts.MP3, opts.Readaloud, onProgress)
+}
 func (f *fakeWorker) ImportAudio(ctx context.Context, opts worker.ImportAudioOpts, onProgress worker.ProgressFunc) (*worker.ExtractResult, error) {
 	slug := opts.Slug
 	if slug == "" {
@@ -97,6 +105,56 @@ func (f *fakeWorker) Align(ctx context.Context, opts worker.AlignOpts, onProgres
 }
 func (f *fakeWorker) Status() worker.WorkerStatus { return worker.WorkerStatus{Mode: "fake"} }
 func (f *fakeWorker) Close() error                { return nil }
+
+func pollUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func waitForJobStatus(t *testing.T, database *db.DB, jobID, want string) *db.JobRow {
+	t.Helper()
+	if jobID == "" {
+		t.Fatal("waitForJobStatus called with empty jobID")
+	}
+	var got *db.JobRow
+	pollUntil(t, 5*time.Second, "job "+jobID+" to reach status "+want, func() bool {
+		cur, err := database.GetJob(jobID)
+		if err != nil || cur == nil {
+			return false
+		}
+		got = cur
+		return cur.Status == want || cur.Status == "failed" || cur.Status == "cancelled"
+	})
+	if got == nil || got.Status != want {
+		t.Fatalf("job %s reached %+v, want status %q", jobID, got, want)
+	}
+	return got
+}
+
+func waitForAllJobsIdle(t *testing.T, database *db.DB) {
+	t.Helper()
+	pollUntil(t, 5*time.Second, "all jobs to finish", func() bool {
+		jobsList, err := database.ListJobs(200)
+		if err != nil {
+			return false
+		}
+		for _, j := range jobsList {
+			if j.Status == "queued" || j.Status == "running" {
+				return false
+			}
+		}
+		return true
+	})
+}
 
 func setupTestServer(t *testing.T) (*api.Server, string, func()) {
 	t.Helper()
@@ -177,14 +235,16 @@ file = "01-ch1.md"
 	if err := lib.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
-	hub := jobs.NewHub()
+	hub := events.NewHub()
 	fw := &fakeWorker{}
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database}
+	prepSvc := &prep.Service{Lib: lib, DB: database}
 	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
-	srv := api.New(cfg, database, lib, fw, jm, prepSvc, hub)
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
 
 	return srv, exportDir, func() {
+		srv.Close()
 		jm.Close()
+		hub.Close()
 		database.Close()
 	}
 }
@@ -280,18 +340,7 @@ func TestBooksAndConfigAndLexiconAndScriptPatching(t *testing.T) {
 	}
 	var job db.JobRow
 	_ = json.Unmarshal(rec.Body.Bytes(), &job)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		cur, _ := srv.DB.GetJob(job.ID)
-		if cur != nil && cur.Status == "done" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	finalJob, _ := srv.DB.GetJob(job.ID)
-	if finalJob == nil || finalJob.Status != "done" {
-		t.Fatalf("expected job done, got %+v", finalJob)
-	}
+	waitForJobStatus(t, srv.DB, job.ID, "done")
 
 	// 7. Segmented EPUB3 builder merges original.epub + pre-segmented xhtml/
 	rec = httptest.NewRecorder()
@@ -373,7 +422,7 @@ func TestVoicePreviewValidationMetadataAndPruning(t *testing.T) {
 		t.Fatalf("GET /api/meta: %d %s", rec.Code, rec.Body.String())
 	}
 	var metaRes struct {
-		Voices []api.VoiceOption `json:"voices"`
+		Voices []model.VoiceOption `json:"voices"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &metaRes); err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { BookConfig, SharedLexiconSummary } from '../../lib/api';
+  import { isIMEComposing } from '../../lib/format';
   import {
     formatSpeedLabel,
     PAUSE_FIELDS,
@@ -62,7 +63,7 @@
   }
 
   function handlePauseKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !saving && isDirty) {
+    if (e.key === 'Enter' && !isIMEComposing(e) && !saving && isDirty) {
       e.preventDefault();
       onSave();
     }

@@ -5,7 +5,6 @@
   interface Props {
     primarySrc?: string | null;
     secondarySrc?: string | null;
-    /** Required stack name used for accessible alt text and missing-cover fallback. */
     title: string;
     kind?: 'series' | 'collection';
     decorative?: boolean;

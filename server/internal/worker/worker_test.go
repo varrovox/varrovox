@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 func TestLocalWorkerContextCancelAndRestartUnderRace(t *testing.T) {
@@ -51,7 +53,7 @@ for line in sys.stdin:
 	defer w.Close()
 
 	// 1. Normal fast RPC + override serialization
-	ov := &SayOverride{Word: "Nicklaus", IPA: map[string]string{"b": "ˈnɪkləs"}}
+	ov := &model.LexiconEntry{Word: "Nicklaus", IPA: map[string]string{"b": "ˈnɪkləs"}}
 	res, err := w.Say(context.Background(), "demo", "Jack Nicklaus", false, "", "b", 1.0, filepath.Join(root, "out.wav"), ov)
 	if err != nil || res.Phonemes != "ˈnɪkləs" {
 		t.Fatalf("say failed: res=%+v err=%v", res, err)

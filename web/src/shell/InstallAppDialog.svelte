@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isIOS as detectIOS } from '../lib/format';
   import { Button, Dialog } from '../lib/ui';
 
   interface Props {
@@ -14,11 +15,7 @@
   }: Props = $props();
 
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const isIOS =
-    /iPad|iPhone|iPod/.test(ua) ||
-    (typeof navigator !== 'undefined' &&
-      navigator.platform === 'MacIntel' &&
-      navigator.maxTouchPoints > 1);
+  const isIOS = detectIOS();
   const isBraveIOS = isIOS && /Brave|FxiOS|CriOS|EdgiOS/.test(ua);
   const isSafariIOS = isIOS && !isBraveIOS;
   const host = typeof window !== 'undefined' ? window.location.host : '';

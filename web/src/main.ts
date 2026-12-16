@@ -1,6 +1,7 @@
 import { mount } from 'svelte';
 import './styles/tokens.css';
 import './styles/base.css';
+import { isIOS, isIPhone, isStandalone } from './lib/format';
 import App from './App.svelte';
 
 // iOS 26 standalone PWAs exhibit two WebKit quirks when viewport-fit=cover is set:
@@ -11,19 +12,11 @@ import App from './App.svelte';
 //    flickers), and instead suppress duplicate `env(safe-area-inset-bottom)` padding
 //    when that native bottom band is already present (`html.ios-standalone-clipped`).
 function initIOSStandaloneTweaks() {
-  const ua = navigator.userAgent;
-  const isIOS =
-    /iPad|iPhone|iPod/.test(ua) ||
-    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  const isIPhone = /iPhone|iPod/.test(ua);
-  const isStandalone =
-    window.matchMedia('(display-mode: standalone)').matches ||
-    (window.navigator as any).standalone === true;
-  if (!isIOS || !isStandalone) return;
+  if (!isIOS() || !isStandalone()) return;
 
   document.documentElement.classList.add('ios-standalone');
 
-  if (!isIPhone) return;
+  if (!isIPhone()) return;
 
   const syncClipped = () => {
     const landscape = window.matchMedia('(orientation: landscape)').matches;

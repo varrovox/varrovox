@@ -2,7 +2,7 @@
 
 Connects outbound to a Varrovox server's `/worker/*` endpoints over LAN/Tailscale (or HTTPS),
 long-polls for single-chapter render leases, synthesizes chapters locally with a warm Kokoro
-`_ModelPool` (MPS/CUDA/XPU/CPU) and local phoneme cache, encodes compact 64 kbps mono AAC
+`ModelPool` (MLX/MPS/CUDA/XPU/CPU) and local phoneme cache, encodes compact 64 kbps mono AAC
 `.m4a` audio, and uploads audio + alignment metadata atomically back to the server.
 
 macOS ergonomics:
@@ -35,17 +35,19 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from .book import Book, env_get
-from .render import _load_segment_index, encode_chapter_m4a, encode_pcm_to_m4a, render_chapter
+from .alignment import clamp_segments_to_duration
+from .book import Book, env_get, load_segments_index
+from .device import clear_device_cache, format_exception
+from .media import encode_pcm_to_m4a
+from .render import render_chapter
+from .runtime import ModelPool
 from .text import Lexicon
 from .tts import (
     SR,
-    clear_device_cache,
     detect_tts_device,
     flush_tts_cache_writes,
     maybe_prune_tts_cache_async,
 )
-from .worker import _ModelPool, format_exception
 
 MAX_BUNDLE_MEMBER_BYTES = 32 * 1024 * 1024
 MAX_BUNDLE_TOTAL_BYTES = 64 * 1024 * 1024
@@ -109,7 +111,7 @@ def is_on_ac_power() -> bool:
         if r.returncode != 0:
             return True
         pmset_output = r.stdout
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return True
     first_line = (pmset_output or "").splitlines()[0].lower() if pmset_output else ""
     if "battery power" in first_line:
@@ -132,7 +134,7 @@ def caffeinate_while_active(enabled: bool = True):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 proc = None
     try:
         yield
@@ -141,11 +143,11 @@ def caffeinate_while_active(enabled: bool = True):
             try:
                 proc.terminate()
                 proc.wait(timeout=2)
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 try:
                     proc.kill()
                     proc.wait(timeout=2)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
 
 
@@ -570,18 +572,6 @@ class _LeaseHeartbeat:
             self._thread = None
 
 
-def _bundle_lexicon_paths(work_dir: Path, book: Book) -> list[Path]:
-    paths: list[Path] = []
-    for name in book.meta.get("lexicons", []):
-        candidate = work_dir / "lexicons" / f"{name}.toml"
-        if candidate.exists():
-            paths.append(candidate)
-    own = work_dir / "lexicon.toml"
-    if own.exists():
-        paths.append(own)
-    return paths
-
-
 def _resolve_chapter(book: Book, lease: dict) -> tuple[int, dict]:
     ch_idx = int(lease.get("chapter") or 0)
     ch_file = str(lease.get("chapter_file") or "")
@@ -597,7 +587,7 @@ def _resolve_chapter(book: Book, lease: dict) -> tuple[int, dict]:
 
 def process_lease(
     client: AgentClient,
-    pool: _ModelPool,
+    pool: ModelPool,
     lease: dict,
     *,
     stop_event: threading.Event | None = None,
@@ -638,10 +628,10 @@ def process_lease(
             book = Book.load(str(work_dir))
             ch_idx, ch = _resolve_chapter(book, lease)
             stem = book.chapter_stem(ch)
-            seg_index = _load_segment_index(book)
+            seg_index = load_segments_index(book)
             m = book.meta
-            lex = Lexicon(_bundle_lexicon_paths(work_dir, book), m["lang"])
-            tts = pool.get_tts(m["voice"], m["lang"], float(m.get("speed", 1.0)), need_model=False)
+            lex = Lexicon(book.lexicon_paths(lexicons_dir=work_dir / "lexicons", ignore_missing=True), m["lang"])
+            tts = pool.acquire_tts(m["voice"], m["lang"], float(m.get("speed", 1.0)), need_model=False)
 
             if not hb.send_start():
                 _log(f"lease {lease_id[:8]} already cancelled before synthesis started")
@@ -673,11 +663,7 @@ def process_lease(
             m4a_ms = int(encode_pcm_to_m4a(audio, m4a_path))
             del audio
 
-            # Clamp segment timestamps to actual encoded m4a duration (matches render.py)
-            for seg in segments:
-                if m4a_ms > 0:
-                    seg["start_ms"] = min(seg["start_ms"], m4a_ms)
-                    seg["end_ms"] = min(seg["end_ms"], m4a_ms)
+            clamp_segments_to_duration(segments, m4a_ms)
 
             if cancel_ev.is_set():
                 hb.stop()
@@ -750,17 +736,15 @@ def run_agent(
 ) -> int:
     """Run the outbound pull-worker loop until SIGINT/SIGTERM (or one cycle if `once=True`)."""
     if not url:
-        raise SystemExit("--url (or VARROVOX_AGENT_URL) is required")
+        raise ValueError("--url (or VARROVOX_AGENT_URL) is required")
     if not token:
-        raise SystemExit("--token, --token-file, or VARROVOX_WORKER_TOKEN is required")
+        raise ValueError("--token, --token-file, or VARROVOX_WORKER_TOKEN is required")
 
     wid = (worker_id or "").strip() or default_worker_id()
     wname = (name or "").strip() or default_worker_name()
     caps = detect_capabilities(device)
 
-    pool = _ModelPool()
-    if device:
-        pool.device = device
+    pool = ModelPool(device=device)
     client = AgentClient(url, token, wid)
     stop_event = threading.Event()
 
@@ -803,31 +787,22 @@ def run_agent(
             try:
                 lease = client.claim(wname, caps, wait_sec=wait_sec)
                 backoff_s = 2.0
-            except AgentHTTPError as exc:
-                if exc.status in (401, 403, 404):
+            except Exception as exc:
+                if isinstance(exc, AgentHTTPError) and exc.status in (401, 403, 404):
                     _log(
                         f"server rejected /worker/claim ({exc}); check VARROVOX_WORKER_TOKEN "
                         f"on server and agent token — retrying in 30s"
                     )
-                    maybe_release_idle()
-                    if once:
-                        return 1
-                    stop_event.wait(timeout=30.0)
-                    continue
-                _log(f"claim HTTP error: {exc}; retrying in {backoff_s:.0f}s")
+                    wait_for = 30.0
+                else:
+                    label = f"claim HTTP error: {exc}" if isinstance(exc, AgentHTTPError) else f"server unreachable ({exc})"
+                    _log(f"{label}; retrying in {backoff_s:.0f}s")
+                    wait_for = backoff_s
+                    backoff_s = min(30.0, backoff_s * 2.0)
                 maybe_release_idle()
                 if once:
                     return 1
-                stop_event.wait(timeout=backoff_s)
-                backoff_s = min(30.0, backoff_s * 2.0)
-                continue
-            except Exception as exc:
-                _log(f"server unreachable ({exc}); retrying in {backoff_s:.0f}s")
-                maybe_release_idle()
-                if once:
-                    return 1
-                stop_event.wait(timeout=backoff_s)
-                backoff_s = min(30.0, backoff_s * 2.0)
+                stop_event.wait(timeout=wait_for)
                 continue
 
             if lease is None:

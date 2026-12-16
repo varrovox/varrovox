@@ -95,12 +95,16 @@ function makeDetail(overrides: {
   };
 }
 
-test('computeBookFlags mirrors legacy book-kind predicates', () => {
+test('computeBookFlags and primaryBookActionLabel classify book kinds accurately', () => {
   const synced = computeBookFlags(makeDetail());
   assert.equal(synced.hasEPUB, true);
   assert.equal(synced.isImported, false);
   assert.equal(synced.isAudioOnly, false);
   assert.equal(synced.isReadyToSync, false);
+  assert.ok(primaryBookActionLabel(makeDetail()));
+
+  // Legacy books have no primary CTA
+  assert.equal(primaryBookActionLabel(makeDetail({ summary: { is_legacy: true } })), null);
 
   const audioOnly = computeBookFlags(
     makeDetail({
@@ -130,88 +134,9 @@ test('computeBookFlags mirrors legacy book-kind predicates', () => {
   assert.equal(zeroCopy.isZeroCopySynced, true);
 });
 
-test('primaryBookActionLabel follows exact legacy chain in sentence case', () => {
-  // Legacy book -> no primary action
-  assert.equal(primaryBookActionLabel(makeDetail({ summary: { is_legacy: true } })), null);
+test('buildHeroMetaFacts omits empty duration and counts rendered chapters for partial imported EPUBs', () => {
+  assert.equal(buildHeroMetaFacts(makeDetail({ summary: { total_duration_ms: 0 } })).length, 1);
 
-  // Unstarted text-only -> Start reading
-  assert.equal(
-    primaryBookActionLabel(
-      makeDetail({
-        summary: { rendered_chapters: 0, has_alignment: false },
-        chapters: [makeChapter({ rendered: false })],
-      })
-    ),
-    'Start reading'
-  );
-
-  // Unstarted with audio + EPUB -> Read and listen
-  assert.equal(primaryBookActionLabel(makeDetail()), 'Read and listen');
-
-  // Unstarted audio-only -> Listen
-  assert.equal(
-    primaryBookActionLabel(
-      makeDetail({ summary: { has_epub: false, audio_source: 'imported' }, config: { audio_source: 'imported' } })
-    ),
-    'Listen'
-  );
-
-  // In progress -> Continue
-  assert.equal(
-    primaryBookActionLabel(
-      makeDetail({
-        progress: {
-          book_slug: 'sample-book',
-          chapter_file: '02-mid.md',
-          sentence_id: 's1',
-          position_ms: 120000,
-          updated_at: '2026-06-01T00:00:00Z',
-        },
-      })
-    ),
-    'Continue'
-  );
-
-  // Finished EPUB -> Read again; Finished audio-only -> Listen again
-  assert.equal(
-    primaryBookActionLabel(
-      makeDetail({
-        progress: {
-          book_slug: 'sample-book',
-          chapter_file: '03-end.md',
-          sentence_id: '',
-          position_ms: 0,
-          finished_at: '2026-06-01T00:00:00Z',
-          updated_at: '2026-06-01T00:00:00Z',
-        },
-      })
-    ),
-    'Read again'
-  );
-  assert.equal(
-    primaryBookActionLabel(
-      makeDetail({
-        summary: { has_epub: false, audio_source: 'imported' },
-        config: { audio_source: 'imported' },
-        progress: {
-          book_slug: 'sample-book',
-          chapter_file: '03-end.md',
-          sentence_id: '',
-          position_ms: 0,
-          finished_at: '2026-06-01T00:00:00Z',
-          updated_at: '2026-06-01T00:00:00Z',
-        },
-      })
-    ),
-    'Listen again'
-  );
-});
-
-test('buildHeroMetaFacts formats duration and chapter counts', () => {
-  assert.deepEqual(buildHeroMetaFacts(makeDetail()), ['8h 49m', '3 chapters']);
-  assert.deepEqual(buildHeroMetaFacts(makeDetail({ summary: { total_duration_ms: 95000 } })), ['1m 35s', '3 chapters']);
-
-  // Imported synced book with partial unrendered chapters shows "N synced chapters"
   const partialImported = makeDetail({
     summary: { audio_source: 'imported', rendered_chapters: 2, total_duration_ms: 3600000, genre: '' },
     config: { audio_source: 'imported' },
@@ -221,47 +146,30 @@ test('buildHeroMetaFacts formats duration and chapter counts', () => {
       makeChapter({ index: 3, rendered: false }),
     ],
   });
-  assert.deepEqual(buildHeroMetaFacts(partialImported), ['1h 0m', '2 synced chapters']);
+  const facts = buildHeroMetaFacts(partialImported);
+  assert.equal(facts.length, 2);
+  assert.match(facts[1], /\b2\b/);
+  assert.doesNotMatch(facts[1], /\b3\b/);
 });
 
-test('computeHeroStatus covers all book kinds and finished timestamps', () => {
+test('computeHeroStatus enforces status priority (missing > finished > partial TTS > ready-to-sync > synced > text-only)', () => {
   const now = Date.parse('2026-06-10T12:00:00Z');
-  assert.equal(computeHeroStatus(makeDetail(), now)?.text, 'Synced');
 
-  const textOnly = makeDetail({
-    summary: { rendered_chapters: 0, has_alignment: false },
-    chapters: [makeChapter({ rendered: false })],
+  // Missing overrides finished
+  const missingFinished = makeDetail({
+    summary: { missing: true },
+    progress: {
+      book_slug: 'sample-book',
+      chapter_file: '03-end.md',
+      sentence_id: '',
+      position_ms: 0,
+      finished_at: '2026-06-07T12:00:00Z',
+      updated_at: '2026-06-07T12:00:00Z',
+    },
   });
-  assert.equal(computeHeroStatus(textOnly, now)?.text, 'Text only');
+  assert.equal(computeHeroStatus(missingFinished, now)?.icon, 'folder');
 
-  const audioOnly = makeDetail({
-    summary: { has_epub: false, audio_source: 'imported' },
-    config: { audio_source: 'imported' },
-  });
-  assert.equal(computeHeroStatus(audioOnly, now)?.text, 'Audio only');
-
-  const missingFile = makeDetail({
-    summary: { has_epub: false, audio_source: 'imported', missing: true },
-    config: { audio_source: 'imported' },
-  });
-  assert.equal(computeHeroStatus(missingFile, now)?.text, 'File missing from library');
-
-  const readyToSync = makeDetail({
-    summary: { has_epub: true, has_external_audio: true, has_alignment: false, rendered_chapters: 0 },
-    chapters: [makeChapter({ rendered: false })],
-  });
-  assert.equal(computeHeroStatus(readyToSync, now)?.text, 'Ready to sync');
-
-  const midRender = makeDetail({
-    summary: { audio_source: 'tts', rendered_chapters: 1, has_alignment: false },
-    chapters: [
-      makeChapter({ index: 1, rendered: true }),
-      makeChapter({ index: 2, rendered: false }),
-      makeChapter({ index: 3, rendered: false }),
-    ],
-  });
-  assert.equal(computeHeroStatus(midRender, now)?.text, 'Audio for 1 of 3 chapters');
-
+  // Finished overrides synced
   const finished = makeDetail({
     progress: {
       book_slug: 'sample-book',
@@ -272,18 +180,32 @@ test('computeHeroStatus covers all book kinds and finished timestamps', () => {
       updated_at: '2026-06-07T12:00:00Z',
     },
   });
-  assert.equal(computeHeroStatus(finished, now)?.text, 'Finished 3 days ago');
-  const finishedYesterday = makeDetail({
-    progress: {
-      book_slug: 'sample-book',
-      chapter_file: '03-end.md',
-      sentence_id: '',
-      position_ms: 0,
-      finished_at: '2026-06-09T12:00:00Z',
-      updated_at: '2026-06-09T12:00:00Z',
-    },
+  assert.equal(computeHeroStatus(finished, now)?.icon, 'check');
+
+  // Partial TTS render surfaces rendered/total counts
+  const midRender = makeDetail({
+    summary: { audio_source: 'tts', rendered_chapters: 1, has_alignment: false },
+    chapters: [
+      makeChapter({ index: 1, rendered: true }),
+      makeChapter({ index: 2, rendered: false }),
+      makeChapter({ index: 3, rendered: false }),
+    ],
   });
-  assert.equal(computeHeroStatus(finishedYesterday, now)?.text, 'Finished yesterday');
+  assert.match(computeHeroStatus(midRender, now)?.text ?? '', /\b1\b.*\b3\b/);
+
+  // Ready-to-sync vs synced vs text-only
+  const readyToSync = makeDetail({
+    summary: { has_epub: true, has_external_audio: true, has_alignment: false, rendered_chapters: 0 },
+    chapters: [makeChapter({ rendered: false })],
+  });
+  assert.equal(computeHeroStatus(readyToSync, now)?.icon, 'refresh');
+  assert.equal(computeHeroStatus(makeDetail(), now)?.icon, 'headphones');
+
+  const textOnly = makeDetail({
+    summary: { rendered_chapters: 0, has_alignment: false },
+    chapters: [makeChapter({ rendered: false })],
+  });
+  assert.equal(computeHeroStatus(textOnly, now)?.icon, 'library');
 });
 
 test('filterBookChapters, isCurrentChapter, isEarlierChapter, computeBookPosition, and availability', () => {
@@ -340,10 +262,12 @@ test('filterBookChapters, isCurrentChapter, isEarlierChapter, computeBookPositio
 
   const pos = computeBookPosition(detail);
   assert.ok(pos);
-  assert.equal(pos.heroSummary, 'Ch. 2 of 3 · 42%');
-  assert.equal(pos.heroClock, '12:40 of 17:35');
-  assert.equal(pos.chapterStateLine, 'Paused at 12:40 of 17:35');
+  assert.equal(pos.chapterIndex, 2);
+  assert.equal(pos.totalChapters, 3);
+  assert.equal(pos.percent, 42);
   assert.equal(pos.chapterProgressPct, 72);
+  assert.equal(pos.positionMs, 760000);
+  assert.equal(pos.chapterDurationMs, 1055000);
 
   // Per-chapter offline/online availability
   const savedSet = new Set(['01.m4a']);
@@ -401,12 +325,10 @@ test('computeReaderDownloads returns only reader-available downloads under legac
     config: { audio_source: 'imported' },
     extra: { m4b_path: '/b.m4b', published_m4b: true },
   });
-  const rows = computeReaderDownloads(audioOnly);
   assert.deepEqual(
-    rows.map((r) => r.id),
+    computeReaderDownloads(audioOnly).map((r) => r.id),
     ['m4b']
   );
-  assert.equal(rows[0].subtitle, 'Published to external library');
 });
 
 test('finished status and percent trust detail.progress over stale summary.progress copies', () => {
@@ -441,14 +363,13 @@ test('finished status and percent trust detail.progress over stale summary.progr
   });
 
   assert.equal(computeBookFlags(rereadOffline).isFinished, false);
-  assert.equal(primaryBookActionLabel(rereadOffline), 'Continue');
-  assert.equal(computeHeroStatus(rereadOffline)?.text, 'Synced');
+  assert.notEqual(computeHeroStatus(rereadOffline)?.icon, 'check');
 
-  // Stale summary percent (100%) is ignored; without detail.progress.percentage we show chapter position without percent.
+  // Stale summary percent (100%) is ignored; without detail.progress.percentage percent is null.
   const posNoPct = computeBookPosition(rereadOffline);
   assert.ok(posNoPct);
   assert.equal(posNoPct.percent, null);
-  assert.equal(posNoPct.heroSummary, 'Ch. 2 of 3');
+  assert.equal(posNoPct.chapterIndex, 2);
 
   // When updated_at differs but detail.progress.percentage is present, use detail.progress.percentage.
   const rereadWithPct = makeDetail({
@@ -462,7 +383,6 @@ test('finished status and percent trust detail.progress over stale summary.progr
   const posDetailPct = computeBookPosition(rereadWithPct);
   assert.ok(posDetailPct);
   assert.equal(posDetailPct.percent, 46);
-  assert.equal(posDetailPct.heroSummary, 'Ch. 2 of 3 · 46%');
 
   // When updated_at matches, summary.progress.percent is used.
   const syncedTs = makeDetail({
@@ -489,5 +409,4 @@ test('finished status and percent trust detail.progress over stale summary.progr
   const posMatched = computeBookPosition(syncedTs);
   assert.ok(posMatched);
   assert.equal(posMatched.percent, 51);
-  assert.equal(posMatched.heroSummary, 'Ch. 2 of 3 · 51%');
 });

@@ -1,4 +1,4 @@
-package watch
+package watch_test
 
 import (
 	"context"
@@ -7,10 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
+	"github.com/varrovox/varrovox/server/internal/watch"
 	"github.com/varrovox/varrovox/server/internal/worker"
 )
 
@@ -19,11 +23,14 @@ type stubWorker struct{}
 func (stubWorker) Extract(context.Context, string, string, bool) (*worker.ExtractResult, error) {
 	return &worker.ExtractResult{Slug: "imported"}, nil
 }
+func (stubWorker) ExtractWithOpts(context.Context, worker.ExtractOpts) (*worker.ExtractResult, error) {
+	return &worker.ExtractResult{Slug: "imported"}, nil
+}
 func (stubWorker) Scan(context.Context, string) (map[string]any, error) { return map[string]any{}, nil }
 func (stubWorker) Prep(context.Context, string, worker.ProgressFunc) (json.RawMessage, error) {
 	return json.RawMessage(`{"lexicon":[],"sentence_edits":[],"sentence_skips":[]}`), nil
 }
-func (stubWorker) Say(context.Context, string, string, bool, string, string, float64, string, *worker.SayOverride) (*worker.SayResult, error) {
+func (stubWorker) Say(context.Context, string, string, bool, string, string, float64, string, *model.LexiconEntry) (*worker.SayResult, error) {
 	return &worker.SayResult{}, nil
 }
 func (stubWorker) Proof(context.Context, string, bool, string) (*worker.ProofResult, error) {
@@ -35,6 +42,9 @@ func (stubWorker) Render(context.Context, string, []int, worker.ProgressFunc) (m
 func (stubWorker) Package(context.Context, string, bool, bool, bool, worker.ProgressFunc) (*worker.PackageResult, error) {
 	return &worker.PackageResult{}, nil
 }
+func (stubWorker) PackageWithOpts(context.Context, string, worker.PackageOpts, worker.ProgressFunc) (*worker.PackageResult, error) {
+	return &worker.PackageResult{}, nil
+}
 func (stubWorker) ImportAudio(context.Context, worker.ImportAudioOpts, worker.ProgressFunc) (*worker.ExtractResult, error) {
 	return &worker.ExtractResult{}, nil
 }
@@ -44,7 +54,8 @@ func (stubWorker) Align(context.Context, worker.AlignOpts, worker.ProgressFunc) 
 func (stubWorker) Status() worker.WorkerStatus { return worker.WorkerStatus{Mode: "stub"} }
 func (stubWorker) Close() error                { return nil }
 
-func TestWatcherStabilizesCachesHashesAndPrunesDeleted(t *testing.T) {
+func newWatchEnv(t *testing.T) (string, *db.DB, *watch.Watcher) {
+	t.Helper()
 	tmp := t.TempDir()
 	inbox := filepath.Join(tmp, "inbox")
 	if err := os.MkdirAll(inbox, 0o755); err != nil {
@@ -54,95 +65,86 @@ func TestWatcherStabilizesCachesHashesAndPrunesDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	t.Cleanup(func() { _ = database.Close() })
 
+	hub := events.NewHub()
+	t.Cleanup(hub.Close)
 	lib := &library.Service{BooksDir: filepath.Join(tmp, "books"), DB: database}
-	jm := jobs.NewManager(database, lib, stubWorker{}, nil, jobs.NewHub())
-	defer jm.Close()
+	jm := jobs.NewManager(database, lib, stubWorker{}, nil, hub)
+	t.Cleanup(jm.Close)
 
-	w := NewWatcher(inbox, database, jm)
+	return inbox, database, watch.NewWatcher(inbox, database, jm)
+}
+
+func TestWatcherStabilizesCachesHashesAndPrunesDeleted(t *testing.T) {
+	inbox, database, w := newWatchEnv(t)
+
 	epubPath := filepath.Join(inbox, "test.epub")
 	if err := os.WriteFile(epubPath, []byte("fake epub content"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// First tick records size without enqueuing yet
-	w.scanOnce()
+	// First tick records size without enqueuing yet.
+	w.ScanOnce()
 	if jobsList, _ := database.ListJobs(10); len(jobsList) != 0 {
 		t.Fatalf("expected size-stabilization wait on first tick, got %d jobs", len(jobsList))
 	}
 
-	// Second tick sees stable size, enqueues extract, and marks seen
-	w.scanOnce()
+	// Second tick sees stable size, enqueues extract, and marks seen.
+	w.ScanOnce()
 	jobsList, _ := database.ListJobs(10)
 	if len(jobsList) != 1 || jobsList[0].Kind != "extract" {
 		t.Fatalf("expected 1 extract job after second tick, got %+v", jobsList)
 	}
 
-	// Third tick deduplicates unchanged file without re-enqueuing
-	w.scanOnce()
+	// Third tick deduplicates unchanged file without re-enqueuing.
+	w.ScanOnce()
 	if jobsList, _ := database.ListJobs(10); len(jobsList) != 1 {
 		t.Fatalf("expected still 1 extract job on third tick, got %d", len(jobsList))
 	}
 
-	// Replacing deleted file with new content requires stabilization again and enqueues a second extract
+	// Replacing deleted file with new content requires stabilization again and enqueues a second extract.
 	_ = os.Remove(epubPath)
-	w.scanOnce()
+	w.ScanOnce()
 	if err := os.WriteFile(epubPath, []byte("updated epub content v2"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	w.scanOnce()
+	w.ScanOnce()
 	if jobsList, _ := database.ListJobs(10); len(jobsList) != 1 {
 		t.Fatalf("expected new file to wait one tick for stabilization, got %d jobs", len(jobsList))
 	}
-	w.scanOnce()
+	w.ScanOnce()
 	if jobsList, _ := database.ListJobs(10); len(jobsList) != 2 {
 		t.Fatalf("expected second extract job for updated file, got %d", len(jobsList))
 	}
 }
 
-func TestExportArtifactEdgeCases(t *testing.T) {
-	tmp := t.TempDir()
-	src := filepath.Join(tmp, "outside", "Book.m4b")
-	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
+func TestWatcherStartAndClosePollsAndEnqueues(t *testing.T) {
+	inbox, database, w := newWatchEnv(t)
+	w.Interval = 15 * time.Millisecond
+
+	if err := os.WriteFile(filepath.Join(inbox, "dropped.epub"), []byte("stable epub payload"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(src, []byte("m4b-bytes"), 0o644); err != nil {
-		t.Fatal(err)
+	w.Start()
+	t.Cleanup(w.Close)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		list, err := database.ListJobs(10)
+		if err == nil && len(list) == 1 && list[0].Kind == "extract" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for background watcher to enqueue extract job (got %+v)", list)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if _, err := ExportArtifact(src, filepath.Join(tmp, "out", "m4b"), ""); err == nil {
-		t.Fatal("expected error when export destination directory is empty")
-	}
-	destRoot := filepath.Join(tmp, "exports")
-	dst, err := ExportArtifact(src, filepath.Join(tmp, "out", "m4b"), destRoot)
-	if err != nil {
-		t.Fatalf("export artifact outside formatRoot: %v", err)
-	}
-	want := filepath.Join(destRoot, "Book.m4b")
-	if dst != want {
-		t.Fatalf("expected fallback to basename %q, got %q", want, dst)
-	}
-	if raw, err := os.ReadFile(dst); err != nil || string(raw) != "m4b-bytes" {
-		t.Fatalf("unexpected exported content: %q err=%v", string(raw), err)
-	}
+	w.Close()
 }
 
 func TestWatcherHandlesAudiobooksAndPairedFolders(t *testing.T) {
-	tmp := t.TempDir()
-	inbox := filepath.Join(tmp, "inbox")
-	if err := os.MkdirAll(inbox, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	database, err := db.Open(filepath.Join(tmp, "watch.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-
-	lib := &library.Service{BooksDir: filepath.Join(tmp, "books"), DB: database}
-	jm := jobs.NewManager(database, lib, stubWorker{}, nil, jobs.NewHub())
-	defer jm.Close()
-	w := NewWatcher(inbox, database, jm)
+	inbox, database, w := newWatchEnv(t)
 
 	// 1. Loose standalone .m4b audiobook
 	m4bPath := filepath.Join(inbox, "Solo Book.m4b")
@@ -160,7 +162,7 @@ func TestWatcherHandlesAudiobooksAndPairedFolders(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(pairedDir, "Chapter 1.m4a"), []byte("ch1-bytes"), 0o644)
 
 	// Tick 1: records initial state without enqueuing anything
-	w.scanOnce()
+	w.ScanOnce()
 	if list, _ := database.ListJobs(10); len(list) != 0 {
 		t.Fatalf("expected 0 jobs on first tick, got %d", len(list))
 	}
@@ -169,7 +171,7 @@ func TestWatcherHandlesAudiobooksAndPairedFolders(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(pairedDir, "Chapter 2.m4a"), []byte("ch2-bytes"), 0o644)
 
 	// Tick 2: loose .m4b and audioDir stabilize -> 2 import_audio jobs; pairedDir waits!
-	w.scanOnce()
+	w.ScanOnce()
 	list2, _ := database.ListJobs(10)
 	if len(list2) != 2 {
 		t.Fatalf("expected 2 jobs after tick 2 (pairedDir still mutating), got %d", len(list2))
@@ -181,7 +183,7 @@ func TestWatcherHandlesAudiobooksAndPairedFolders(t *testing.T) {
 	}
 
 	// Tick 3: pairedDir is now stable -> enqueues align job
-	w.scanOnce()
+	w.ScanOnce()
 	list3, _ := database.ListJobs(10)
 	if len(list3) != 3 {
 		t.Fatalf("expected 3 jobs after tick 3, got %d", len(list3))
@@ -206,26 +208,14 @@ func TestWatcherHandlesAudiobooksAndPairedFolders(t *testing.T) {
 	}
 
 	// Tick 4: no duplicate jobs
-	w.scanOnce()
+	w.ScanOnce()
 	if list4, _ := database.ListJobs(10); len(list4) != 3 {
 		t.Fatalf("expected still 3 jobs on tick 4, got %d", len(list4))
 	}
 }
 
 func TestWatcherConvertibleFormatsAndBookletGuard(t *testing.T) {
-	tmp := t.TempDir()
-	database, err := db.Open(filepath.Join(tmp, "watch_conv.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-
-	watchDir := filepath.Join(tmp, "inbox")
-	_ = os.MkdirAll(watchDir, 0o755)
-	lib := &library.Service{BooksDir: filepath.Join(tmp, "books"), DB: database}
-	jm := jobs.NewManager(database, lib, stubWorker{}, nil, jobs.NewHub())
-	defer jm.Close()
-	w := NewWatcher(watchDir, database, jm)
+	watchDir, database, w := newWatchEnv(t)
 
 	// 1. Loose convertible ebook (.azw3) and loose .pdf -> extract
 	_ = os.WriteFile(filepath.Join(watchDir, "Kindle Book.azw3"), []byte("azw3-bytes"), 0o644)
@@ -244,8 +234,8 @@ func TestWatcherConvertibleFormatsAndBookletGuard(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(pairedAZW3, "book.azw3"), []byte("azw3-data"), 0o644)
 	_ = os.WriteFile(filepath.Join(pairedAZW3, "01.mp3"), []byte("mp3-data"), 0o644)
 
-	w.scanOnce() // tick 1: record sizes
-	w.scanOnce() // tick 2: stable -> enqueue
+	w.ScanOnce() // tick 1: record sizes
+	w.ScanOnce() // tick 2: stable -> enqueue
 
 	list, _ := database.ListJobs(20)
 	if len(list) != 4 {
@@ -276,8 +266,8 @@ func TestWatcherConvertibleFormatsAndBookletGuard(t *testing.T) {
 	audioOnlyDir := filepath.Join(watchDir, "Audio Without Booklet Copy")
 	_ = os.MkdirAll(audioOnlyDir, 0o755)
 	_ = os.WriteFile(filepath.Join(audioOnlyDir, "01.mp3"), []byte("mp3-data"), 0o644)
-	w.scanOnce()
-	w.scanOnce()
+	w.ScanOnce()
+	w.ScanOnce()
 	if dupList, _ := database.ListJobs(20); len(dupList) != 4 {
 		t.Fatalf("expected audiobook folder without companion PDF/TXT to deduplicate against Audio With Booklet, got %d jobs", len(dupList))
 	}
@@ -287,8 +277,8 @@ func TestWatcherConvertibleFormatsAndBookletGuard(t *testing.T) {
 	_ = os.MkdirAll(docFolder, 0o755)
 	_ = os.WriteFile(filepath.Join(docFolder, "README.txt"), []byte("notes"), 0o644)
 	_ = os.WriteFile(filepath.Join(docFolder, "Report.pdf"), []byte("%PDF-1.4"), 0o644)
-	w.scanOnce()
-	w.scanOnce()
+	w.ScanOnce()
+	w.ScanOnce()
 	list2, _ := database.ListJobs(20)
 	foundReport := false
 	for _, j := range list2 {

@@ -8,10 +8,13 @@ import type {
   SeriesOrderPreview,
   SeriesSummary,
 } from './api';
+import { fmtSeq, normalizeTags, parseSequenceDraft } from './format.ts';
 
 export const DEFAULT_ORGANIZE_LIST_LIMIT = 40;
 
-const SUGGESTED_SHELVES = ['kids', 'family', 'fiction', 'nonfiction'] as const;
+export const SUGGESTED_SHELVES = ['kids', 'family', 'fiction', 'nonfiction'] as const;
+
+export { parseSequenceDraft as parseOrderSequenceDraft };
 
 export type CollectionKind = 'manual' | 'universe' | 'catalog';
 
@@ -98,24 +101,9 @@ export interface ShelfCoverage {
   hints: Record<string, string>;
 }
 
-/**
- * Strict series book number parser shared with Book settings:
- * empty -> 0 (unnumbered), "2", "2.5", "2,5" or "2." -> number, anything else -> null.
- */
-export function parseOrderSequenceDraft(raw: string): number | null {
-  const s = (raw || '').trim();
-  if (!s) return 0;
-  return /^\d{1,4}([.,]\d{0,2})?$/.test(s) ? Number(s.replace(',', '.')) : null;
-}
-
-function formatOrderSequence(seq?: number): string {
-  if (!seq || !Number.isFinite(seq) || seq <= 0) return '';
-  return String(Number(seq.toFixed(2)));
-}
-
 export function formatOrderNumberDisplay(seq?: number): string {
-  if (!seq || !Number.isFinite(seq) || seq <= 0) return '—';
-  return `#${Number(seq.toFixed(2))}`;
+  const formatted = fmtSeq(seq);
+  return formatted ? `#${formatted}` : '—';
 }
 
 function normalizeCollectionKind(raw?: string): CollectionKind {
@@ -127,8 +115,6 @@ function carryText(current: string, prevSaved: string, nextSaved: string): strin
   if (current.trim() !== prevSaved.trim()) return current;
   return prevSaved === nextSaved ? current : nextSaved;
 }
-
-/* ── Series details ──────────────────────────────────────────────────────── */
 
 export function draftFromSeries(
   series: Pick<SeriesSummary, 'name' | 'description'>
@@ -177,13 +163,11 @@ export function rebaseSeriesDetailsDraft(
   };
 }
 
-/* ── Series book order ───────────────────────────────────────────────────── */
-
 export function orderDraftFromSeriesBooks(
   entries: readonly SeriesBookEntry[]
 ): SeriesOrderDraftItem[] {
   return (entries || []).map((e) => {
-    const seqText = formatOrderSequence(e.sequence);
+    const seqText = fmtSeq(e.sequence);
     const yr = e.book.year || 0;
     return {
       book_slug: e.book.slug,
@@ -207,7 +191,7 @@ export function validateSeriesOrderDraft(
   for (const item of draft) {
     const trimmed = (item.sequence || '').trim();
     if (trimmed === item.origSequenceText) continue;
-    if (parseOrderSequenceDraft(item.sequence) === null) {
+    if (parseSequenceDraft(item.sequence) === null) {
       errors[item.book_slug] = 'Enter a number, like 2 or 2.5';
     }
   }
@@ -218,7 +202,7 @@ export function validateSeriesOrderDraft(
  * two decimals at most, and reading that text back would round a saved 1.125 to 1.13. */
 function orderDraftSequence(item: SeriesOrderDraftItem): number {
   if ((item.sequence || '').trim() === item.origSequenceText) return item.origSeq;
-  const parsed = parseOrderSequenceDraft(item.sequence);
+  const parsed = parseSequenceDraft(item.sequence);
   return parsed !== null ? parsed : item.origSeq;
 }
 
@@ -283,8 +267,8 @@ export function sortAndNumberOrderDraftByYear(
     const yb = b.year || 0;
     if ((ya > 0) !== (yb > 0)) return ya > 0 ? -1 : 1;
     if (ya !== yb) return ya - yb;
-    const pa = parseOrderSequenceDraft(a.sequence);
-    const pb = parseOrderSequenceDraft(b.sequence);
+    const pa = parseSequenceDraft(a.sequence);
+    const pb = parseSequenceDraft(b.sequence);
     const sa = pa && pa > 0 ? pa : 99999;
     const sb = pb && pb > 0 ? pb : 99999;
     if (sa !== sb) return sa - sb;
@@ -328,7 +312,7 @@ export function moveOrderDraftItem(
 }
 
 function positiveOrderSequence(raw: string): number | null {
-  const n = parseOrderSequenceDraft(raw);
+  const n = parseSequenceDraft(raw);
   return n !== null && n > 0 ? n : null;
 }
 
@@ -390,7 +374,7 @@ export function applySyncPreviewToOrderDraft(
     if (!sug) return item;
     const nextSeq =
       sug.suggested_sequence && sug.suggested_sequence > 0
-        ? formatOrderSequence(sug.suggested_sequence)
+        ? fmtSeq(sug.suggested_sequence)
         : item.sequence;
     const nextYear =
       applyYears && sug.suggested_year && sug.suggested_year > 0 ? sug.suggested_year : item.year;
@@ -408,8 +392,8 @@ export function applySyncPreviewToOrderDraft(
     };
   });
   updated.sort((a, b) => {
-    const pa = parseOrderSequenceDraft(a.sequence) || 0;
-    const pb = parseOrderSequenceDraft(b.sequence) || 0;
+    const pa = parseSequenceDraft(a.sequence) || 0;
+    const pb = parseSequenceDraft(b.sequence) || 0;
     if ((pa > 0) !== (pb > 0)) return pa > 0 ? -1 : 1;
     if (pa !== pb) return pa - pb;
     const ya = a.year || 0;
@@ -444,7 +428,7 @@ export function rebaseSeriesOrderDraft(
     if (!fresh) continue;
     const freshYear = fresh.book.year || 0;
     const freshSeq = fresh.sequence > 0 ? fresh.sequence : 0;
-    const freshSeqText = formatOrderSequence(freshSeq);
+    const freshSeqText = fmtSeq(freshSeq);
     const seqTouched = item.sequence.trim() !== item.origSequenceText;
     const yearTouched = item.year !== item.origYear;
     kept.push({
@@ -469,8 +453,6 @@ export function rebaseSeriesOrderDraft(
   }
   return kept;
 }
-
-/* ── Collection details ──────────────────────────────────────────────────── */
 
 export function draftFromCollection(
   col: Pick<CollectionSummary, 'name' | 'description' | 'kind'>
@@ -526,8 +508,6 @@ export function rebaseCollectionDetailsDraft(
   };
 }
 
-/* ── Author details ──────────────────────────────────────────────────────── */
-
 export function draftFromAuthor(
   author: Pick<AuthorSummary, 'name' | 'bio'>
 ): AuthorDetailsDraft {
@@ -575,8 +555,6 @@ export function rebaseAuthorDetailsDraft(
   };
 }
 
-/* ── Shelf coverage & member resolution ──────────────────────────────────── */
-
 export function computeShelfCoverage(
   books: ReadonlyArray<{ tags?: readonly string[] }>,
   allTags: readonly string[] = []
@@ -585,17 +563,12 @@ export function computeShelfCoverage(
   const counts = new Map<string, number>();
   const choiceSet = new Set<string>(SUGGESTED_SHELVES);
 
-  for (const raw of allTags) {
-    const t = raw.trim().toLowerCase();
-    if (t) choiceSet.add(t);
+  for (const t of normalizeTags(allTags)) {
+    choiceSet.add(t);
   }
 
   for (const b of books) {
-    const seenInBook = new Set<string>();
-    for (const raw of b.tags || []) {
-      const t = raw.trim().toLowerCase();
-      if (!t || seenInBook.has(t)) continue;
-      seenInBook.add(t);
+    for (const t of normalizeTags(b.tags)) {
       choiceSet.add(t);
       counts.set(t, (counts.get(t) || 0) + 1);
     }
@@ -642,8 +615,6 @@ export function resolveCollectionMemberBooks(
   }
   return out;
 }
-
-/* ── Search filters & job / copy helpers ─────────────────────────────────── */
 
 export function filterBooksToAddToSeries(
   allBooks: readonly BookSummary[],

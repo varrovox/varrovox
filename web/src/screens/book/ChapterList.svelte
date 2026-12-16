@@ -1,6 +1,7 @@
 <script lang="ts">
-  import type { BookDetail } from '../../lib/api';
+  import type { AlignmentChapter, AlignmentFile, BookDetail } from '../../lib/api';
   import { pushBackLayer } from '../../lib/backStack';
+  import { handleNavLink } from '../../lib/router';
   import {
     computeChapterAvailability,
     filterBookChapters,
@@ -11,8 +12,9 @@
     type BookPositionInfo,
     type ChapterFilter,
   } from '../../lib/book';
-  import { Button, Field, IconButton } from '../../lib/ui';
-  import ChapterRow from './ChapterRow.svelte';
+  import { Button } from '../../lib/ui';
+  import ChapterRow from '../../components/ChapterRow.svelte';
+  import SearchInput from '../../components/SearchInput.svelte';
 
   interface Props {
     slug: string;
@@ -23,6 +25,7 @@
     isOffline: boolean;
     hasOfflineRecord: boolean;
     savedAudioFiles: ReadonlySet<string>;
+    alignment?: AlignmentFile | null;
     onOpenChapter: (chapterFile: string) => void;
   }
 
@@ -35,14 +38,20 @@
     isOffline,
     hasOfflineRecord,
     savedAudioFiles,
+    alignment = null,
     onOpenChapter,
   }: Props = $props();
 
+  let alignmentByFile = $derived.by(() => {
+    const map = new Map<string, AlignmentChapter>();
+    for (const ch of alignment?.chapters || []) map.set(ch.file, ch);
+    return map;
+  });
+
   let chapterQuery = $state('');
   let chapterFilter = $state<ChapterFilter>('all');
-  let searchWrapEl = $state<HTMLDivElement | null>(null);
+  let searchRef = $state<SearchInput | null>(null);
 
-  // Reset filter state when navigating to a different book
   $effect(() => {
     void slug;
     chapterQuery = '';
@@ -54,8 +63,7 @@
     if (!searchActive) return;
     return pushBackLayer(() => {
       chapterQuery = '';
-      const input = searchWrapEl?.querySelector('input');
-      if (input instanceof HTMLElement) input.blur();
+      searchRef?.blur();
     });
   });
 
@@ -81,12 +89,6 @@
     chapterQuery = '';
     chapterFilter = 'all';
   }
-
-  function handleChapterLink(e: MouseEvent, file: string) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    onOpenChapter(file);
-  }
 </script>
 
 <section class="chapters-section" aria-labelledby="book-chapters-heading">
@@ -100,31 +102,14 @@
 
     {#if showControls}
       <div class="chapters-controls">
-        <div
-          class={['chapters-search', { 'chapters-search-has-value': Boolean(chapterQuery) }]}
-          bind:this={searchWrapEl}
-        >
-          <Field
-            label="Filter chapters"
-            hideLabel
-            type="search"
-            inputmode="search"
-            enterkeyhint="search"
-            leadingIcon="search"
-            placeholder="Filter chapters"
-            bind:value={chapterQuery}
-          />
-          {#if chapterQuery}
-            <span class="chapters-search-clear">
-              <IconButton
-                icon="x"
-                label="Clear chapter filter"
-                variant="ghost"
-                onclick={() => (chapterQuery = '')}
-              />
-            </span>
-          {/if}
-        </div>
+        <SearchInput
+          bind:this={searchRef}
+          label="Filter chapters"
+          placeholder="Filter chapters"
+          clearLabel="Clear chapter filter"
+          focusOnClear={false}
+          bind:value={chapterQuery}
+        />
       </div>
     {/if}
   </div>
@@ -180,6 +165,7 @@
           hasEPUB: flags.hasEPUB,
           hasOfflineRecord,
           savedAudioFiles,
+          alignmentChapter: alignmentByFile.get(ch.file) ?? null,
         })}
         {@const durationText =
           ch.rendered && ch.duration_ms > 0
@@ -206,7 +192,7 @@
             ? `#/books/${encodeURIComponent(slug)}/listen/${encodeURIComponent(ch.file)}`
             : undefined}
           onclick={!flags.isLegacy && avail.canOpen
-            ? (e) => handleChapterLink(e, ch.file)
+            ? (e) => handleNavLink(e, () => onOpenChapter(ch.file))
             : undefined}
         />
       {/each}
@@ -252,32 +238,6 @@
 
   .chapters-controls {
     width: 100%;
-  }
-
-  .chapters-search {
-    position: relative;
-    width: 100%;
-  }
-
-  .chapters-search-clear {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: inline-flex;
-  }
-
-  .chapters-search :global(.vv-control::-webkit-search-cancel-button),
-  .chapters-search :global(.vv-control::-webkit-search-decoration) {
-    -webkit-appearance: none;
-    appearance: none;
-  }
-
-  .chapters-search :global(.vv-control:focus-visible) {
-    border-color: var(--color-line);
-  }
-
-  .chapters-search-has-value :global(.vv-control) {
-    padding-right: var(--space-10);
   }
 
   .chapters-filter-bar {

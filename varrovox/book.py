@@ -1,12 +1,33 @@
-"""Book folder layout and book.toml loading."""
+"""Zero-ML book folder layout, TOML I/O, slug/path helpers, and atomic file primitives."""
+from __future__ import annotations
+
+import hashlib
+import json
 import os
 import re
+import shutil
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
+
+DEFAULT_VOICE = "bm_lewis"
+DEFAULT_LANG = "b"
+DEFAULT_SPEED = 1.0
+DEFAULT_PAUSES: dict[str, float] = {
+    "heading": 1.0,
+    "subheading": 0.8,
+    "paragraph": 0.5,
+    "section": 1.4,
+    "chapter_start": 0.5,
+    "chapter_end": 2.0,
+}
+
 _TOML_BAD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+SAFE_SLUG_RE = re.compile(r"[a-zA-Z0-9._-]+")  # mirrors library.ValidateSlug in the Go server
 
 
 def env_get(suffix: str, default: str = "") -> str:
@@ -23,18 +44,264 @@ LEXICONS = Path(env_get("LEXICONS_DIR") or (ROOT / "lexicons"))
 CACHE = Path(env_get("CACHE_DIR") or (ROOT / "cache"))
 
 
+def slugify(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower().replace("’", "").replace("'", "")).strip("-")
+
+
+def book_slug(title: str) -> str:
+    """Slug for a book directory. Never empty: titles with no ASCII letters/digits
+    (e.g. CJK or Cyrillic) get a stable hash so they can't resolve to the books/ root."""
+    return slugify(title) or "book-" + hashlib.sha1(title.encode("utf-8")).hexdigest()[:10]
+
+
+def validate_slug(slug: str) -> str:
+    if slug in ("", ".", "..") or not SAFE_SLUG_RE.fullmatch(slug):
+        raise ValueError(f"invalid slug {slug!r}")
+    return slug
+
+
+def safe_name(s: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "-", (s or "").replace(": ", " - ")).strip(" .")
+    if cleaned in ("", ".", ".."):
+        return "book"
+    return cleaned
+
+
+def chapter_slug_stem(
+    index: int,
+    title: str,
+    used: set[str],
+    *,
+    width: int = 2,
+    fallback: str = "chapter",
+) -> str:
+    """Return a unique numbered chapter filename stem like `01-the-beginning`."""
+    base_slug = slugify(title.replace("Chapter ", "ch ")) or fallback
+    stem = f"{index:0{width}d}-{base_slug}"
+    if stem in used:
+        suffix = 2
+        while f"{index:0{width}d}-{base_slug}-{suffix}" in used:
+            suffix += 1
+        stem = f"{index:0{width}d}-{base_slug}-{suffix}"
+    used.add(stem)
+    return stem
+
+
+def sanitize_toml_ctrl(s: str) -> str:
+    return _TOML_BAD_CTRL_RE.sub("", s)
+
+
+def toml_str(s: str) -> str:
+    # JSON allows raw 0x7F (DEL), whereas TOML 1.0 forbids unescaped 0x7F in basic strings.
+    return json.dumps(s, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    atomic_write_bytes(path, text.encode(encoding))
+
+
+def atomic_write_json(path: Path, payload: object, *, indent: int | None = 2) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, indent=indent)
+    if indent is not None:
+        encoded += "\n"
+    atomic_write_text(path, encoded)
+
+
+def emit_event(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def resolve_book_dir(ref: str, *, books_dir: Path | None = None) -> Path:
+    d = Path(ref)
+    if not (d / "book.toml").exists():
+        d = (books_dir if books_dir is not None else BOOKS) / ref
+    return d
+
+
+def read_book_toml(path: Path) -> dict:
+    raw = path.read_text(encoding="utf-8")
+    return tomllib.loads(sanitize_toml_ctrl(raw))
+
+
+def format_pauses_toml(pauses: dict[str, float] | None = None, *, commented: bool = False) -> list[str]:
+    vals = pauses if pauses is not None else DEFAULT_PAUSES
+    header = "[pauses]             # seconds" if commented else "[pauses]"
+    return [header, *(f"{k} = {v}" for k, v in vals.items())]
+
+
+def write_book_toml(
+    path: Path,
+    *,
+    header_comment: str,
+    title: str,
+    author: str,
+    chapters: Iterable[tuple[str, str]],
+    subtitle: str = "",
+    narrator: str | None = None,
+    audio_source: str | None = None,
+    series: str = "",
+    series_index: float = 0.0,
+    source_epub: str | None = None,
+    source_format: str | None = None,
+    conversion_warnings: list[str] | None = None,
+    year: int = 0,
+    genre: str = "",
+    language: str = "en",
+    isbn: str = "",
+    identifiers: list[str] | None = None,
+    description: str = "",
+    cover: str = "",
+    voice: str = DEFAULT_VOICE,
+    lang: str = DEFAULT_LANG,
+    speed: float = DEFAULT_SPEED,
+    lexicons: list[str] | None = None,
+    include_pauses: bool = False,
+    commented_defaults: bool = False,
+) -> None:
+    """Serialize a canonical `book.toml` atomically."""
+    safe_comment = re.sub(r"[\x00-\x1f\x7f]+", " ", header_comment)
+    lines = [
+        f"# {safe_comment}",
+        f"title = {toml_str(sanitize_toml_ctrl(title))}",
+        f"subtitle = {toml_str(sanitize_toml_ctrl(subtitle))}",
+        f"author = {toml_str(sanitize_toml_ctrl(author))}",
+    ]
+    if narrator is not None:
+        lines.append(f"narrator = {toml_str(sanitize_toml_ctrl(narrator))}")
+    if audio_source is not None:
+        lines.append(f"audio_source = {toml_str(sanitize_toml_ctrl(audio_source))}")
+    series_clean = sanitize_toml_ctrl(series)
+    if series_clean:
+        lines.append(f"series = {toml_str(series_clean)}")
+        if series_index > 0:
+            idx_val = int(series_index) if float(series_index).is_integer() else series_index
+            lines.append(f"series_index = {idx_val}")
+    if source_epub:
+        lines.append(f"source_epub = {toml_str(source_epub)}")
+    if source_format and source_format != "epub":
+        lines.append(f"source_format = {toml_str(sanitize_toml_ctrl(source_format))}")
+    if conversion_warnings:
+        warns = "[" + ", ".join(toml_str(sanitize_toml_ctrl(w)) for w in conversion_warnings) + "]"
+        lines.append(f"conversion_warnings = {warns}")
+
+    ids_toml = "[" + ", ".join(toml_str(sanitize_toml_ctrl(x)) for x in (identifiers or [])) + "]"
+    lex_toml = "[" + ", ".join(toml_str(sanitize_toml_ctrl(x)) for x in (lexicons or [])) + "]"
+    lines += [
+        f"year = {int(year)}",
+        f"genre = {toml_str(sanitize_toml_ctrl(genre))}",
+        f"language = {toml_str(sanitize_toml_ctrl(language or 'en'))}",
+        f"isbn = {toml_str(sanitize_toml_ctrl(isbn))}",
+        f"identifiers = {ids_toml}",
+        f"description = {toml_str(sanitize_toml_ctrl(description))}",
+        f"cover = {toml_str(sanitize_toml_ctrl(cover))}",
+        "",
+    ]
+    if commented_defaults:
+        lines += [
+            f"voice = {toml_str(voice)}   # Kokoro voice (bm_* / bf_* British, am_* / af_* American)",
+            f"lang = {toml_str(lang)}           # G2P dialect: \"a\" American, \"b\" British (match the voice)",
+            f"speed = {speed}",
+            f"lexicons = {lex_toml}        # shared files in lexicons/<name>.toml; this book's lexicon.toml is applied last",
+        ]
+    else:
+        lines += [
+            f"voice = {toml_str(voice)}",
+            f"lang = {toml_str(lang)}",
+            f"speed = {speed}",
+            f"lexicons = {lex_toml}",
+        ]
+    if include_pauses:
+        lines.append("")
+        lines.extend(format_pauses_toml(commented=commented_defaults))
+    for cname, cfile in chapters:
+        lines += ["", "[[chapters]]", f"title = {toml_str(cname)}", f"file = {toml_str(cfile)}"]
+    atomic_write_text(path, "\n".join(lines) + "\n")
+
+
+def patch_book_toml(
+    path: Path,
+    updates: dict[str, str],
+    *,
+    after_key: str = "author",
+    only_if_empty: set[str] | None = None,
+) -> None:
+    """In-place upsert of top-level TOML key/value lines while preserving user edits and comments.
+
+    `updates` maps TOML key names to already-formatted TOML value strings (e.g. `toml_str(...)`).
+    Uses callable `re.sub` replacements so backslashes in values are never interpreted as escapes.
+    """
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    empty_only = only_if_empty or set()
+
+    for key, value_toml in updates.items():
+        replacement = f"{key} = {value_toml}"
+        if key in empty_only:
+            empty_pat = re.compile(rf'(?m)^{re.escape(key)}\s*=\s*""\s*$')
+            if empty_pat.search(text):
+                text = empty_pat.sub(lambda _m, r=replacement: r, text, count=1)
+            continue
+        pat = re.compile(rf"(?m)^{re.escape(key)}\s*=.*$")
+        if pat.search(text):
+            text = pat.sub(lambda _m, r=replacement: r, text, count=1)
+            continue
+        anchor = re.compile(rf"(?m)^({re.escape(after_key)}\s*=.*)$")
+        if anchor.search(text):
+            text = anchor.sub(lambda m, r=replacement: f"{m.group(1)}\n{r}", text, count=1)
+        else:
+            text = f"{replacement}\n" + text
+
+    atomic_write_text(path, text)
+
+
+def load_segments_index(book: "Book") -> dict[str, dict]:
+    if not book.segments_path.exists():
+        return {}
+    data = json.loads(book.segments_path.read_text(encoding="utf-8"))
+    return {s["id"]: s for s in data.get("segments", []) if s.get("id")}
+
+
+def publish_output_dir(book: "Book", format_dir: str) -> Path:
+    m = book.meta
+    author = safe_name(m.get("author") or "Unknown Author")
+    title = m["title"]
+    title_dir = safe_name(f"{title} ({m['year']})" if m.get("year") else title)
+    return book.out / format_dir / author / title_dir
+
+
+def clear_stale_outputs(book_or_dir: "Book | Path", *, include_audio: bool = False) -> None:
+    out_dir = book_or_dir.out if isinstance(book_or_dir, Book) else (Path(book_or_dir) / "out")
+    names = ("audio", "wav", "m4b", "mp3", "readaloud") if include_audio else ("wav", "m4b", "mp3", "readaloud")
+    for name in names:
+        stale_dir = out_dir / name
+        if stale_dir.exists():
+            shutil.rmtree(stale_dir, ignore_errors=True)
+
+
 @dataclass
 class Book:
     dir: Path
     meta: dict
 
     @classmethod
-    def load(cls, ref: str) -> "Book":
-        d = Path(ref)
-        if not (d / "book.toml").exists():
-            d = BOOKS / ref
-        raw = (d / "book.toml").read_text(encoding="utf-8")
-        return cls(d.resolve(), tomllib.loads(_TOML_BAD_CTRL_RE.sub("", raw)))
+    def load(cls, ref: str | Path, *, books_dir: Path | None = None) -> "Book":
+        d = resolve_book_dir(str(ref), books_dir=books_dir)
+        return cls(d.resolve(), read_book_toml(d / "book.toml"))
 
     @property
     def chapters(self) -> list[dict]:
@@ -80,10 +347,6 @@ class Book:
         return str(self.meta.get("audio_source") or "tts").strip().lower() or "tts"
 
     @property
-    def series(self) -> str:
-        return str(self.meta.get("series") or "").strip()
-
-    @property
     def narrator(self) -> str:
         return str(self.meta.get("narrator") or "").strip()
 
@@ -124,18 +387,13 @@ class Book:
             return m4a
         return wav
 
-    def lexicon_paths(self) -> list[Path]:
-        paths = [LEXICONS / f"{name}.toml" for name in self.meta.get("lexicons", [])]
+    def lexicon_paths(self, lexicons_dir: Path | None = None, *, ignore_missing: bool = False) -> list[Path]:
+        base = lexicons_dir if lexicons_dir is not None else LEXICONS
+        paths = [base / f"{name}.toml" for name in self.meta.get("lexicons", [])]
+        if ignore_missing:
+            paths = [p for p in paths if p.exists()]
         own = self.dir / "lexicon.toml"
         return paths + ([own] if own.exists() else [])
 
     def pause(self, kind: str) -> float:
-        defaults = {
-            "heading": 1.0,
-            "subheading": 0.8,
-            "paragraph": 0.5,
-            "section": 1.4,
-            "chapter_start": 0.5,
-            "chapter_end": 2.0,
-        }
-        return float(self.meta.get("pauses", {}).get(kind, defaults[kind]))
+        return float(self.meta.get("pauses", {}).get(kind, DEFAULT_PAUSES[kind]))

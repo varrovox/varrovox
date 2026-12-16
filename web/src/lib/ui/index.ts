@@ -3,7 +3,6 @@ export { default as Icon } from './Icon.svelte';
 export { default as Button } from './Button.svelte';
 export { default as IconButton } from './IconButton.svelte';
 export { default as Field, type FieldOption } from './Field.svelte';
-export { default as Select, type SelectOption } from './Select.svelte';
 export { default as Dialog } from './Dialog.svelte';
 export { default as ConfirmDialog } from './ConfirmDialog.svelte';
 export { default as Disclosure } from './Disclosure.svelte';
@@ -24,5 +23,6 @@ export {
   focusIsLost,
   focusPageHeading,
   focusRespectingModality,
+  hasOpenDialog,
   type FocusDescriptor,
-} from './focus';
+} from '../focus';

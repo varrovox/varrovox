@@ -1,16 +1,15 @@
 <script lang="ts">
+  import type { ShelfDensity } from '../../lib/format';
+  import { normalizeGenreKey, UNCATEGORIZED_GENRE, type GenreOption } from '../../lib/genre';
   import {
     SORT_OPTIONS,
-    UNCATEGORIZED_GENRE,
     type FormatCounts,
     type FormatFilter,
-    type GenreOption,
     type ReadFilter,
-    type ShelfDensity,
     type SortKey,
   } from '../../lib/shelf';
-  import { normalizeGenreKey } from '../../lib/genre';
   import { Button, Dialog, RadioList, ToggleRow, type RadioOption } from '../../lib/ui';
+  import GenrePicker from '../../components/GenrePicker.svelte';
 
   interface Props {
     open?: boolean;
@@ -35,7 +34,6 @@
     onClearFilters: () => void;
   }
 
-  const MAX_INLINE_GENRES = 8;
   const MAX_INLINE_TAGS = 8;
 
   let {
@@ -61,7 +59,6 @@
     onClearFilters,
   }: Props = $props();
 
-  let showAllGenres = $state(false);
   let showAllTags = $state(false);
 
   let sortOptions = $derived<RadioOption[]>(
@@ -94,20 +91,6 @@
   let activeGenreKey = $derived(
     activeGenre && activeGenre !== UNCATEGORIZED_GENRE ? normalizeGenreKey(activeGenre) : ''
   );
-
-  let visibleGenres = $derived.by(() => {
-    if (showAllGenres || availableGenres.length <= MAX_INLINE_GENRES) return availableGenres;
-    const top = availableGenres.slice(0, MAX_INLINE_GENRES);
-    if (activeGenreKey) {
-      const activeMatch = availableGenres.find((g) => g.key === activeGenreKey);
-      if (activeMatch && !top.some((g) => g.key === activeGenreKey)) {
-        return [...top, activeMatch];
-      }
-    }
-    return top;
-  });
-
-  let hiddenGenreCount = $derived(Math.max(0, availableGenres.length - visibleGenres.length));
 
   let visibleTags = $derived.by(() => {
     if (showAllTags || availableTags.length <= MAX_INLINE_TAGS) return availableTags;
@@ -168,49 +151,21 @@
   {#if availableGenres.length > 0}
     <section class="vo-section">
       <h3 class="vo-heading">Genre</h3>
-      <div class="vo-tags" role="group" aria-label="Filter by genre">
-        {#each visibleGenres as genre (genre.key)}
-          {@const isActive = activeGenreKey === genre.key}
-          <button
-            type="button"
-            class={['vo-tag', { 'vo-tag-active': isActive }]}
-            aria-pressed={isActive}
-            onclick={() => (activeGenre = isActive ? '' : genre.name)}
-          >
-            <span>{genre.name}</span>
-            <span class="vo-chip-count">{genre.count}</span>
-          </button>
-        {/each}
-        {#if hiddenGenreCount > 0}
-          <button
-            type="button"
-            class="vo-tag vo-tag-more"
-            onclick={() => (showAllGenres = true)}
-          >
-            +{hiddenGenreCount} more
-          </button>
-        {:else if showAllGenres && availableGenres.length > MAX_INLINE_GENRES}
-          <button
-            type="button"
-            class="vo-tag vo-tag-more"
-            onclick={() => (showAllGenres = false)}
-          >
-            Show fewer
-          </button>
-        {/if}
-        {#if uncategorizedGenreCount > 0}
-          {@const noGenreActive = activeGenre === UNCATEGORIZED_GENRE}
-          <button
-            type="button"
-            class={['vo-tag vo-tag-muted', { 'vo-tag-active': noGenreActive }]}
-            aria-pressed={noGenreActive}
-            onclick={() => (activeGenre = noGenreActive ? '' : UNCATEGORIZED_GENRE)}
-          >
-            <span>No genre</span>
-            <span class="vo-chip-count">{uncategorizedGenreCount}</span>
-          </button>
-        {/if}
-      </div>
+      <GenrePicker
+        mode="single"
+        choices={availableGenres}
+        activeKey={activeGenreKey}
+        maxInline={8}
+        label="Filter by genre"
+        uncategorizedCount={uncategorizedGenreCount}
+        uncategorizedActive={activeGenre === UNCATEGORIZED_GENRE}
+        onSelect={(choice) => {
+          activeGenre = activeGenreKey === choice.key ? '' : choice.name;
+        }}
+        onToggleUncategorized={() => {
+          activeGenre = activeGenre === UNCATEGORIZED_GENRE ? '' : UNCATEGORIZED_GENRE;
+        }}
+      />
     </section>
   {/if}
 
@@ -322,29 +277,12 @@
       color var(--duration-press) var(--ease-out);
   }
 
-  .vo-tag-muted {
-    border-style: dashed;
-    color: var(--color-ink-secondary);
-  }
-
-  .vo-chip-count {
-    font-size: var(--text-xs);
-    font-weight: var(--weight-regular);
-    color: var(--color-ink-tertiary);
-    font-variant-numeric: tabular-nums;
-  }
-
   .vo-tag-active {
     background: var(--color-btn-bg);
     border-color: var(--color-btn-bg);
     border-style: solid;
     color: var(--color-btn-ink);
     font-weight: var(--weight-semibold);
-  }
-
-  .vo-tag-active .vo-chip-count {
-    color: var(--color-btn-ink);
-    opacity: 0.75;
   }
 
   .vo-tag-more {

@@ -3,7 +3,8 @@
   import type { ChapterScriptView, JobRow, ProposalRow, SayOverride } from '../../lib/api';
   import type { AudioPreviewController } from '../../lib/audioPreview.svelte';
   import { sliceStudioWindow, STUDIO_PAGE_SIZE, summarizeProposal } from '../../lib/studio';
-  import { Button, ConfirmDialog, ProgressBar, focusIsLost } from '../../lib/ui';
+  import { Button, ConfirmDialog, focusIsLost } from '../../lib/ui';
+  import JobProgressCard from '../../components/JobProgressCard.svelte';
 
   interface Props {
     proposals: readonly ProposalRow[];
@@ -73,18 +74,11 @@
 </script>
 
 {#if prepJob}
-  <div class="sg-progress" role="status">
-    <div class="sg-progress-head">
-      <span>{prepJob.progress_msg || 'Suggesting pronunciation fixes…'}</span>
-      {#if prepJob.status === 'running' && prepJob.progress_pct > 0}
-        <span class="sg-pct">{Math.round(prepJob.progress_pct)}%</span>
-      {/if}
-    </div>
-    <ProgressBar
+  <div class="sg-progress">
+    <JobProgressCard
+      job={prepJob}
+      fallbackMessage="Suggesting pronunciation fixes…"
       label="Suggesting pronunciation fixes"
-      tone="neutral"
-      value={prepJob.progress_pct || 0}
-      indeterminate={prepJob.status === 'queued' || (prepJob.progress_pct || 0) <= 0}
     />
   </div>
 {/if}
@@ -264,27 +258,8 @@
 
 <style>
   .sg-progress {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
     padding: var(--space-4) 0;
     border-bottom: var(--border-hairline) solid var(--color-line);
-  }
-
-  .sg-progress-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--space-2);
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    color: var(--color-ink-secondary);
-  }
-
-  .sg-pct {
-    font-size: var(--text-xs);
-    color: var(--color-ink-tertiary);
-    font-variant-numeric: tabular-nums;
   }
 
   .sg-bulk {

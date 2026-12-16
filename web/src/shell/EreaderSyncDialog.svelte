@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
-  import { getMySync, rotateMySync, type SyncConfig } from '../lib/api';
+  import { api, type SyncConfig } from '../lib/api';
+  import { createCopyFeedback, selectOnFocus } from '../lib/clipboard.svelte';
   import { Button, ConfirmDialog, Dialog, Field, Skeleton } from '../lib/ui';
 
   interface Props {
@@ -14,10 +14,11 @@
   let loading = $state(false);
   let rotating = $state(false);
   let errMsg = $state('');
-  let copiedKey = $state('');
-  let copyAnnouncement = $state('');
   let confirmResetOpen = $state(false);
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  const copyFeedback = createCopyFeedback({
+    durationMs: 1800,
+    onNotify: (msg, isErr) => onNotify(msg, isErr),
+  });
 
   let wasOpen = false;
   $effect(() => {
@@ -33,7 +34,7 @@
     loading = true;
     errMsg = '';
     try {
-      cfg = await getMySync();
+      cfg = await api.getMySync();
     } catch (e: unknown) {
       errMsg = e instanceof Error && e.message ? e.message : 'Failed to load sync settings';
     } finally {
@@ -41,45 +42,15 @@
     }
   }
 
-  async function copyText(key: string, label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      copiedKey = key;
-      copyAnnouncement = `${label} copied`;
-      if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => {
-        copyTimer = null;
-        if (copiedKey === key) copiedKey = '';
-        copyAnnouncement = '';
-      }, 1800);
-    } catch {
-      onNotify('Could not copy to clipboard', true);
-    }
-  }
-
-  function handleFieldFocus(e: FocusEvent) {
-    const target = e.target;
-    if (target instanceof HTMLInputElement) {
-      target.select();
-    }
-  }
-
   async function confirmRotate() {
     rotating = true;
     try {
-      cfg = await rotateMySync();
+      cfg = await api.rotateMySync();
       onNotify('E-reader links reset');
     } finally {
       rotating = false;
     }
   }
-
-  onDestroy(() => {
-    if (copyTimer) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
-    }
-  });
 </script>
 
 {#snippet syncFooter()}
@@ -104,11 +75,11 @@
   placement="center"
   footer={cfg ? syncFooter : undefined}
 >
-  <span class="sync-sr-only" aria-live="polite">{copyAnnouncement}</span>
+  <span class="sr-only" aria-live="polite">{copyFeedback.announcement}</span>
 
   {#if loading && !cfg}
     <div class="sync-loading" role="status">
-      <span class="sync-sr-only">Loading e-reader sync links</span>
+      <span class="sr-only">Loading e-reader sync links</span>
       <Skeleton variant="line" width="short" size="sm" />
       <Skeleton variant="line" width="full" size="md" />
       <Skeleton variant="line" width="title" size="sm" />
@@ -127,32 +98,32 @@
         then choose <strong>Custom sync server</strong> under <strong>Progress sync</strong>.
       </p>
 
-      <div class="sync-field-row" onfocusin={handleFieldFocus}>
+      <div class="sync-field-row" onfocusin={selectOnFocus}>
         <div class="sync-field-input">
           <Field label="OPDS catalog URL" value={cfg.opds_url} readonly mono />
         </div>
         <div class="sync-copy-action">
           <Button
             variant="secondary"
-            icon={copiedKey === 'opds' ? 'check' : 'copy'}
-            onclick={() => void copyText('opds', 'OPDS catalog URL', cfg!.opds_url)}
+            icon={copyFeedback.isCopied('opds') ? 'check' : 'copy'}
+            onclick={() => void copyFeedback.copy(cfg!.opds_url, { key: 'opds', label: 'OPDS catalog URL' })}
           >
-            {copiedKey === 'opds' ? 'Copied' : 'Copy'}
+            {copyFeedback.isCopied('opds') ? 'Copied' : 'Copy'}
           </Button>
         </div>
       </div>
 
-      <div class="sync-field-row" onfocusin={handleFieldFocus}>
+      <div class="sync-field-row" onfocusin={selectOnFocus}>
         <div class="sync-field-input">
           <Field label="KOSync server URL" value={cfg.kosync_url} readonly mono />
         </div>
         <div class="sync-copy-action">
           <Button
             variant="secondary"
-            icon={copiedKey === 'kosync' ? 'check' : 'copy'}
-            onclick={() => void copyText('kosync', 'KOSync server URL', cfg!.kosync_url)}
+            icon={copyFeedback.isCopied('kosync') ? 'check' : 'copy'}
+            onclick={() => void copyFeedback.copy(cfg!.kosync_url, { key: 'kosync', label: 'KOSync server URL' })}
           >
-            {copiedKey === 'kosync' ? 'Copied' : 'Copy'}
+            {copyFeedback.isCopied('kosync') ? 'Copied' : 'Copy'}
           </Button>
         </div>
       </div>
@@ -167,7 +138,7 @@
         <code class="sync-code">[OneStoreServices]</code> with:
       </p>
 
-      <div class="sync-field-row" onfocusin={handleFieldFocus}>
+      <div class="sync-field-row" onfocusin={selectOnFocus}>
         <div class="sync-field-input">
           <Field
             label="Kobo API endpoint"
@@ -179,11 +150,14 @@
         <div class="sync-copy-action">
           <Button
             variant="secondary"
-            icon={copiedKey === 'kobo' ? 'check' : 'copy'}
+            icon={copyFeedback.isCopied('kobo') ? 'check' : 'copy'}
             onclick={() =>
-              void copyText('kobo', 'Kobo API endpoint', `api_endpoint=${cfg!.kobo_endpoint}`)}
+              void copyFeedback.copy(`api_endpoint=${cfg!.kobo_endpoint}`, {
+                key: 'kobo',
+                label: 'Kobo API endpoint',
+              })}
           >
-            {copiedKey === 'kobo' ? 'Copied' : 'Copy'}
+            {copyFeedback.isCopied('kobo') ? 'Copied' : 'Copy'}
           </Button>
         </div>
       </div>
@@ -202,18 +176,6 @@
 />
 
 <style>
-  .sync-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
-  }
-
   .sync-loading {
     display: flex;
     flex-direction: column;

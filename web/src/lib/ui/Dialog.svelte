@@ -16,20 +16,23 @@
 
 <script lang="ts">
   import { onDestroy, type Snippet } from 'svelte';
+  import { pushBackLayer } from '../backStack';
+  import { focusRespectingModality } from '../focus';
   import IconButton from './IconButton.svelte';
 
   interface Props {
     open?: boolean;
-    /** Required accessible title wired to aria-labelledby on the dialog. */
     title: string;
     subtitle?: string;
     closeLabel?: string;
-    /** From 640px up: centered modal (default) or full-height side sheet on the start/end edge. Phones always use a bottom sheet. */
+    /** From 640px up: centered modal or full-height side sheet. Phones always use a bottom sheet. */
     placement?: 'center' | 'start' | 'end';
-    /** Dimmed backdrop (default) or transparent backdrop that still closes on outside tap (caps phone height at 45dvh so content stays visible). */
+    width?: 'default' | 'wide';
+    /** Transparent backdrop still closes on outside tap and caps phone height at 45dvh. */
     scrim?: 'dim' | 'none';
-    /** When false, Escape, backdrop clicks, and the close button cannot dismiss the dialog. */
-    dismissible?: boolean;
+    busy?: boolean;
+    /** Set false when caller owns the backStack layer. */
+    manageBackLayer?: boolean;
     onclose?: () => void;
     headerAction?: Snippet;
     children: Snippet;
@@ -42,19 +45,29 @@
     subtitle,
     closeLabel = 'Close',
     placement = 'center',
+    width = 'default',
     scrim = 'dim',
-    dismissible = true,
+    busy = false,
+    manageBackLayer = true,
     onclose,
     headerAction,
     children,
     footer,
   }: Props = $props();
 
+  let canDismiss = $derived(!busy);
+  let backTick = $state(0);
+
   const uid = $props.id();
   const titleId = `${uid}-title`;
   const subtitleId = `${uid}-subtitle`;
 
   let dialogEl = $state<HTMLDialogElement | null>(null);
+  let titleEl = $state<HTMLHeadingElement | null>(null);
+
+  export function focusTitle() {
+    (titleEl ?? dialogEl)?.focus({ preventScroll: true });
+  }
   let openerEl: HTMLElement | null = null;
   let openerWasFocusVisible = false;
   let wasOpen = false;
@@ -132,25 +145,25 @@
       }
       return;
     }
-    if (!hadFocusVisible) {
-      target.setAttribute('data-vv-pointer-focus', '');
-    }
-    target.focus();
-    if (!hadFocusVisible) {
-      if (document.activeElement === target || target.matches?.(':focus')) {
-        target.addEventListener('blur', () => target.removeAttribute('data-vv-pointer-focus'), {
-          once: true,
-        });
-      } else {
-        target.removeAttribute('data-vv-pointer-focus');
-      }
-    }
+    focusRespectingModality(target, hadFocusVisible);
   }
 
   function requestClose() {
-    if (!open || !dismissible) return;
+    if (!open || !canDismiss) return;
     open = false;
   }
+
+  $effect(() => {
+    void backTick;
+    if (!open || !manageBackLayer) return;
+    return pushBackLayer(() => {
+      if (!canDismiss) {
+        backTick++;
+        return;
+      }
+      open = false;
+    });
+  });
 
   $effect(() => {
     const el = dialogEl;
@@ -210,7 +223,7 @@
     }
     suppressNextNativeClose = false;
     // Browsers allow a second consecutive Escape to bypass cancel; keep modal open while locked.
-    if (!dismissible && open && !destroyed && dialogEl) {
+    if (!canDismiss && open && !destroyed && dialogEl) {
       try {
         removeInstance();
         openInstances.push(instance);
@@ -291,6 +304,7 @@
     'vv-dialog',
     placement === 'start' && 'vv-dialog-start',
     placement === 'end' && 'vv-dialog-end',
+    width === 'wide' && 'vv-dialog-wide',
     scrim === 'none' && 'vv-dialog-scrim-none',
   ]}
   tabindex="-1"
@@ -304,7 +318,7 @@
 >
   <header class="vv-dialog-head">
     <div class="vv-dialog-head-text">
-      <h2 id={titleId} class="vv-dialog-title" tabindex="-1">{title}</h2>
+      <h2 bind:this={titleEl} id={titleId} class="vv-dialog-title" tabindex="-1">{title}</h2>
       {#if subtitle}
         <p id={subtitleId} class="vv-dialog-sub">{subtitle}</p>
       {/if}
@@ -317,7 +331,7 @@
         icon="x"
         label={closeLabel}
         variant="ghost"
-        disabled={!dismissible}
+        disabled={!canDismiss}
         onclick={requestClose}
       />
     </div>
@@ -474,6 +488,11 @@
       border-top: 0;
       border-bottom: 0;
       border-radius: 0;
+    }
+
+    .vv-dialog-wide.vv-dialog-start,
+    .vv-dialog-wide.vv-dialog-end {
+      width: min(var(--dialog-side-w-wide), calc(100vw - var(--space-8)));
     }
 
     .vv-dialog-start {

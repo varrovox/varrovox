@@ -91,14 +91,27 @@ func (a *App) emitJSON(v any) error {
 	out := v
 	if strings.TrimSpace(a.Global.Fields) != "" {
 		projected, err := projectFields(v, parseCSV(a.Global.Fields))
-		if err == nil {
-			out = projected
+		if err != nil {
+			return err
 		}
+		out = projected
 	}
 	enc := json.NewEncoder(a.Out)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	return enc.Encode(out)
+}
+
+func (a *App) emitDryRun(method, relPath string, payload any) error {
+	out := map[string]any{
+		"dry_run": true,
+		"method":  method,
+		"path":    relPath,
+	}
+	if payload != nil {
+		out["payload"] = payload
+	}
+	return a.emitJSON(out)
 }
 
 func (a *App) emitTable(headers []string, rows [][]string) error {

@@ -1,10 +1,28 @@
 import type { AlignmentChapter, AlignmentClip } from './api';
+import {
+  CLIP_END_MARGIN_MS,
+  PLAYER_SPEED_MAX,
+  PLAYER_SPEED_MIN,
+  chapterMatchesTrackFile,
+  chapterUsesClipOffsets,
+  clampPlaybackRate,
+  getChapterClips,
+  isAlignmentChapterSavedLocally,
+  trackPosToChapterMs,
+} from './audioClips.ts';
+import { LEGACY_READER_PREFS_KEY, READER_PREFS_KEY } from './readerTheme.ts';
+
+export {
+  PLAYER_SPEED_MAX,
+  PLAYER_SPEED_MIN,
+  chapterMatchesTrackFile,
+  clampPlaybackRate,
+  isAlignmentChapterSavedLocally,
+};
 
 const PLAYBACK_SPEED_KEY = 'varrovox_playback_speed_v1';
 const PLAYER_SPEED_KEY = 'varrovox_audio_player_speed_v1';
 const LEGACY_PLAYER_SPEED_KEY = 'e2a_audio_player_speed_v1';
-export const PLAYER_SPEED_MIN = 0.5;
-export const PLAYER_SPEED_MAX = 2.5;
 export const PLAYER_SPEED_FINE_STEP = 0.05;
 export const PLAYER_SPEED_STEPS = [0.85, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0] as const;
 export const SKIP_BACK_SECONDS = 15;
@@ -17,8 +35,6 @@ export const PLAY_BUSY_DELAY_MS = 400;
 
 /** Tolerance (ms) for treating a clip start as contiguous with current playback. */
 const CONTIGUOUS_TOLERANCE_MS = 60;
-/** Margin (ms) matching audioClips.ts clip-end detection. */
-const CLIP_END_MARGIN_MS = 40;
 
 export type SleepMode = 'off' | 'timed' | 'chapter';
 
@@ -72,19 +88,13 @@ export type TrackPositionResolution =
       crossedChapters: number[];
     };
 
-export function clampPlaybackRate(rate: number): number {
-  return Number.isFinite(rate) && rate >= PLAYER_SPEED_MIN && rate <= PLAYER_SPEED_MAX
-    ? Math.round(rate * 100) / 100
-    : 1.0;
-}
-
 export function stepPlaybackRate(rate: number, delta: number): number {
   const base = clampPlaybackRate(rate);
   const next = Math.round((base + delta) * 100) / 100;
   return Math.max(PLAYER_SPEED_MIN, Math.min(PLAYER_SPEED_MAX, next));
 }
 
-const READER_PREFS_FALLBACK_KEYS = ['varrovox_reader_prefs_v1', 'e2a_reader_prefs_v1'] as const;
+const READER_PREFS_FALLBACK_KEYS = [READER_PREFS_KEY, LEGACY_READER_PREFS_KEY] as const;
 
 export function loadSharedPlaybackSpeed(
   storage: Pick<Storage, 'getItem'> | null = typeof localStorage !== 'undefined' ? localStorage : null
@@ -135,10 +145,6 @@ export function formatSpeed(rate: number): string {
   return `${Number(clampPlaybackRate(rate).toFixed(2))}×`;
 }
 
-/**
- * Linear volume fade curve over the last `fadeWindowMs` of a timed sleep timer,
- * clamped to `[SLEEP_MIN_VOLUME, 1]`.
- */
 export function computeSleepFadeVolume(
   remainingMs: number,
   fadeWindowMs = SLEEP_FADE_WINDOW_MS
@@ -152,10 +158,6 @@ export function computeSleepFadeVolume(
   return Math.max(SLEEP_MIN_VOLUME, Math.min(1, remainingMs / fadeWindowMs));
 }
 
-/**
- * Compute overall book playback percentage and speed-adjusted time remaining
- * (matches legacy AudioPlayer.svelte:108–120).
- */
 export function computeBookPlaybackProgress(
   chapters: readonly AlignmentChapter[],
   activeIdx: number,
@@ -193,90 +195,6 @@ export interface SkipTargetResolution {
   crossedChapter: boolean;
   clampedAtStart: boolean;
   clampedAtEnd: boolean;
-}
-
-/**
- * True only when the chapter defines explicit clip offsets (e.g., single-file M4B/MP3
- * or multi-track spanned chapters). Legacy per-file chapters rely on the `<audio>`
- * element's `ended` event rather than synthetic duration cutoffs.
- */
-function hasExplicitClips(ch: AlignmentChapter | null | undefined): boolean {
-  return Boolean(ch?.clips && ch.clips.length > 0);
-}
-
-/**
- * Normalize an AlignmentChapter (v1 per-file or v2 clip-offset) into its ordered clips.
- * Mirrors audioClips.ts so player.ts stays dependency-free under Node's native test runner.
- */
-function clipsForChapter(ch: AlignmentChapter | null | undefined): AlignmentClip[] {
-  if (!ch) return [];
-  if (ch.clips && ch.clips.length > 0) return ch.clips;
-  const fname = (ch.audio || '').split('/').pop() || '';
-  if (!fname) return [];
-  const dur = Math.max(0, ch.duration_ms || 0);
-  return [
-    {
-      track_id: ch.stem || fname,
-      track_file: fname,
-      track_start_ms: 0,
-      track_end_ms: dur,
-      chapter_offset_ms: 0,
-    },
-  ];
-}
-
-/**
- * True when `trackFile` (basename) is one of the audio files belonging to `ch`.
- * Used to guarantee we never read or save another chapter's `<audio>` time under `ch`.
- */
-export function chapterMatchesTrackFile(
-  ch: AlignmentChapter | null | undefined,
-  trackFile: string
-): boolean {
-  if (!ch || !trackFile) return false;
-  const clips = clipsForChapter(ch);
-  return clips.some((c) => c.track_file === trackFile);
-}
-
-function mapTrackPosInChapter(
-  ch: AlignmentChapter | null | undefined,
-  trackFile: string,
-  trackMs: number,
-  activeClipIdx = 0
-): { localMs: number; clipIdx: number; pastClipEnd: boolean; pastChapterEnd: boolean } | null {
-  const clips = clipsForChapter(ch);
-  if (clips.length === 0) return null;
-
-  let idx = activeClipIdx >= 0 && activeClipIdx < clips.length ? activeClipIdx : 0;
-  if (clips[idx].track_file !== trackFile) {
-    const found = clips.findIndex((c) => c.track_file === trackFile);
-    if (found < 0) return null;
-    idx = found;
-  }
-
-  // Per-file chapters without `clips` play all the way to the `<audio>` element's `ended`
-  // event so a slightly longer audio tail is never cut off at nominal `duration_ms`.
-  if (!hasExplicitClips(ch)) {
-    return {
-      localMs: Math.max(0, trackMs),
-      clipIdx: 0,
-      pastClipEnd: false,
-      pastChapterEnd: false,
-    };
-  }
-
-  const clip = clips[idx];
-  const clipStart = clip.track_start_ms;
-  const clipEnd = clip.track_end_ms;
-  const hasExplicitEnd = clipEnd > clipStart;
-  const clipLen = hasExplicitEnd ? clipEnd - clipStart : 0;
-  const relInClip = Math.max(0, trackMs - clipStart);
-  const clampedRel = hasExplicitEnd ? Math.min(relInClip, clipLen) : relInClip;
-  const localMs = (clip.chapter_offset_ms || 0) + clampedRel;
-  const pastClipEnd = hasExplicitEnd && trackMs >= clipEnd - CLIP_END_MARGIN_MS;
-  const pastChapterEnd = pastClipEnd && idx === clips.length - 1;
-
-  return { localMs, clipIdx: idx, pastClipEnd, pastChapterEnd };
 }
 
 export interface PlayActionInput {
@@ -403,8 +321,8 @@ export function isAudioElementAtChapterEnd(
   activeClipIdx = 0
 ): boolean {
   if (!ch || !audioReady || !chapterMatchesTrackFile(ch, trackFile)) return false;
-  if (hasExplicitClips(ch)) {
-    const clips = clipsForChapter(ch);
+  if (chapterUsesClipOffsets(ch)) {
+    const clips = getChapterClips(ch);
     let idx = activeClipIdx >= 0 && activeClipIdx < clips.length ? activeClipIdx : 0;
     if (clips[idx]?.track_file !== trackFile) {
       idx = clips.findIndex((c) => c.track_file === trackFile);
@@ -415,7 +333,7 @@ export function isAudioElementAtChapterEnd(
     if (typeof audioCurrentTimeSec !== 'number' || !Number.isFinite(audioCurrentTimeSec)) {
       return false;
     }
-    const mapped = mapTrackPosInChapter(ch, trackFile, audioCurrentTimeSec * 1000, idx);
+    const mapped = trackPosToChapterMs(ch, trackFile, audioCurrentTimeSec * 1000, idx);
     return Boolean(mapped?.pastChapterEnd);
   }
   if (audioEnded) return true;
@@ -444,10 +362,10 @@ export function resolveNextClipAtClipEnd(
   audioReady: boolean,
   activeClipIdx = 0
 ): { nextClipIdx: number; nextClip: AlignmentClip; offsetMs: number } | null {
-  if (!ch || !audioReady || !hasExplicitClips(ch) || !chapterMatchesTrackFile(ch, trackFile)) {
+  if (!ch || !audioReady || !chapterUsesClipOffsets(ch) || !chapterMatchesTrackFile(ch, trackFile)) {
     return null;
   }
-  const clips = clipsForChapter(ch);
+  const clips = getChapterClips(ch);
   let idx = activeClipIdx >= 0 && activeClipIdx < clips.length ? activeClipIdx : 0;
   if (clips[idx]?.track_file !== trackFile) {
     idx = clips.findIndex((c) => c.track_file === trackFile);
@@ -459,7 +377,7 @@ export function resolveNextClipAtClipEnd(
     audioEnded ||
     (typeof audioCurrentTimeSec === 'number' &&
       Number.isFinite(audioCurrentTimeSec) &&
-      (Boolean(mapTrackPosInChapter(ch, trackFile, audioCurrentTimeSec * 1000, idx)?.pastClipEnd) ||
+      (Boolean(trackPosToChapterMs(ch, trackFile, audioCurrentTimeSec * 1000, idx)?.pastClipEnd) ||
         (typeof audioDurationSec === 'number' &&
           Number.isFinite(audioDurationSec) &&
           audioDurationSec > 0 &&
@@ -494,8 +412,8 @@ export function getChapterMsFromAudio(
   if (!chapterMatchesTrackFile(ch, trackFile)) {
     return fallbackMs;
   }
-  if (hasExplicitClips(ch)) {
-    const mapped = mapTrackPosInChapter(ch, trackFile, audioCurrentTimeSec * 1000, activeClipIdx);
+  if (chapterUsesClipOffsets(ch)) {
+    const mapped = trackPosToChapterMs(ch, trackFile, audioCurrentTimeSec * 1000, activeClipIdx);
     return mapped ? Math.max(0, Math.round(mapped.localMs)) : fallbackMs;
   }
   return Math.max(0, Math.round(audioCurrentTimeSec * 1000));
@@ -608,13 +526,12 @@ export function resolveTrackPosition(
     return null;
   }
   const ch = chapters[activeIdx];
-  const clips = clipsForChapter(ch);
+  const clips = getChapterClips(ch);
   if (clips.length === 0) return null;
 
-  const mapped = mapTrackPosInChapter(ch, trackFile, trackMs, activeClipIdx);
+  const mapped = trackPosToChapterMs(ch, trackFile, trackMs, activeClipIdx);
   if (!mapped) return null;
 
-  // Still inside the current clip.
   if (!mapped.pastClipEnd) {
     return {
       kind: 'same_chapter',
@@ -625,7 +542,6 @@ export function resolveTrackPosition(
     };
   }
 
-  // Crossed a clip boundary within the same chapter.
   if (mapped.clipIdx + 1 < clips.length) {
     for (let ci = mapped.clipIdx + 1; ci < clips.length; ci++) {
       const clip = clips[ci];
@@ -657,7 +573,6 @@ export function resolveTrackPosition(
     // Audio played past every remaining clip in this chapter as well — fall through to chapter end.
   }
 
-  // Reached or passed the end of the active chapter.
   // The end of the final chapter is always end-of-book, whatever the sleep mode.
   if (activeIdx + 1 >= chapters.length) {
     return {
@@ -685,7 +600,7 @@ export function resolveTrackPosition(
   const crossedChapters: number[] = [activeIdx];
   for (let idx = activeIdx + 1; idx < chapters.length; idx++) {
     const nextCh = chapters[idx];
-    const nextClips = clipsForChapter(nextCh);
+    const nextClips = getChapterClips(nextCh);
     if (nextClips.length === 0) {
       crossedChapters.push(idx);
       continue;
@@ -724,10 +639,9 @@ export function resolveTrackPosition(
     crossedChapters.push(idx);
   }
 
-  // Played past the end of the final chapter on the shared track file.
   const lastIdx = chapters.length - 1;
   const lastCh = chapters[lastIdx];
-  const lastClips = clipsForChapter(lastCh);
+  const lastClips = getChapterClips(lastCh);
   return {
     kind: 'end_of_book',
     chapterIdx: lastIdx,
@@ -738,27 +652,6 @@ export function resolveTrackPosition(
   };
 }
 
-/**
- * Determine whether all underlying audio track(s) for an alignment chapter are saved locally
- * for offline playback.
- */
-export function isAlignmentChapterSavedLocally(
-  ch: AlignmentChapter | null | undefined,
-  savedAudioFiles: ReadonlySet<string>
-): boolean {
-  if (!ch || savedAudioFiles.size === 0) return false;
-  const clips = clipsForChapter(ch);
-  if (clips.length === 0) return false;
-  return clips.every((clip) => {
-    const fname = (clip.track_file || '').split('/').pop() || '';
-    return Boolean(fname && savedAudioFiles.has(fname));
-  });
-}
-
-/**
- * Resolve the initial chapter and starting offset (ms) when opening a book in the player
- * (matches legacy AudioPlayer.svelte:518–526).
- */
 export function resolveInitialPlaybackStart(
   chapters: readonly AlignmentChapter[],
   initialChapterFile: string,

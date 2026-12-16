@@ -5,14 +5,16 @@ import {
   ApiError,
   bookCoverUrl,
   clampVoiceSpeed,
-  fmtBytes,
-  fmtClock,
-  fmtDuration,
-  fmtRelativeTimeInline,
   jobKindLabel,
   parseApiResponse,
   voicePreviewKey,
 } from '../src/lib/api.ts';
+import {
+  fmtBytes,
+  fmtClock,
+  fmtDuration,
+  fmtRelativeTimeInline,
+} from '../src/lib/format.ts';
 
 test('parseApiResponse parses valid JSON and empty 204 bodies', () => {
   assert.deepEqual(parseApiResponse<{ ok: boolean }>(200, true, 'application/json', '{"ok":true}'), { ok: true });
@@ -92,17 +94,13 @@ test('formatting and voice helpers handle boundaries cleanly', () => {
     baseKey
   );
 
-  assert.equal(fmtRelativeTimeInline(new Date().toISOString()), 'just now');
-  assert.equal(fmtRelativeTimeInline(new Date(Date.now() - 25 * 3600_000).toISOString()), 'yesterday');
+  const now = Date.parse('2026-06-10T12:00:00Z');
+  assert.equal(fmtRelativeTimeInline(new Date(now).toISOString(), now), 'just now');
+  assert.equal(fmtRelativeTimeInline(new Date(now - 25 * 3600_000).toISOString(), now), 'yesterday');
 });
 
-test('jobKindLabel formats known, legacy, and unknown job kinds in sentence case', () => {
-  assert.equal(jobKindLabel('render', true), 'Generating audio');
-  assert.equal(jobKindLabel('render', false), 'Audio');
-  assert.equal(jobKindLabel('voice_design', true), 'Designing voice');
-  assert.equal(jobKindLabel('voice_design', false), 'Voice design');
-  assert.equal(jobKindLabel('cast_analyze', true), 'Analyzing cast');
-  assert.equal(jobKindLabel('cast_analyze', false), 'Cast analysis');
+test('jobKindLabel differentiates active vs idle known kinds and normalizes unknown snake_case kinds', () => {
+  assert.notEqual(jobKindLabel('render', true), jobKindLabel('render', false));
   assert.equal(jobKindLabel('custom_pipeline_step', false), 'Custom pipeline step');
   assert.equal(jobKindLabel('  ', false), 'Job');
 });

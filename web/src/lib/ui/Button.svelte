@@ -8,19 +8,11 @@
   interface Props {
     variant?: Variant;
     icon?: IconName;
-    iconPosition?: 'start' | 'end';
-    iconSize?: 'sm' | 'md';
     fullWidth?: boolean;
     href?: string;
-    download?: string | boolean;
-    target?: string;
-    rel?: string;
     type?: 'button' | 'submit' | 'reset';
     disabled?: boolean;
     busy?: boolean;
-    pressed?: boolean;
-    expanded?: boolean;
-    controls?: string;
     ariaLabel?: string;
     title?: string;
     onclick?: (e: MouseEvent) => void;
@@ -30,19 +22,11 @@
   let {
     variant = 'secondary',
     icon,
-    iconPosition = 'start',
-    iconSize = 'md',
     fullWidth = false,
     href,
-    download,
-    target,
-    rel,
     type = 'button',
     disabled = false,
     busy = false,
-    pressed,
-    expanded,
-    controls,
     ariaLabel,
     title,
     onclick,
@@ -51,8 +35,6 @@
 
   let el = $state<HTMLAnchorElement | HTMLButtonElement | null>(null);
   let isBlocked = $derived(disabled || busy);
-  let downloadAttr = $derived(download === true ? '' : download === false ? undefined : download);
-  let resolvedRel = $derived(target === '_blank' && !rel ? 'noopener noreferrer' : rel);
 
   function handleClick(e: MouseEvent) {
     if (isBlocked) {
@@ -73,20 +55,14 @@
     bind:this={el}
     class={['vv-btn', `vv-btn-${variant}`, { 'vv-btn-full': fullWidth }]}
     {href}
-    download={downloadAttr}
-    {target}
-    rel={resolvedRel}
     aria-label={ariaLabel}
     {title}
     onclick={handleClick}
   >
-    {#if icon && iconPosition === 'start'}
-      <Icon name={icon} size={iconSize} />
+    {#if icon}
+      <Icon name={icon} size="md" />
     {/if}
     <span>{@render children()}</span>
-    {#if icon && iconPosition === 'end'}
-      <Icon name={icon} size={iconSize} />
-    {/if}
   </a>
 {:else}
   <button
@@ -98,18 +74,12 @@
     aria-busy={busy ? 'true' : undefined}
     aria-label={ariaLabel}
     {title}
-    aria-pressed={pressed}
-    aria-expanded={expanded}
-    aria-controls={controls}
     onclick={handleClick}
   >
-    {#if icon && iconPosition === 'start'}
-      <Icon name={icon} size={iconSize} />
+    {#if icon}
+      <Icon name={icon} size="md" />
     {/if}
     <span>{@render children()}</span>
-    {#if icon && iconPosition === 'end'}
-      <Icon name={icon} size={iconSize} />
-    {/if}
   </button>
 {/if}
 

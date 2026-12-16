@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { BookSummary } from '../../lib/api';
-  import { displayBookTitle } from '../../lib/shelf';
+  import { displayBookTitle } from '../../lib/format';
+  import { handleNavLink } from '../../lib/router';
   import { Button, Cover, ProgressBar } from '../../lib/ui';
 
   interface Props {
@@ -45,17 +46,11 @@
     parts.push(`${pct}%`);
     return parts.join(' · ');
   });
-
-  function handleOpen(e: MouseEvent) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    onOpenBook(book.slug);
-  }
 </script>
 
 <section class="continue-block" aria-label="Continue reading">
   <div class="continue-row">
-    <a {href} class="continue-book-link" onclick={handleOpen}>
+    <a {href} class="continue-book-link" onclick={(e) => handleNavLink(e, () => onOpenBook(book.slug))}>
       <Cover
         src={coverSrc}
         title={mainTitle}

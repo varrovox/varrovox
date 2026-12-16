@@ -3,7 +3,6 @@
   import Icon from './Icon.svelte';
 
   interface Props {
-    /** Required accessible summary label. */
     label: string;
     open?: boolean;
     children: Snippet;

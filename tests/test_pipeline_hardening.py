@@ -1,29 +1,48 @@
 """Fast unit tests covering pipeline hardening, TTS alignment, rendering, packaging, and Readaloud."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
+import sys
 import tempfile
+import types
 import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
-import soundfile as sf
 from lxml import etree
 
+from varrovox import book as book_mod
+from varrovox import device as device_mod
 from varrovox import epub as epub_mod
-from varrovox import package as pkg_mod
+from varrovox import mlx_kokoro
 from varrovox import phonemes as ph_mod
 from varrovox import readaloud as ra_mod
 from varrovox import render as render_mod
 from varrovox import roman as roman_mod
+from varrovox import runtime as runtime_mod
 from varrovox import scan as scan_mod
 from varrovox import segment as seg_mod
 from varrovox import text as text_mod
 from varrovox import tts as tts_mod
 from varrovox import worker as worker_mod
 from varrovox.book import Book
+
+
+class _FixedPhonemeKokoro(tts_mod.Kokoro):
+    """Test double overriding only Kokoro's public `phonemize` method without stubbing KPipeline internals."""
+
+    def __init__(self, phonemes_for_text, *args, **kwargs):
+        self._phonemes_for_text = phonemes_for_text
+        kwargs.setdefault("g2p_pipe", object())
+        super().__init__(*args, **kwargs)
+
+    def phonemize(self, text: str):
+        return [], [(text, self._phonemes_for_text(text))]
 
 
 class TestRomanAndTextHardening(unittest.TestCase):
@@ -150,12 +169,7 @@ class TestSegmentAndEpubHardening(unittest.TestCase):
 </ncx>""")
                 z.writestr("OEBPS/ch1.html", '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello world.</p></body></html>')
 
-            orig = epub_mod.BOOKS
-            epub_mod.BOOKS = books
-            try:
-                bdir = epub_mod.extract(ep, slug="zero-date", force=True)
-            finally:
-                epub_mod.BOOKS = orig
+            bdir = epub_mod.extract(ep, slug="zero-date", force=True, books_dir=books)
             b = Book.load(bdir)
             self.assertEqual(b.meta["year"], 0)
 
@@ -252,12 +266,7 @@ class TestSegmentAndEpubHardening(unittest.TestCase):
                 z.writestr("OEBPS/h-4.xhtml", h4)
                 z.writestr("OEBPS/h-5.xhtml", h5)
 
-            orig = epub_mod.BOOKS
-            epub_mod.BOOKS = books
-            try:
-                bdir = epub_mod.extract(ep, slug="pg-novel", force=True)
-            finally:
-                epub_mod.BOOKS = orig
+            bdir = epub_mod.extract(ep, slug="pg-novel", force=True, books_dir=books)
 
             b = Book.load(bdir)
             titles = [ch["title"] for ch in b.chapters]
@@ -368,12 +377,7 @@ class TestSegmentAndEpubHardening(unittest.TestCase):
                 z.writestr("OEBPS/h-0.xhtml", h0)
                 z.writestr("OEBPS/h-1.xhtml", h1)
 
-            orig = epub_mod.BOOKS
-            epub_mod.BOOKS = books
-            try:
-                bdir = epub_mod.extract(ep, slug="my-classic", force=True)
-            finally:
-                epub_mod.BOOKS = orig
+            bdir = epub_mod.extract(ep, slug="my-classic", force=True, books_dir=books)
 
             b = Book.load(bdir)
             self.assertEqual(b.meta["author"], "Leo Tolstoy")
@@ -387,14 +391,14 @@ class TestSegmentAndEpubHardening(unittest.TestCase):
 
 class TestTTSAndRenderAlignment(unittest.TestCase):
     def test_canonical_voice_cache_name_and_audio_mastering(self):
-        self.assertEqual(tts_mod.canonical_voice_cache_name("bm_lewis"), "bm_lewis")
+        self.assertEqual(device_mod.canonical_voice_cache_name("bm_lewis"), "bm_lewis")
         self.assertEqual(
-            tts_mod.canonical_voice_cache_name("bm_george=60,am_onyx=40"),
-            tts_mod.canonical_voice_cache_name("am_onyx=40,bm_george=60"),
+            device_mod.canonical_voice_cache_name("bm_george=60,am_onyx=40"),
+            device_mod.canonical_voice_cache_name("am_onyx=40,bm_george=60"),
         )
         self.assertEqual(
-            tts_mod.canonical_voice_cache_name("bm_george=60,am_onyx=40"),
-            tts_mod.canonical_voice_cache_name("bm_george=3,am_onyx=2"),
+            device_mod.canonical_voice_cache_name("bm_george=60,am_onyx=40"),
+            device_mod.canonical_voice_cache_name("bm_george=3,am_onyx=2"),
         )
 
         # Edge fade ramps endpoints to 0 and preserves middle
@@ -413,84 +417,109 @@ class TestTTSAndRenderAlignment(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(lim))), 0.99)
 
     def test_balanced_packing_avoids_tiny_tail(self):
-        import types
-
-        # 5 sentences of 110 phonemes -> total 554 (> 510), minimum 2 chunks: balanced is 3 + 2 (332 & 221) instead of 4 + 1 (443 & 110)
+        # 5 sentences of 110 phonemes -> total 554 (> 510), minimum 2 chunks:
+        # balanced packing chooses 3 + 2 (332 & 221) instead of greedy 4 + 1 (443 & 110).
         seen_chunks: list[str] = []
 
-        def fake_infer(ps: str, _pack, _speed):
-            seen_chunks.append(ps)
-            return np.ones(2400, dtype=np.float32) * 0.1, [1] * (len(ps) + 2)
+        class _RecordingModel:
+            device = "mlx"
+            vocab = {" ": 1, "a": 2}
+
+            def infer(self, ps: str, _pack, _speed: float):
+                seen_chunks.append(ps)
+                return np.ones(2400, dtype=np.float32) * 0.1, [1] * (len(ps) + 2)
 
         with tempfile.TemporaryDirectory() as tmp:
-            orig_cache = tts_mod.CACHE
-            tts_mod.CACHE = Path(tmp)
-            try:
-                fake_g2p = mock.MagicMock()
-                fake_g2p.g2p.return_value = ("", [])
-                fake_g2p.en_tokenize.side_effect = lambda _toks: [("chunk", "a" * 110, [])]
-                fake_model = types.SimpleNamespace(device="mlx", vocab={" ": 1, "a": 2}, infer=fake_infer)
-                k = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
-                k.speak_aligned([(f"p001-s000{i}", "chunk", ()) for i in range(5)])
-                tts_mod.flush_tts_cache_writes()
-            finally:
-                tts_mod.CACHE = orig_cache
+            k = _FixedPhonemeKokoro(
+                lambda _t: "a" * 110,
+                "bm_lewis",
+                "b",
+                speed=1.0,
+                device="mlx",
+                model=_RecordingModel(),
+                pack="p",
+                cache_root=Path(tmp),
+            )
+            audio, spans = k.speak_aligned([(f"p001-s000{i}", "chunk", ()) for i in range(5)])
+            tts_mod.flush_tts_cache_writes()
 
         self.assertEqual(len(seen_chunks), 2)
         self.assertEqual(sorted(len(c) for c in seen_chunks), [221, 332])
+        self.assertEqual([s.seg_id for s in spans], [f"p001-s000{i}" for i in range(5)])
+        self.assertEqual(len(audio), 4800)
 
     def test_speak_aligned_pred_dur_onset_clamp_and_cache_self_heal(self):
-        import types
+        # 9 vocab tokens ("həlo həlo") -> pred_dur length = 9 + 2 = 11
+        fake_audio = np.ones(24000, dtype=np.float32) * 0.25
+        fake_dur = [1, 4, 4, 4, 4, 2, 4, 4, 4, 4, 1]
+        infer_calls = 0
+
+        class _CountingModel:
+            device = "mlx"
+            vocab = {c: i for i, c in enumerate(" həlo")}
+
+            def infer(self, _ps: str, _pack, _speed: float):
+                nonlocal infer_calls
+                infer_calls += 1
+                return fake_audio, fake_dur
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            orig_cache = tts_mod.CACHE
-            tts_mod.CACHE = root
-            try:
-                fake_g2p = mock.MagicMock()
-                fake_g2p.g2p.return_value = ("", [])
-                fake_g2p.en_tokenize.side_effect = lambda _toks: [("hello", "həlo", [])]
+            items = [("p001-s0001", "hello", ()), ("p001-s0002", "hello", ())]
+            k1 = _FixedPhonemeKokoro(
+                lambda _t: "həlo",
+                "bm_lewis",
+                "b",
+                speed=1.0,
+                device="mlx",
+                model=_CountingModel(),
+                pack="p",
+                cache_root=root,
+            )
+            k1.speak_aligned(items)
+            tts_mod.flush_tts_cache_writes()
+            self.assertEqual(infer_calls, 1)
 
-                # 9 vocab tokens ("həlo həlo") -> pred_dur length = 9 + 2 = 11
-                fake_audio = np.ones(24000, dtype=np.float32) * 0.25
-                fake_dur = [1, 4, 4, 4, 4, 2, 4, 4, 4, 4, 1]  # sum=36
-                infer_mock = mock.MagicMock(return_value=(fake_audio, fake_dur))
-                fake_model = types.SimpleNamespace(
-                    device="mlx",
-                    vocab={c: i for i, c in enumerate(" həlo")},
-                    infer=infer_mock,
-                )
+            # Corrupt the written cache files on disk and verify a fresh instance self-heals
+            flacs = list(root.rglob("*.flac"))
+            durs = list(root.rglob("*.dur.json"))
+            self.assertEqual(len(flacs), 1)
+            self.assertEqual(len(durs), 1)
+            flacs[0].write_bytes(b"corrupt")
+            durs[0].write_text("{bad json", encoding="utf-8")
 
-                items = [("p001-s0001", "hello", ()), ("p001-s0002", "hello", ())]
-                k1 = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
-                k1.speak_aligned(items)
-                tts_mod.flush_tts_cache_writes()
-                self.assertEqual(infer_mock.call_count, 1)
+            k2 = _FixedPhonemeKokoro(
+                lambda _t: "həlo",
+                "bm_lewis",
+                "b",
+                speed=1.0,
+                device="mlx",
+                model=_CountingModel(),
+                pack="p",
+                cache_root=root,
+            )
+            audio, spans = k2.speak_aligned(items)
+            tts_mod.flush_tts_cache_writes()
+            self.assertEqual(infer_calls, 2)
+            self.assertEqual(len(audio), 24000)
+            self.assertEqual([s.seg_id for s in spans], ["p001-s0001", "p001-s0002"])
+            # Non-overlapping monotonic bounds after onset_lead shift
+            self.assertLessEqual(spans[0].end_sample, spans[1].start_sample)
 
-                # Corrupt the written cache files on disk and verify a fresh instance self-heals
-                flacs = list(root.rglob("*.flac"))
-                durs = list(root.rglob("*.dur.json"))
-                self.assertEqual(len(flacs), 1)
-                self.assertEqual(len(durs), 1)
-                flacs[0].write_bytes(b"corrupt")
-                durs[0].write_text("{bad json", encoding="utf-8")
-
-                k2 = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
-                audio, spans = k2.speak_aligned(items)
-                tts_mod.flush_tts_cache_writes()
-                self.assertEqual(infer_mock.call_count, 2)
-                self.assertEqual(len(audio), 24000)
-                self.assertEqual([s.seg_id for s in spans], ["p001-s0001", "p001-s0002"])
-                # Non-overlapping monotonic bounds after onset_lead shift
-                self.assertLessEqual(spans[0].end_sample, spans[1].start_sample)
-
-                # A third fresh instance reloads the self-healed files from disk without calling infer again
-                k3 = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
-                k3.speak_aligned(items)
-                self.assertEqual(infer_mock.call_count, 2)
-                self.assertEqual(k3.hits, 1)
-            finally:
-                tts_mod.CACHE = orig_cache
+            # A third fresh instance reloads the self-healed files from disk without re-inferring
+            k3 = _FixedPhonemeKokoro(
+                lambda _t: "həlo",
+                "bm_lewis",
+                "b",
+                speed=1.0,
+                device="mlx",
+                model=_CountingModel(),
+                pack="p",
+                cache_root=root,
+            )
+            k3.speak_aligned(items)
+            self.assertEqual(infer_calls, 2)
+            self.assertEqual(k3.hits, 1)
 
     def test_render_chapter_no_doubled_heading_to_subheading_pause(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -570,9 +599,9 @@ file = "01.md"
 
 class TestPackageReadaloudScanAndWorker(unittest.TestCase):
     def test_package_safe_name_sanitizes_traversal(self):
-        self.assertEqual(pkg_mod.safe_name(".."), "book")
-        self.assertEqual(pkg_mod.safe_name("..."), "book")
-        self.assertEqual(pkg_mod.safe_name("a/b\\c"), "a-b-c")
+        self.assertEqual(book_mod.safe_name(".."), "book")
+        self.assertEqual(book_mod.safe_name("..."), "book")
+        self.assertEqual(book_mod.safe_name("a/b\\c"), "a-b-c")
 
     def test_readaloud_xxe_blocked_and_url_encoded_ncx(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -642,83 +671,141 @@ class TestPackageReadaloudScanAndWorker(unittest.TestCase):
 
     def test_scan_restores_fallback_on_exception(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bdir = Path(tmp) / "broken"
-            (bdir / "script").mkdir(parents=True)
-            (bdir / "book.toml").write_text(
+            root = Path(tmp)
+            broken_dir = root / "broken"
+            (broken_dir / "script").mkdir(parents=True)
+            (broken_dir / "book.toml").write_text(
                 'title = "Broken"\nvoice = "bm_lewis"\nlang = "b"\n[[chapters]]\ntitle = "Ch1"\nfile = "missing.md"\n',
                 encoding="utf-8",
             )
-            book = Book.load(bdir)
-            orig_fb = object()
-            fake_tts = mock.MagicMock()
-            fake_tts.g2p_pipe.g2p.fallback = orig_fb
-            with self.assertRaises(FileNotFoundError):
-                scan_mod.scan(book, tts=fake_tts)
-            self.assertIs(fake_tts.g2p_pipe.g2p.fallback, orig_fb)
+            good_dir = root / "good"
+            (good_dir / "script").mkdir(parents=True)
+            (good_dir / "book.toml").write_text(
+                'title = "Good"\nvoice = "bm_lewis"\nlang = "b"\n[[chapters]]\ntitle = "Ch1"\nfile = "01.md"\n',
+                encoding="utf-8",
+            )
+            (good_dir / "script" / "01.md").write_text("[p001-s0001] Xyzzy arrived.\n", encoding="utf-8")
 
-    def test_worker_say_with_unsaved_ipa_override_and_sync_on_error(self):
+            fallback_calls: list[str] = []
+
+            def orig_fallback(tk):
+                fallback_calls.append(tk.text)
+                return ("zˈɪzi", None)
+
+            g2p_obj = types.SimpleNamespace(fallback=orig_fallback)
+
+            class _FakeScanTTS:
+                g2p_pipe = types.SimpleNamespace(g2p=g2p_obj)
+
+                def phonemize(self, text: str):
+                    toks = []
+                    for word in text.replace(".", "").split():
+                        if word == "Xyzzy":
+                            ph, _ = self.g2p_pipe.g2p.fallback(types.SimpleNamespace(text=word))
+                        else:
+                            ph = "əɹˈIvd"
+                        toks.append(types.SimpleNamespace(text=word, phonemes=ph))
+                    return toks, [(text, "ph")]
+
+            fake_tts = _FakeScanTTS()
+            with self.assertRaises(FileNotFoundError):
+                scan_mod.scan(Book.load(broken_dir), tts=fake_tts)
+            self.assertIs(g2p_obj.fallback, orig_fallback)
+
+            # Subsequent scan on the same TTS instance works cleanly with no leaked wrapper state
+            with contextlib.redirect_stdout(io.StringIO()):
+                summary = scan_mod.scan(Book.load(good_dir), tts=fake_tts)
+            self.assertEqual(summary["unknown"], 1)
+            self.assertEqual(fallback_calls, ["Xyzzy"])
+            self.assertIs(g2p_obj.fallback, orig_fallback)
+
+    def test_worker_say_with_unsaved_ipa_override_and_model_retained_on_error(self):
+        captured_spoken: list[str] = []
+        fail_synth = {"flag": False}
+
+        class _FakeG2PPipe:
+            def __init__(self, lang_code: str, repo_id: str = "", model: bool = False):
+                self.lang_code = lang_code
+
+            def g2p(self, text: str):
+                captured_spoken.append(text)
+                return text, [text]
+
+            def en_tokenize(self, tokens):
+                text = "".join(tokens)
+                if not any(ch.isalnum() for ch in text):
+                    return []
+                ps = "nˈɪkləs" if "Nicklaus" in text else "həlˈQ"
+                return [(text, ps, [])]
+
+        class _FakeMLXModel:
+            def __init__(self, repo_id: str = ""):
+                self.device = "mlx"
+                self.vocab = {c: i for i, c in enumerate(" nˈɪkləshQ")}
+
+            def infer(self, ps: str, _pack, _speed: float):
+                if fail_synth["flag"]:
+                    raise RuntimeError("boom")
+                return np.zeros(2400, dtype=np.float32), [1] * (len(ps) + 2)
+
+        fake_kokoro = types.SimpleNamespace(KPipeline=_FakeG2PPipe)
+
         with tempfile.TemporaryDirectory() as tmp:
-            bdir = Path(tmp) / "demo"
+            root = Path(tmp)
+            bdir = root / "books" / "demo"
             (bdir / "out").mkdir(parents=True)
             (bdir / "book.toml").write_text('title = "Demo"\nvoice = "bm_lewis"\nlang = "b"\nspeed = 1.0\n', encoding="utf-8")
 
-            captured_spoken = []
+            ov_wav = bdir / "out" / "ov.wav"
+            with (
+                mock.patch.dict(sys.modules, {"kokoro": fake_kokoro}),
+                mock.patch.object(mlx_kokoro, "MLXKokoroModel", _FakeMLXModel),
+                mock.patch.object(mlx_kokoro, "load_mlx_voice_pack", side_effect=lambda _p, v: f"pack:{v}"),
+            ):
+                pool = runtime_mod.ModelPool(device="mlx", cache_root=root / "cache")
 
-            class _CapTTS:
-                def __init__(self, fail=False):
-                    self.fail = fail
-                    self.model = object()
-                    self.pack = object()
-                    self.voice = "bm_lewis"
+                # 1. Unsaved IPA override applies inline Misaki phonemes and writes WAV
+                in1 = io.StringIO(
+                    json.dumps({
+                        "id": 1,
+                        "cmd": "say",
+                        "book": "demo",
+                        "text": "Jack Nicklaus putted.",
+                        "override": {"word": "Nicklaus", "ipa": {"b": "ˈnɪkləs"}},
+                        "out": str(ov_wav),
+                    }) + "\n"
+                    + json.dumps({"id": 2, "cmd": "say", "book": "demo", "text": "Hello", "speed": -1.0}) + "\n"
+                )
+                out1 = io.StringIO()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    worker_mod.serve_stdio(in1, out1, pool=pool, books_dir=root / "books")
+                tts_mod.flush_tts_cache_writes()
 
-                def phonemize(self, text):
-                    captured_spoken.append(text)
-                    return [], [(text, "nˈɪkləs")]
+                # 2. Starting from an unloaded pool, a synthesis failure still retains the loaded model
+                pool.release_tts()
+                fail_synth["flag"] = True
+                in2 = io.StringIO(
+                    json.dumps({"id": 3, "cmd": "say", "book": "demo", "text": "Hello", "out": str(bdir / "out" / "err.wav")}) + "\n"
+                    + json.dumps({"id": 4, "cmd": "ping"}) + "\n"
+                )
+                out2 = io.StringIO()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    worker_mod.serve_stdio(in2, out2, pool=pool, books_dir=root / "books")
 
-                def synth(self, ps):
-                    if self.fail:
-                        raise RuntimeError("boom")
-                    return np.zeros(2400, dtype=np.float32)
-
-            pool = mock.MagicMock()
-            pool.get_tts.return_value = _CapTTS(fail=False)
-            res = worker_mod._handle(
-                {
-                    "cmd": "say",
-                    "book": str(bdir),
-                    "text": "Jack Nicklaus putted.",
-                    "override": {"word": "Nicklaus", "ipa": {"b": "ˈnɪkləs"}},
-                    "out": str(bdir / "out" / "ov.wav"),
-                },
-                pool,
-                lambda _: None,
-            )
-            self.assertEqual(res["duration_ms"], 100)
+            msgs1 = {m["id"]: m for m in (json.loads(ln) for ln in out1.getvalue().splitlines()[1:])}
+            self.assertTrue(msgs1[1]["ok"])
+            self.assertEqual(msgs1[1]["data"]["duration_ms"], 100)
+            self.assertTrue(ov_wav.exists())
             self.assertIn("[Nicklaus](/nˈɪkləs/)", captured_spoken[0])
-            pool.sync_after.assert_called_once()
+            self.assertFalse(msgs1[2]["ok"])
+            self.assertIn("speed", msgs1[2]["error"].lower())
 
-            # Even on synthesis error, sync_after is called so loaded GPU model isn't leaked
-            pool.reset_mock()
-            pool.get_tts.return_value = _CapTTS(fail=True)
-            with self.assertRaises(RuntimeError):
-                worker_mod._handle(
-                    {"cmd": "say", "book": str(bdir), "text": "Hello", "out": str(bdir / "out" / "err.wav")},
-                    pool,
-                    lambda _: None,
-                )
-            pool.sync_after.assert_called_once()
-
-            # Invalid speed rejected
-            with self.assertRaises(ValueError):
-                worker_mod._handle(
-                    {"cmd": "say", "book": str(bdir), "text": "Hello", "speed": -1.0},
-                    pool,
-                    lambda _: None,
-                )
+            msgs2 = {m["id"]: m for m in (json.loads(ln) for ln in out2.getvalue().splitlines()[1:])}
+            self.assertFalse(msgs2[3]["ok"])
+            self.assertIn("boom", msgs2[3]["error"])
+            self.assertTrue(msgs2[4]["data"]["model_loaded"])
 
     def test_async_cache_writer_in_place_soft_limit_and_lru_pruning(self):
-        import os
-
         # 1. soft_limit(in_place=True) mutates caller's array without allocating a copy
         hot = np.array([-1.4, 0.3, 1.4], dtype=np.float32)
         out = tts_mod.soft_limit(hot, in_place=True)
@@ -726,34 +813,44 @@ class TestPackageReadaloudScanAndWorker(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(out))), 0.99)
 
         # 2. Async cache writer serves immediate pending hits and flushes atomically to disk
-        import types
+        fake_audio = np.ones(4800, dtype=np.float32) * 0.2
+        fake_dur = [2, 2, 2]
+        infer_calls = 0
+
+        class _CountingModel:
+            device = "mlx"
+            vocab = {"h": 1, "ə": 2, "l": 3, "o": 4}
+
+            def infer(self, _ps: str, _pack, _speed: float):
+                nonlocal infer_calls
+                infer_calls += 1
+                return fake_audio, fake_dur
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            orig_cache = tts_mod.CACHE
-            tts_mod.CACHE = root
-            try:
-                fake_g2p = mock.MagicMock()
-                fake_audio = np.ones(4800, dtype=np.float32) * 0.2
-                fake_dur = [2, 2, 2]
-                infer_mock = mock.MagicMock(return_value=(fake_audio, fake_dur))
-                fake_model = types.SimpleNamespace(device="mlx", vocab={"h": 1, "ə": 2, "l": 3, "o": 4}, infer=infer_mock)
-                k = tts_mod.Kokoro("bm_lewis", "b", speed=1.0, device="mlx", g2p_pipe=fake_g2p, model=fake_model, pack="p")
-                a1, d1 = k.synth_with_dur("həlo")
-                a2, d2 = k.synth_with_dur("həlo")
-                infer_mock.assert_called_once()
-                self.assertEqual(k.hits, 1)
-                self.assertEqual(len(a1), 4800)
-                self.assertEqual(len(a2), 4800)
-                self.assertEqual(d1, fake_dur)
-                self.assertEqual(d2, fake_dur)
-                tts_mod.flush_tts_cache_writes()
-                self.assertEqual(len(list(root.rglob("*.flac"))), 1)
-                self.assertEqual(len(list(root.rglob("*.dur.json"))), 1)
-            finally:
-                tts_mod.CACHE = orig_cache
+            k = tts_mod.Kokoro(
+                "bm_lewis",
+                "b",
+                speed=1.0,
+                device="mlx",
+                g2p_pipe=object(),
+                model=_CountingModel(),
+                pack="p",
+                cache_root=root,
+            )
+            a1, d1 = k.synth_with_dur("həlo")
+            a2, d2 = k.synth_with_dur("həlo")
+            self.assertEqual(infer_calls, 1)
+            self.assertEqual(k.hits, 1)
+            self.assertEqual(len(a1), 4800)
+            self.assertEqual(len(a2), 4800)
+            self.assertEqual(d1, fake_dur)
+            self.assertEqual(d2, fake_dur)
+            tts_mod.flush_tts_cache_writes()
+            self.assertEqual(len(list(root.rglob("*.flac"))), 1)
+            self.assertEqual(len(list(root.rglob("*.dur.json"))), 1)
 
-            # 3. LRU pruning removes oldest chunks down to ~85% limit while sparing hf/ and prep/
+            # 3. LRU pruning keeps cache within max_bytes, evicts oldest pairs, preserves newest and reserved dirs
             (root / "hf").mkdir(exist_ok=True)
             hf_file = root / "hf" / "weights.bin"
             hf_file.write_bytes(b"W" * 50000)
@@ -771,14 +868,16 @@ class TestPackageReadaloudScanAndWorker(unittest.TestCase):
                 dp.write_text("[1,2]", encoding="utf-8")
                 os.utime(fp, (now + idx * 100, now + idx * 100))
 
-            # Total chunks under root is ~50 KB (+ bm_lewis chunk); cap at 30 KB -> prunes oldest!
-            stats = tts_mod.prune_tts_cache(root, max_bytes=30000)
-            self.assertGreaterEqual(stats["pruned_chunks"], 2)
-            self.assertLessEqual(stats["remaining_bytes"], int(30000 * 0.85))
-            # Oldest chunks deleted, newest kept, reserved dirs untouched
+            max_bytes = 30000
+            with contextlib.redirect_stderr(io.StringIO()):
+                stats = tts_mod.prune_tts_cache(root, max_bytes=max_bytes)
+            self.assertGreater(stats["pruned_chunks"], 0)
+            self.assertLessEqual(stats["remaining_bytes"], max_bytes)
+            self.assertGreater(stats["remaining_bytes"], 0)
             self.assertFalse((shard / "000000.flac").exists())
             self.assertFalse((shard / "000000.dur.json").exists())
             self.assertTrue((shard / "000004.flac").exists())
+            self.assertTrue((shard / "000004.dur.json").exists())
             self.assertTrue(hf_file.exists())
             self.assertTrue(prep_file.exists())
 

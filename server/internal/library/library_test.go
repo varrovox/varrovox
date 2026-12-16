@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 )
 
 func setupLib(t *testing.T) (*Service, string) {
@@ -289,15 +290,17 @@ file = "01-ch1.md"
 	_ = os.WriteFile(filepath.Join(bdir, "out", "alignment.json"), []byte(`{"version":1,"source":"external","chapters":[]}`), 0o644)
 	_ = os.WriteFile(filepath.Join(bdir, "out", "align_transcript_cache.json"), []byte(`{}`), 0o644)
 
-	svc.ClearExternalAlignmentOnDisk("demo")
+	if err := svc.ClearExternalAlignmentOnDisk("demo"); err != nil {
+		t.Fatalf("ClearExternalAlignmentOnDisk: %v", err)
+	}
 
-	if fileExists(filepath.Join(bdir, "out", "alignment.json")) {
+	if fsutil.FileExists(filepath.Join(bdir, "out", "alignment.json")) {
 		t.Fatalf("expected alignment.json to be removed")
 	}
-	if fileExists(filepath.Join(audioDir, "01-ch1.m4a")) {
+	if fsutil.FileExists(filepath.Join(audioDir, "01-ch1.m4a")) {
 		t.Fatalf("expected materialized external out/audio to be removed on unlink")
 	}
-	if fileExists(filepath.Join(bdir, "out", "align_transcript_cache.json")) {
+	if fsutil.FileExists(filepath.Join(bdir, "out", "align_transcript_cache.json")) {
 		t.Fatalf("expected align_transcript_cache.json to be removed")
 	}
 	cfg, err := ReadBookToml(filepath.Join(bdir, "book.toml"))
@@ -313,9 +316,11 @@ file = "01-ch1.md"
 	_ = os.WriteFile(filepath.Join(audioDir, "01-ch1.m4a"), []byte("TTS-M4A"), 0o644)
 	_ = os.WriteFile(filepath.Join(bdir, "out", "alignment.json"), []byte(`{"version":1,"source":"tts","chapters":[]}`), 0o644)
 
-	svc.ClearExternalAlignmentOnDisk("demo")
+	if err := svc.ClearExternalAlignmentOnDisk("demo"); err != nil {
+		t.Fatalf("ClearExternalAlignmentOnDisk (tts): %v", err)
+	}
 
-	if !fileExists(filepath.Join(audioDir, "01-ch1.m4a")) || !fileExists(filepath.Join(bdir, "out", "alignment.json")) {
+	if !fsutil.FileExists(filepath.Join(audioDir, "01-ch1.m4a")) || !fsutil.FileExists(filepath.Join(bdir, "out", "alignment.json")) {
 		t.Fatalf("expected TTS audio and alignment to remain intact")
 	}
 }
@@ -347,10 +352,10 @@ func TestSeedBundledLexicons(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("expected 2 seeded lexicons, got %d", n)
 	}
-	if !fileExists(filepath.Join(target, "english.toml")) || !fileExists(filepath.Join(target, "greek.toml")) {
+	if !fsutil.FileExists(filepath.Join(target, "english.toml")) || !fsutil.FileExists(filepath.Join(target, "greek.toml")) {
 		t.Fatalf("expected english.toml and greek.toml in %s", target)
 	}
-	if fileExists(filepath.Join(target, "README.txt")) {
+	if fsutil.FileExists(filepath.Join(target, "README.txt")) {
 		t.Fatalf("expected non-toml file to be skipped")
 	}
 
@@ -372,7 +377,7 @@ func TestSeedBundledLexicons(t *testing.T) {
 	if string(got) != "lang = \"a\"\n" {
 		t.Fatalf("expected user-edited lexicon to be preserved, got %q", string(got))
 	}
-	if fileExists(filepath.Join(target, "greek.toml")) {
+	if fsutil.FileExists(filepath.Join(target, "greek.toml")) {
 		t.Fatalf("expected deleted lexicon not to be restored while other lexicons exist")
 	}
 

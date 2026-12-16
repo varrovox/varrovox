@@ -8,7 +8,8 @@
     STUDIO_PAGE_SIZE,
     type SymbolsSubTab,
   } from '../../lib/studio';
-  import { Button, Field, IconButton, RadioList, type RadioOption } from '../../lib/ui';
+  import { Button, RadioList, type RadioOption } from '../../lib/ui';
+  import SearchInput from '../../components/SearchInput.svelte';
   import ScanRow from './ScanRow.svelte';
 
   type RefOrSymbolItem = NonNullable<ScanReport['refs']>[number];
@@ -44,12 +45,12 @@
   }: Props = $props();
 
   let expanded = $state(false);
-  let searchWrapEl = $state<HTMLDivElement | null>(null);
+  let searchRef = $state<SearchInput | null>(null);
 
   async function clearQuery() {
     query = '';
     await tick();
-    searchWrapEl?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+    searchRef?.focus({ preventScroll: true });
   }
 
   $effect(() => {
@@ -98,22 +99,13 @@
       onchange={(v) => (subTab = v as SymbolsSubTab)}
     />
 
-    <div class={['ssym-search', { 'ssym-search-clearable': Boolean(query) }]} bind:this={searchWrapEl}>
-      <Field
-        label={subTab === 'refs' ? 'Filter visual references' : 'Filter symbols'}
-        hideLabel
-        type="search"
-        inputmode="search"
-        leadingIcon="search"
-        placeholder={subTab === 'refs' ? 'Filter visual references' : 'Filter symbols'}
-        bind:value={query}
-      />
-      {#if query}
-        <span class="ssym-clear-btn">
-          <IconButton icon="x" label="Clear filter" variant="ghost" onclick={() => void clearQuery()} />
-        </span>
-      {/if}
-    </div>
+    <SearchInput
+      bind:this={searchRef}
+      label={subTab === 'refs' ? 'Filter visual references' : 'Filter symbols'}
+      placeholder={subTab === 'refs' ? 'Filter visual references' : 'Filter symbols'}
+      clearLabel="Clear filter"
+      bind:value={query}
+    />
   </div>
 
   {#if items.length === 0}
@@ -198,27 +190,6 @@
     flex-direction: column;
     gap: var(--space-3);
     padding: var(--space-4) 0 var(--space-2);
-  }
-
-  .ssym-search {
-    position: relative;
-  }
-
-  .ssym-search-clearable :global(.vv-control) {
-    padding-right: var(--space-10);
-  }
-
-  .ssym-search :global(.vv-control::-webkit-search-cancel-button),
-  .ssym-search :global(.vv-control::-webkit-search-decoration) {
-    -webkit-appearance: none;
-    appearance: none;
-  }
-
-  .ssym-clear-btn {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: inline-flex;
   }
 
   .ssym-list {

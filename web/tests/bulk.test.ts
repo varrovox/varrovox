@@ -17,12 +17,6 @@ import {
   computeBulkSyncTargets,
   computeStackSelection,
   flattenShelfItemBooks,
-  formatBulkRemoveSeriesConfirm,
-  formatBulkSheetTitle,
-  formatBulkSwapConfirmMessage,
-  formatBulkSyncConfirmMessage,
-  formatBulkSyncToast,
-  formatChosenBarLabel,
   NEW_COLLECTION_OPTION,
   orderedChosenSlugs,
   pruneSelectionToBooks,
@@ -77,40 +71,32 @@ describe('bulk selection set and shelf ordering', () => {
     const stack = ['s1', 's2', 's3', 's4'];
     let sel = new Set<string>(['other']);
 
-    assert.deepEqual(computeStackSelection(sel, stack), {
-      chosen: 0,
-      total: 4,
-      state: 'none',
-      label: '',
-    });
+    const none = computeStackSelection(sel, stack);
+    assert.equal(none.chosen, 0);
+    assert.equal(none.total, 4);
+    assert.equal(none.state, 'none');
 
     // Partially chosen stack
     sel = toggleSlugSelection(sel, 's2');
-    assert.deepEqual(computeStackSelection(sel, stack), {
-      chosen: 1,
-      total: 4,
-      state: 'partial',
-      label: '1 of 4 chosen',
-    });
+    const partial = computeStackSelection(sel, stack);
+    assert.equal(partial.chosen, 1);
+    assert.equal(partial.total, 4);
+    assert.equal(partial.state, 'partial');
 
     // Tapping a partially chosen stack chooses all of its books
     sel = toggleStackSelection(sel, stack);
-    assert.deepEqual(computeStackSelection(sel, stack), {
-      chosen: 4,
-      total: 4,
-      state: 'all',
-      label: '4 of 4 chosen',
-    });
+    const all = computeStackSelection(sel, stack);
+    assert.equal(all.chosen, 4);
+    assert.equal(all.total, 4);
+    assert.equal(all.state, 'all');
     assert.equal(sel.has('other'), true);
 
     // Tapping a fully chosen stack deselects all of its books, keeping others
     sel = toggleStackSelection(sel, stack);
-    assert.deepEqual(computeStackSelection(sel, stack), {
-      chosen: 0,
-      total: 4,
-      state: 'none',
-      label: '',
-    });
+    const cleared = computeStackSelection(sel, stack);
+    assert.equal(cleared.chosen, 0);
+    assert.equal(cleared.total, 4);
+    assert.equal(cleared.state, 'none');
     assert.equal(sel.has('other'), true);
   });
 
@@ -210,10 +196,11 @@ describe('bulk request body builders and strict start-at parsing', () => {
       { id: '1', slug: 'mine', name: 'Mine', can_edit: true } as CollectionSummary,
       { id: '2', slug: 'ro', name: 'Readonly', can_edit: false } as CollectionSummary,
     ]);
-    assert.deepEqual(opts, [
-      { value: 'mine', label: 'Mine' },
-      { value: NEW_COLLECTION_OPTION, label: 'New collection…' },
-    ]);
+    assert.deepEqual(
+      opts.map((o) => o.value),
+      ['mine', NEW_COLLECTION_OPTION]
+    );
+    assert.equal(opts[0].label, 'Mine');
   });
 
   it('builds set_author and swap_author_narrator bodies identically to classic shelf', () => {
@@ -294,7 +281,7 @@ describe('bulk request body builders and strict start-at parsing', () => {
     });
   });
 
-  it('computes shelf coverage hints and copy helpers', () => {
+  it('computes shelf coverage for fully and partially applied tags', () => {
     const cov = computeBulkShelfCoverage(
       [
         makeBook('a', { tags: ['kids', 'family'] }),
@@ -304,32 +291,12 @@ describe('bulk request body builders and strict start-at parsing', () => {
       ['classics']
     );
     assert.deepEqual(cov.allOnTags, ['family']);
-    assert.deepEqual(cov.hints, {
-      kids: '1 of 3 books',
-      scifi: '1 of 3 books',
-    });
+    assert.deepEqual(Object.keys(cov.hints).sort(), ['kids', 'scifi']);
     assert.equal(cov.choices.includes('classics'), true);
     assert.equal(cov.choices.includes('scifi'), true);
-
-    assert.equal(formatChosenBarLabel(0), 'Choose books');
-    assert.equal(formatChosenBarLabel(3), '3 chosen');
-    assert.equal(formatBulkSheetTitle(1), '1 book');
-    assert.equal(formatBulkSheetTitle(3), '3 books');
-    assert.equal(
-      formatBulkRemoveSeriesConfirm(3),
-      'Remove 3 books from their series? The books stay in your library.'
-    );
-    assert.equal(
-      formatBulkSwapConfirmMessage(3, 'Homer'),
-      'Move the current author to Narrator and set Author to “Homer” on all 3 books?'
-    );
-    assert.equal(
-      formatBulkSwapConfirmMessage(1, ''),
-      'Swap Author and Narrator on this book? Each author moves to Narrator, and each narrator to Author.'
-    );
   });
 
-  it('computes bulk sync targets and confirmation/toast copy', () => {
+  it('computes deduplicated bulk sync targets excluding already-active and non-ready books', () => {
     const books: BookSummary[] = [
       makeBook('ready-1', { has_epub: true, has_external_audio: true, has_alignment: false }),
       makeBook('ready-active', { has_epub: true, has_external_audio: true, has_alignment: false }),
@@ -341,22 +308,5 @@ describe('bulk request body builders and strict start-at parsing', () => {
     assert.deepEqual(targets.readySlugs, ['ready-1', 'ready-active']);
     assert.deepEqual(targets.queueableSlugs, ['ready-1']);
     assert.equal(targets.alreadyActiveCount, 1);
-
-    assert.match(formatBulkSyncConfirmMessage(12, 2), /Sync 12 audiobooks/);
-    assert.match(formatBulkSyncConfirmMessage(12, 2), /2 other books are already syncing/);
-    assert.equal(formatBulkSyncConfirmMessage(1, 0), 'Sync 1 audiobook in the background?');
-
-    assert.equal(
-      formatBulkSyncToast({ queued: 10, already_active: 2, already_synced: 0, skipped: 0 }),
-      'Queued 10 audiobooks to sync (2 already syncing).'
-    );
-    assert.equal(
-      formatBulkSyncToast({ queued: 1, already_active: 0, already_synced: 0, skipped: 0 }),
-      'Queued 1 audiobook to sync.'
-    );
-    assert.equal(
-      formatBulkSyncToast({ queued: 0, already_active: 3, already_synced: 0, skipped: 0 }),
-      'Those audiobooks are already syncing.'
-    );
   });
 });

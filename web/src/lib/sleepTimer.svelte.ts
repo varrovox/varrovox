@@ -1,13 +1,9 @@
 import { computeSleepFadeVolume, type SleepMode } from './player';
 
 export interface SleepTimerOptions {
-  /** Whether audio is actively playing (fade only runs while playing). */
   isPlaying: () => boolean;
-  /** Apply volume changes for the 5-second fade-out and restoration. */
   onVolume: (volume: number) => void;
-  /** Called when a timed timer reaches zero and should pause playback. */
   onExpire: () => void;
-  /** Optional user-facing status toast callback. */
   onNotify?: (msg: string) => void;
 }
 
@@ -19,18 +15,11 @@ export interface SleepTimerController {
   extend: (mins?: number) => void;
   setEndOfChapter: () => void;
   clear: (restoreVolume?: boolean) => void;
-  /**
-   * Call when playback reaches a chapter boundary.
-   * Returns true if end-of-chapter sleep was armed and handled the stop.
-   */
+  /** Returns true if end-of-chapter sleep was armed and handled the stop. */
   consumeChapterEnd: () => boolean;
   destroy: () => void;
 }
 
-/**
- * Shared Svelte 5 runes sleep-timer controller used by PlayerScreen and ready for EpubReader.
- * Supports timed minutes, +5 min extension, 5-second volume fade, and end-of-chapter stop.
- */
 export function createSleepTimer(opts: SleepTimerOptions): SleepTimerController {
   let mode = $state<SleepMode>('off');
   let endsAt = $state(0);

@@ -6,16 +6,11 @@
 
   interface Props {
     icon: IconName;
-    /** Required accessible name for icon-only controls. */
     label: string;
     variant?: Variant;
     size?: 'sm' | 'md' | 'lg';
-    href?: string;
-    type?: 'button' | 'submit' | 'reset';
     disabled?: boolean;
-    pressed?: boolean;
     expanded?: boolean;
-    controls?: string;
     title?: string;
     onclick?: (e: MouseEvent) => void;
   }
@@ -25,12 +20,8 @@
     label,
     variant = 'ghost',
     size = 'md',
-    href,
-    type = 'button',
     disabled = false,
-    pressed,
     expanded,
-    controls,
     title,
     onclick,
   }: Props = $props();
@@ -38,31 +29,17 @@
   let tooltip = $derived(title ?? label);
 </script>
 
-{#if href && !disabled}
-  <a
-    class={['vv-icon-btn', `vv-icon-btn-${variant}`]}
-    {href}
-    aria-label={label}
-    title={tooltip}
-    {onclick}
-  >
-    <Icon name={icon} {size} />
-  </a>
-{:else}
-  <button
-    class={['vv-icon-btn', `vv-icon-btn-${variant}`]}
-    {type}
-    {disabled}
-    aria-label={label}
-    aria-pressed={pressed}
-    aria-expanded={expanded}
-    aria-controls={controls}
-    title={tooltip}
-    {onclick}
-  >
-    <Icon name={icon} {size} />
-  </button>
-{/if}
+<button
+  type="button"
+  class={['vv-icon-btn', `vv-icon-btn-${variant}`]}
+  {disabled}
+  aria-label={label}
+  aria-expanded={expanded}
+  title={tooltip}
+  {onclick}
+>
+  <Icon name={icon} {size} />
+</button>
 
 <style>
   .vv-icon-btn {

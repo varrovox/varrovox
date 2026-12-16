@@ -3,11 +3,11 @@
   import {
     api,
     clampVoiceSpeed,
-    fmtDuration,
     voicePreviewKey,
     type VoiceOption,
     type VoicePreviewEntry,
   } from '../../lib/api';
+  import { fmtDuration } from '../../lib/format';
   import { createAudioPreviewPlayer } from '../../lib/audioPreview.svelte';
   import {
     accentLabel,
@@ -18,7 +18,7 @@
     voiceDisplayName,
     type NarrationDraft,
   } from '../../lib/manageAudio';
-  import { Button, Field, Select } from '../../lib/ui';
+  import { Button, Field } from '../../lib/ui';
 
   type SampleMode = 'book' | 'standard' | 'custom';
 
@@ -69,7 +69,7 @@
   let playing = $derived(preview.isPlaying('voice'));
   let previewError = $derived(validationError || preview.errorMessage);
 
-  export function stopPreview() {
+  function stopPreview() {
     preview.stop();
   }
 
@@ -217,7 +217,8 @@
   <h2 id="ma-voice-heading" class="av-heading" tabindex="-1">Voice</h2>
 
   <div class="av-controls">
-    <Select
+    <Field
+      as="select"
       label="Voice"
       value={draft.voice}
       disabled={saving}
@@ -236,9 +237,10 @@
           <option value={v.id}>{v.label || v.name || v.id}</option>
         {/each}
       {/if}
-    </Select>
+    </Field>
 
-    <Select
+    <Field
+      as="select"
       label="Sample"
       value={sampleMode}
       options={sampleOptions}

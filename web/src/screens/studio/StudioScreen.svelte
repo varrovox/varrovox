@@ -17,10 +17,9 @@
     type SharedLexiconRecommendation,
   } from '../../lib/api';
   import { createAudioPreviewPlayer } from '../../lib/audioPreview.svelte';
-  import { pushBackLayer } from '../../lib/backStack';
   import { leaveGuard } from '../../lib/leaveGuard';
   import { offline } from '../../lib/offline.svelte';
-  import { splitDisplayTitle } from '../../lib/shelf';
+  import { splitDisplayTitle } from '../../lib/format';
   import {
     computeManageAudioState,
     findActiveAudioJob,
@@ -65,14 +64,14 @@
     ConfirmDialog,
     Cover,
     Dialog,
-    ProgressBar,
-    Select,
+    Field,
     Tabs,
     focusIsLost,
     type TabItem,
   } from '../../lib/ui';
+  import JobProgressCard from '../../components/JobProgressCard.svelte';
   import ManagePageShell from '../../shell/ManagePageShell.svelte';
-  import PronunciationFixForm from './PronunciationFixForm.svelte';
+  import PronunciationFixForm from '../../components/pronunciation/PronunciationFixForm.svelte';
   import StudioFixes from './StudioFixes.svelte';
   import StudioHeteronyms from './StudioHeteronyms.svelte';
   import StudioScanList, { type ScanListItem } from './StudioScanList.svelte';
@@ -120,7 +119,6 @@
   let tab = $state<StudioTab>('proposals');
   let tabInitialized = false;
 
-  // Filter state kept per tab while on the same book.
   let chapterScope = $state<ChapterScope>('all');
   let chapterScopeInitialized = false;
   let unknownFreqMode = $state<UnknownFreqMode>('all');
@@ -134,19 +132,16 @@
   let symbolsSubInitialized = false;
   let symbolsQuery = $state('');
 
-  // Script chapter state.
   let activeChapter = $state('');
   let scriptView = $state<ChapterScriptView | null>(null);
   let scriptFetching = $state(false);
   let proposalScripts = $state<Record<string, ChapterScriptView | null>>({});
   const proposalScriptRequested = new Set<string>();
 
-  // Header job triggers & proof reel metadata.
   let scanSubmitting = $state(false);
   let prepSubmitting = $state(false);
   let proofCount = $state(0);
 
-  // Pronunciation fix dialog state.
   let fixDialogOpen = $state(false);
   let fixInitialDraft = $state<PronunciationFixDraft>(
     draftFromLexiconEntry(undefined, '', '', 'b', 'book')
@@ -154,12 +149,10 @@
   let fixEditingOriginalWord = $state<string | undefined>(undefined);
   let savingFix = $state(false);
   let fixSaveError = $state('');
-  let fixBackTick = $state(0);
 
   let pendingJump = $state<{ chapterFile: string; segId: string | null } | null>(null);
   let jumpConfirmOpen = $state(false);
 
-  // Post-fix audio regeneration prompt state (session-local for current book).
   let pendingRegen = $state<StudioPendingRegen>(emptyPendingRegen());
   let hasAnyFixSavedInSession = $state(false);
   let regenDismissed = $state(false);
@@ -192,19 +185,6 @@
     scriptLoadSeq++;
     preview.destroy();
     leaveGuard.unregister(leaveGuardId);
-  });
-
-  // Back button closes the fix dialog unless a save is in flight.
-  $effect(() => {
-    void fixBackTick;
-    if (!fixDialogOpen) return;
-    return pushBackLayer(() => {
-      if (savingFix) {
-        fixBackTick++;
-        return;
-      }
-      fixDialogOpen = false;
-    });
   });
 
   let bookSeriesName = $derived(
@@ -489,6 +469,7 @@
       regenDismissed = false;
       startingRegen = false;
       regenAllConfirmOpen = false;
+      scriptEditDirty = false;
       void reload(false);
     });
   });
@@ -532,54 +513,36 @@
     });
   }
 
-  async function triggerRegenChapters(indices: number[]) {
-    if (startingRegen || activeRenderJob || indices.length === 0) return;
+  async function triggerRender(opts: { indices?: number[]; confirming?: boolean } = {}) {
+    const { indices, confirming = false } = opts;
+    if ((startingRegen && !confirming) || activeRenderJob) return;
+    if (indices && indices.length === 0) return;
     const reqSlug = slug;
     startingRegen = true;
     try {
-      const job = await api.startRender(reqSlug, indices, true);
+      const job = indices
+        ? await api.startRender(reqSlug, indices, true)
+        : await api.startRender(reqSlug, undefined);
       if (destroyed || slug !== reqSlug) return;
       onJobCreated?.(job);
       pendingRegen = emptyPendingRegen();
       hasAnyFixSavedInSession = false;
       onNotify(
-        indices.length === 1
-          ? `Regenerating chapter ${indices[0]}.`
-          : `Regenerating ${indices.length} chapters.`
+        indices
+          ? indices.length === 1
+            ? `Regenerating chapter ${indices[0]}.`
+            : `Regenerating ${indices.length} chapters.`
+          : 'Generating audio for all chapters.'
       );
       await tick();
       if (!destroyed && focusIsLost()) shellRef?.focusHeading();
     } catch (e: unknown) {
-      if (!destroyed && slug === reqSlug) {
-        const msg =
-          e instanceof Error && e.message ? e.message : 'Could not start audio generation.';
-        onNotify(msg, true);
-      }
-    } finally {
-      if (!destroyed && slug === reqSlug) startingRegen = false;
-    }
-  }
-
-  async function triggerGenerateAll(confirming = false) {
-    if ((startingRegen && !confirming) || activeRenderJob) return;
-    const reqSlug = slug;
-    startingRegen = true;
-    try {
-      const job = await api.startRender(reqSlug, undefined);
-      if (destroyed || slug !== reqSlug) return;
-      onJobCreated?.(job);
-      pendingRegen = emptyPendingRegen();
-      hasAnyFixSavedInSession = false;
-      onNotify('Generating audio for all chapters.');
-      await tick();
-      if (!destroyed && focusIsLost()) shellRef?.focusHeading();
-    } catch (e: unknown) {
-      if (!destroyed && slug === reqSlug) {
-        const msg =
-          e instanceof Error && e.message ? e.message : 'Could not start audio generation.';
-        onNotify(msg, true);
-      }
       if (confirming) throw e;
+      if (!destroyed && slug === reqSlug) {
+        const msg =
+          e instanceof Error && e.message ? e.message : 'Could not start audio generation.';
+        onNotify(msg, true);
+      }
     } finally {
       if (!destroyed && slug === reqSlug) startingRegen = false;
     }
@@ -1000,56 +963,51 @@
 
   async function handleApplyAllProposals(action: 'accept' | 'reject') {
     if (applyingAll) return;
-    applyingAll = true;
-    try {
-      await applyAllProposals(action);
-    } finally {
-      applyingAll = false;
-    }
-  }
-
-  async function applyAllProposals(action: 'accept' | 'reject') {
     const reqSlug = slug;
     const pending = proposals.filter((p) => p.status === 'pending');
     if (pending.length === 0) return;
-
-    let ok = 0;
-    let fail = 0;
-    let updatedProposals: ProposalRow[] | null = null;
+    applyingAll = true;
     try {
-      const res = await api.applyAllProposals(reqSlug, action);
-      if (destroyed || slug !== reqSlug) return;
-      ok = res.applied || 0;
-      fail = res.failed || 0;
-      updatedProposals = res.proposals || null;
-    } catch (e: unknown) {
-      if (!destroyed && slug === reqSlug) {
-        const msg = e instanceof Error && e.message ? e.message : 'Couldn’t update suggestions.';
-        onNotify(msg, true);
+      let ok = 0;
+      let fail = 0;
+      let updatedProposals: ProposalRow[] | null = null;
+      try {
+        const res = await api.applyAllProposals(reqSlug, action);
+        if (destroyed || slug !== reqSlug) return;
+        ok = res.applied || 0;
+        fail = res.failed || 0;
+        updatedProposals = res.proposals || null;
+      } catch (e: unknown) {
+        if (!destroyed && slug === reqSlug) {
+          const msg = e instanceof Error && e.message ? e.message : 'Couldn’t update suggestions.';
+          onNotify(msg, true);
+        }
+        return;
       }
-      return;
-    }
 
-    const lx = await api.getBookLexicon(reqSlug).catch(() => null);
-    if (destroyed || slug !== reqSlug) return;
-    if (updatedProposals) {
-      proposals = updatedProposals;
-    } else {
-      const pr = await api.listProposals(reqSlug).catch(() => null);
+      const lx = await api.getBookLexicon(reqSlug).catch(() => null);
       if (destroyed || slug !== reqSlug) return;
-      if (pr) proposals = pr.proposals || [];
-    }
-    if (lx) lexicon = lx;
-    if (action === 'accept' && activeChapter) {
-      await loadScript(activeChapter, true);
-    }
-    if (action === 'accept' && ok > 0) {
-      for (const p of pending) {
-        if (p.kind === 'lexicon') noteLexiconChange();
-        else noteScriptChange(summarizeProposal(p, proposalScripts).chapterFile);
+      if (updatedProposals) {
+        proposals = updatedProposals;
+      } else {
+        const pr = await api.listProposals(reqSlug).catch(() => null);
+        if (destroyed || slug !== reqSlug) return;
+        if (pr) proposals = pr.proposals || [];
       }
+      if (lx) lexicon = lx;
+      if (action === 'accept' && activeChapter) {
+        await loadScript(activeChapter, true);
+      }
+      if (action === 'accept' && ok > 0) {
+        for (const p of pending) {
+          if (p.kind === 'lexicon') noteLexiconChange();
+          else noteScriptChange(summarizeProposal(p, proposalScripts).chapterFile);
+        }
+      }
+      onNotify(formatBulkProposalResult(action, ok, fail), fail > 0);
+    } finally {
+      applyingAll = false;
     }
-    onNotify(formatBulkProposalResult(action, ok, fail), fail > 0);
   }
 </script>
 
@@ -1137,53 +1095,27 @@
       {/if}
 
       {#if activeScanJob}
-        <div class="st-job" role="status">
-          <div class="st-job-head">
-            <span>{activeScanJob.progress_msg || 'Scanning book…'}</span>
-            {#if activeScanJob.status === 'running' && activeScanJob.progress_pct > 0}
-              <span class="st-job-pct">{Math.round(activeScanJob.progress_pct)}%</span>
-            {/if}
-          </div>
-          <ProgressBar
-            label="Scanning book"
-            tone="neutral"
-            value={activeScanJob.progress_pct || 0}
-            indeterminate={activeScanJob.status === 'queued' || (activeScanJob.progress_pct || 0) <= 0}
-          />
+        <div class="st-job">
+          <JobProgressCard job={activeScanJob} fallbackMessage="Scanning book…" label="Scanning book" />
         </div>
       {/if}
 
       {#if activePrepJob && tab !== 'proposals'}
-        <div class="st-job" role="status">
-          <div class="st-job-head">
-            <span>{activePrepJob.progress_msg || 'Suggesting pronunciation fixes…'}</span>
-            {#if activePrepJob.status === 'running' && activePrepJob.progress_pct > 0}
-              <span class="st-job-pct">{Math.round(activePrepJob.progress_pct)}%</span>
-            {/if}
-          </div>
-          <ProgressBar
+        <div class="st-job">
+          <JobProgressCard
+            job={activePrepJob}
+            fallbackMessage="Suggesting pronunciation fixes…"
             label="Suggesting pronunciation fixes"
-            tone="neutral"
-            value={activePrepJob.progress_pct || 0}
-            indeterminate={activePrepJob.status === 'queued' || (activePrepJob.progress_pct || 0) <= 0}
           />
         </div>
       {/if}
 
       {#if activeRenderJob}
-        <div class="st-job" role="status">
-          <div class="st-job-head">
-            <span>{activeRenderJob.progress_msg || 'Generating audio…'}</span>
-            {#if activeRenderJob.status === 'running' && activeRenderJob.progress_pct > 0}
-              <span class="st-job-pct">{Math.round(activeRenderJob.progress_pct)}%</span>
-            {/if}
-          </div>
-          <ProgressBar
+        <div class="st-job">
+          <JobProgressCard
+            job={activeRenderJob}
+            fallbackMessage="Generating audio…"
             label="Generating audio"
-            tone="neutral"
-            value={activeRenderJob.progress_pct || 0}
-            indeterminate={activeRenderJob.status === 'queued' ||
-              (activeRenderJob.progress_pct || 0) <= 0}
           />
         </div>
       {/if}
@@ -1198,7 +1130,7 @@
             <Button
               variant="secondary"
               busy={startingRegen}
-              onclick={() => void triggerRegenChapters(targetChapters)}
+              onclick={() => void triggerRender({ indices: targetChapters })}
             >
               {startingRegen ? 'Starting…' : regenPrompt.primaryLabel}
             </Button>
@@ -1224,7 +1156,7 @@
             <Button
               variant="secondary"
               busy={startingRegen}
-              onclick={() => void triggerGenerateAll(false)}
+              onclick={() => void triggerRender()}
             >
               {startingRegen ? 'Starting…' : regenPrompt.primaryLabel}
             </Button>
@@ -1281,7 +1213,8 @@
     {#if isScanTab && scanned && chapters.length > 1}
       <div class="st-scope">
         <div class="st-scope-select">
-          <Select
+          <Field
+            as="select"
             label="Chapters in scan"
             options={chapterScopeOptions}
             value={chapterScope}
@@ -1414,7 +1347,7 @@
 <Dialog
   bind:open={fixDialogOpen}
   title="Pronunciation fix"
-  dismissible={!savingFix}
+  busy={savingFix}
   onclose={handleFixDialogClose}
 >
   <PronunciationFixForm
@@ -1451,7 +1384,7 @@
     : `Generate all ${audioState?.totalChapters || 0} chapters again?`}
   message="Existing audio is replaced chapter by chapter."
   confirmLabel="Generate again"
-  onconfirm={() => triggerGenerateAll(true)}
+  onconfirm={() => triggerRender({ confirming: true })}
 />
 
 <style>
@@ -1504,26 +1437,7 @@
   }
 
   .st-job {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
     padding-top: var(--space-2);
-  }
-
-  .st-job-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--space-2);
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    color: var(--color-ink-secondary);
-  }
-
-  .st-job-pct {
-    font-size: var(--text-xs);
-    color: var(--color-ink-tertiary);
-    font-variant-numeric: tabular-nums;
   }
 
   .st-regen {

@@ -2,15 +2,18 @@
   import { tick } from 'svelte';
   import {
     api,
-    bookCoverUrl,
-    fmtRelativeTime,
-    fmtRelativeTimeInline,
-    isAudioOnlyBook,
     type BookSummary,
     type LibraryRootRow,
     type MatchSuggestionRow,
   } from '../lib/api';
-  import { displayBookTitle } from '../lib/shelf';
+  import { covers } from '../lib/covers.svelte';
+  import {
+    displayBookTitle,
+    fmtRelativeTime,
+    fmtRelativeTimeInline,
+    isAudioOnlyBook,
+  } from '../lib/format';
+  import { acceptSuggestedMatch, removeAcceptedMatch } from '../lib/matches';
   import {
     Button,
     ConfirmDialog,
@@ -22,6 +25,7 @@
     ToggleRow,
     focusAfterRowRemoval,
   } from '../lib/ui';
+  import MatchDismissConfirm from '../components/MatchDismissConfirm.svelte';
   import FolderFormDialog from './FolderFormDialog.svelte';
   import MatchSuggestionRowItem from './MatchSuggestionRow.svelte';
 
@@ -82,7 +86,6 @@
   let pruneAllConfirmOpen = $state(false);
   let hiddenBooks = $state<BookSummary[]>([]);
   let hiddenOpen = $state(false);
-  let failedCovers = $state<Set<string>>(new Set());
   let liveProgress = $state<Record<string, ScanProgressEvent>>({});
 
   let folderDialogOpen = $state(false);
@@ -97,6 +100,7 @@
   let dismissMatchConfirmOpen = $state(false);
 
   let sheetScopeEl = $state<HTMLDivElement | null>(null);
+  let dialogRef = $state<Dialog | null>(null);
   let reloadSeq = 0;
   let wasOpen = false;
 
@@ -205,13 +209,6 @@
     return displayBookTitle(b.title, b.subtitle, b.series) || b.title || fallback;
   }
 
-  function markCoverFailed(slug: string) {
-    if (failedCovers.has(slug)) return;
-    const next = new Set(failedCovers);
-    next.add(slug);
-    failedCovers = next;
-  }
-
   export async function reload(silent = false) {
     const seq = ++reloadSeq;
     const retryingFromError = !silent && !hasLoadedOnce && Boolean(loadError);
@@ -256,8 +253,7 @@
       onMatchesChanged?.(matches.length);
       if (retryingFromError) {
         await tick();
-        const heading = sheetScopeEl?.querySelector<HTMLElement>('dialog[open] .vv-dialog-title');
-        heading?.focus({ preventScroll: true });
+        dialogRef?.focusTitle();
       }
     } catch (e: unknown) {
       if (seq === reloadSeq) {
@@ -290,7 +286,6 @@
 
   $effect(() => {
     if (open && !wasOpen) {
-      failedCovers = new Set();
       loadError = '';
       void reload(false);
     } else if (!open && wasOpen) {
@@ -396,20 +391,12 @@
     busyAction = { id: m.id, kind: 'accept' };
     let removed = false;
     try {
-      const res = await api.acceptMatch(m.id, { sync: true });
-      matches = matches.filter(
-        (x) => x.id !== m.id && x.epub_slug !== m.epub_slug && x.audio_slug !== m.audio_slug
-      );
+      const res = await acceptSuggestedMatch(m, { onNotify });
+      if (!res) return;
+      matches = removeAcceptedMatch(matches, m);
       removed = true;
       onMatchesChanged?.(matches.length);
       onLibraryChanged?.();
-      if (res.sync_error) {
-        onNotify(`Linked, but sync could not start: ${res.sync_error}`, true);
-      } else if (res.job) {
-        onNotify('Linked and syncing audiobook in the background.');
-      } else {
-        onNotify('Linked. Ready to sync.');
-      }
     } catch (e: unknown) {
       onNotify(e instanceof Error && e.message ? e.message : 'Could not link match', true);
     } finally {
@@ -464,9 +451,6 @@
       matches = matches.filter((x) => x.id !== m.id);
       onMatchesChanged?.(matches.length);
       onNotify('Match dismissed.');
-    } catch (e: unknown) {
-      onNotify(e instanceof Error && e.message ? e.message : 'Could not dismiss match', true);
-      throw e;
     } finally {
       busyAction = null;
     }
@@ -542,12 +526,6 @@
       } else {
         onNotify('No missing entries removed');
       }
-    } catch (e: unknown) {
-      onNotify(
-        e instanceof Error && e.message ? e.message : 'Could not remove missing entries',
-        true
-      );
-      throw e;
     } finally {
       busyAction = null;
     }
@@ -556,10 +534,12 @@
 
 <div class="lib-sheet-scope" bind:this={sheetScopeEl}>
   <Dialog
+    bind:this={dialogRef}
     bind:open
     title="External libraries"
     subtitle="Calibre, Plex, Jellyfin and Audiobookshelf folders, read in place"
     placement="end"
+    width="wide"
   >
     {#snippet headerAction()}
       {@const scanAllBusy = isBusy('__all__', 'scan_all') || anyScanning}
@@ -575,7 +555,7 @@
 
     {#if loading && !hasLoadedOnce && !loadError}
       <div class="lib-loading" role="status" aria-busy="true">
-        <span class="lib-sr-only">Loading external libraries</span>
+        <span class="sr-only">Loading external libraries</span>
         <div class="lib-sk-row">
           <Skeleton width="title" />
           <Skeleton width="short" size="sm" />
@@ -800,12 +780,10 @@
                 <div class="lib-hidden-row">
                   <Cover
                     size="thumb"
-                    src={b.cover_path && !failedCovers.has(b.slug)
-                      ? bookCoverUrl(b.slug, b.updated_at, b.cover_path)
-                      : null}
+                    src={covers.forBook(b)}
                     {title}
                     decorative
-                    onerror={() => markCoverFailed(b.slug)}
+                    onerror={() => covers.markFailed(b.slug, covers.forBook(b))}
                   />
                   <div class="lib-hidden-info">
                     <p class="lib-item-title">{title}</p>
@@ -850,12 +828,10 @@
                 <div class="lib-hidden-row">
                   <Cover
                     size="thumb"
-                    src={b.cover_path && !failedCovers.has(b.slug)
-                      ? bookCoverUrl(b.slug, b.updated_at, b.cover_path)
-                      : null}
+                    src={covers.forBook(b)}
                     {title}
                     decorative
-                    onerror={() => markCoverFailed(b.slug)}
+                    onerror={() => covers.markFailed(b.slug, covers.forBook(b))}
                   />
                   <div class="lib-hidden-info">
                     <p class="lib-item-title">{title}</p>
@@ -927,15 +903,9 @@
   onconfirm={confirmPruneAllMissing}
 />
 
-<ConfirmDialog
+<MatchDismissConfirm
   bind:open={dismissMatchConfirmOpen}
-  title="Dismiss suggested match?"
-  message={dismissMatchTarget
-    ? `“${displayTitle(dismissMatchTarget.match.epub_book, dismissMatchTarget.match.epub_slug)}” and “${displayTitle(dismissMatchTarget.match.audio_book, dismissMatchTarget.match.audio_slug)}” will not be suggested as a pair again. You can still link them manually later from Narration and audio.`
-    : ''}
-  confirmLabel="Dismiss match"
-  cancelLabel="Keep"
-  tone="danger"
+  match={dismissMatchTarget?.match ?? null}
   onconfirm={confirmDismissMatch}
   onafterconfirm={handleAfterDismissMatch}
   oncancel={() => {
@@ -946,23 +916,10 @@
 <style>
   .lib-sheet-scope {
     display: contents;
-    --dialog-side-w: var(--dialog-side-w-wide);
   }
 
   .lib-focus-slot {
     display: contents;
-  }
-
-  .lib-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .lib-loading {

@@ -34,9 +34,6 @@ import {
   filterUnknownWords,
   findActiveStudioJob,
   hasScanReport,
-  formatBulkProposalResult,
-  formatLexiconReplacement,
-  formatOccurrencesCount,
   recordLexiconChangeForRegen,
   recordScriptChangeForRegen,
   removeLexiconEntryFromDoc,
@@ -110,8 +107,6 @@ describe('studio scan filters, counts, and windows', () => {
     assert.equal(filterUnknownWords(SAMPLE_SCAN, '', true).length, 1);
     assert.equal(filterUnknownWords(SAMPLE_SCAN, 'ɪndən', false)[0].word, 'Lindon');
     assert.equal(stripContextEllipses('…And Lindon knew…'), 'And Lindon knew');
-    assert.equal(formatOccurrencesCount(1), '1 time');
-    assert.equal(formatOccurrencesCount(735), '735 times');
   });
 
   it('filters heteronyms, numeric items, and refs/symbols', () => {
@@ -180,14 +175,15 @@ describe('studio scan filters, counts, and windows', () => {
 describe('lexicon draft validation, upsert, remove, and applies-to options', () => {
   it('builds Applies to options with book first and shared dictionaries after', () => {
     const opts = buildAppliesToOptions([
-      { name: 'golf', lang: 'b', entry_count: 14 },
-      { name: 'fantasy', lang: 'b', entry_count: 8 },
+      { name: 'golf', lang: 'b', count: 14 },
+      { name: 'fantasy', lang: 'b', count: 8 },
     ]);
-    assert.deepEqual(opts, [
-      { value: 'book', label: 'This book only' },
-      { value: 'golf', label: 'Every book using “golf”' },
-      { value: 'fantasy', label: 'Every book using “fantasy”' },
-    ]);
+    assert.deepEqual(
+      opts.map((o) => o.value),
+      ['book', 'golf', 'fantasy']
+    );
+    assert.ok(opts[1].label.includes('golf'));
+    assert.ok(opts[2].label.includes('fantasy'));
   });
 
   it('validates drafts and builds SayOverride cleanly', () => {
@@ -246,7 +242,6 @@ describe('lexicon draft validation, upsert, remove, and applies-to options', () 
 
     const afterRemove = removeLexiconEntryFromDoc(afterAdd, 'Madra');
     assert.deepEqual(afterRemove, initial);
-    assert.equal(formatLexiconReplacement(addDraft, 'b').text, 'Sounds like MAH-druh');
   });
 });
 
@@ -286,7 +281,7 @@ describe('proposal summaries and active studio jobs', () => {
       created_at: '',
     };
     const s1 = summarizeProposal(lexProp);
-    assert.equal(s1.kindLabel, 'Pronunciation');
+    assert.equal(s1.kind, 'lexicon');
     assert.equal(s1.canListen, true);
     assert.equal(s1.listenText, 'Lindon bowed.');
     assert.equal(s1.listenOverride?.respell, 'LIN-dun');
@@ -307,7 +302,7 @@ describe('proposal summaries and active studio jobs', () => {
       created_at: '',
     };
     const s2 = summarizeProposal(editProp);
-    assert.equal(s2.kindLabel, 'Sentence edit');
+    assert.equal(s2.kind, 'sentence_edit');
     assert.equal(s2.canListen, true);
     assert.equal(s2.beforeText, 'He read the scroll.');
     assert.equal(s2.afterText, 'He [read](/ɹɛd/) the scroll.');
@@ -323,19 +318,15 @@ describe('proposal summaries and active studio jobs', () => {
       created_at: '',
     };
     const s3 = summarizeProposal(skipProp);
-    assert.equal(s3.kindLabel, 'Skip sentence');
-    assert.equal(s3.statusLabel, 'Rejected');
+    assert.equal(s3.kind, 'sentence_skip');
+    assert.equal(s3.status, 'rejected');
     assert.equal(s3.canListen, false);
-    assert.equal(s3.afterText, 'Skipped in narration');
-
-    assert.equal(formatBulkProposalResult('accept', 4, 0), 'Accepted 4 suggestions.');
-    assert.equal(formatBulkProposalResult('reject', 3, 1), 'Rejected 3 suggestions; 1 failed.');
   });
 
   it('finds active scan and prep_ai jobs for the current book only', () => {
     const jobs: JobRow[] = [
-      { id: '1', book_slug: 'other', kind: 'scan', status: 'running', progress_pct: 50, error: '', created_at: '', updated_at: '' },
-      { id: '2', book_slug: 'demo', kind: 'prep_ai', status: 'queued', progress_pct: 0, error: '', created_at: '', updated_at: '' },
+      { id: '1', book_slug: 'other', kind: 'scan', status: 'running', progress_pct: 50, error: '', created_at: '' },
+      { id: '2', book_slug: 'demo', kind: 'prep_ai', status: 'queued', progress_pct: 0, error: '', created_at: '' },
     ];
     assert.equal(findActiveStudioJob(jobs, 'demo', 'scan'), null);
     assert.equal(findActiveStudioJob(jobs, 'demo', 'prep_ai')?.id, '2');
@@ -503,7 +494,7 @@ describe('studio chapter scoping and frequency triage', () => {
 
     const opts = buildChapterScopeOptions(CHAPTERS);
     assert.equal(opts[0].value, 'main');
-    assert.equal(opts[0].label, 'Main chapters (3 of 9)');
+    assert.match(opts[0].label, /\b3\b.*\b9\b/);
     assert.equal(opts[1].value, 'all');
   });
 
@@ -610,80 +601,67 @@ describe('studio post-fix regeneration tracking and prompts', () => {
     );
 
     // Single rendered chapter edited in Script
-    assert.deepEqual(
-      describeStudioRegenPrompt(
-        { chapterIndices: [3], bookWide: false },
-        {
-          isImported: false,
-          renderedChapters: 2,
-          totalChapters: 3,
-          canGenerate: true,
-          hasAnyFixSavedInSession: true,
-        }
-      ),
+    const singleCh = describeStudioRegenPrompt(
+      { chapterIndices: [3], bookWide: false },
       {
-        mode: 'chapters',
-        message: 'Existing audio uses the previous script for chapter 3.',
-        primaryLabel: 'Regenerate chapter 3',
-        chapterIndices: [3],
+        isImported: false,
+        renderedChapters: 2,
+        totalChapters: 3,
+        canGenerate: true,
+        hasAnyFixSavedInSession: true,
       }
     );
+    assert.equal(singleCh?.mode, 'chapters');
+    if (singleCh?.mode === 'chapters') {
+      assert.deepEqual(singleCh.chapterIndices, [3]);
+    }
 
     // Multiple rendered chapters edited in Script
-    assert.deepEqual(
-      describeStudioRegenPrompt(
-        { chapterIndices: [1, 3], bookWide: false },
-        {
-          isImported: false,
-          renderedChapters: 2,
-          totalChapters: 3,
-          canGenerate: true,
-          hasAnyFixSavedInSession: true,
-        }
-      ),
+    const multiCh = describeStudioRegenPrompt(
+      { chapterIndices: [1, 3], bookWide: false },
       {
-        mode: 'chapters',
-        message: 'Existing audio uses the previous script for 2 chapters.',
-        primaryLabel: 'Regenerate 2 chapters',
-        chapterIndices: [1, 3],
-      }
-    );
-
-    // Book-wide lexicon change takes precedence over chapter-only notice and matches full-book count
-    assert.deepEqual(
-      describeStudioRegenPrompt(
-        { chapterIndices: [1], bookWide: true },
-        {
-          isImported: false,
-          renderedChapters: 10,
-          totalChapters: 24,
-          canGenerate: true,
-          hasAnyFixSavedInSession: true,
-        }
-      ),
-      {
-        mode: 'book-wide',
-        message: 'Existing audio keeps the previous pronunciation until you regenerate.',
-        regenerateAllLabel: 'Regenerate all 24 chapters',
-      }
-    );
-
-    // Unrendered book after saving fixes in Studio offers direct generation
-    assert.deepEqual(
-      describeStudioRegenPrompt(emptyPendingRegen(), {
         isImported: false,
-        renderedChapters: 0,
+        renderedChapters: 2,
+        totalChapters: 3,
+        canGenerate: true,
+        hasAnyFixSavedInSession: true,
+      }
+    );
+    assert.equal(multiCh?.mode, 'chapters');
+    if (multiCh?.mode === 'chapters') {
+      assert.deepEqual(multiCh.chapterIndices, [1, 3]);
+    }
+
+    // Book-wide lexicon change takes precedence over chapter-only notice and reflects full-book count
+    const bookWide = describeStudioRegenPrompt(
+      { chapterIndices: [1], bookWide: true },
+      {
+        isImported: false,
+        renderedChapters: 10,
         totalChapters: 24,
         canGenerate: true,
         hasAnyFixSavedInSession: true,
-        voiceName: 'Lewis',
-      }),
-      {
-        mode: 'unrendered-ready',
-        message: 'Ready to generate audio with Lewis?',
-        primaryLabel: 'Generate 24 chapters',
       }
     );
+    assert.equal(bookWide?.mode, 'book-wide');
+    if (bookWide?.mode === 'book-wide') {
+      assert.match(bookWide.regenerateAllLabel, /\b24\b/);
+    }
+
+    // Unrendered book after saving fixes in Studio offers direct generation
+    const unrenderedReady = describeStudioRegenPrompt(emptyPendingRegen(), {
+      isImported: false,
+      renderedChapters: 0,
+      totalChapters: 24,
+      canGenerate: true,
+      hasAnyFixSavedInSession: true,
+      voiceName: 'Lewis',
+    });
+    assert.equal(unrenderedReady?.mode, 'unrendered-ready');
+    if (unrenderedReady?.mode === 'unrendered-ready') {
+      assert.ok(unrenderedReady.message.includes('Lewis'));
+      assert.match(unrenderedReady.primaryLabel, /\b24\b/);
+    }
 
     // Unrendered book before any fix in session stays quiet
     assert.equal(

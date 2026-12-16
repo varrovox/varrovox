@@ -1,4 +1,4 @@
-package scanner
+package scanner_test
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/scanner"
 )
 
 func TestParseSeriesFromTitle(t *testing.T) {
@@ -26,7 +27,7 @@ func TestParseSeriesFromTitle(t *testing.T) {
 		{"The Way of Kings (The Stormlight Archive, Book 1)", "The Way of Kings", "The Stormlight Archive", 1},
 	}
 	for _, tc := range cases {
-		gotT, gotS, gotI, ok := ParseSeriesFromTitle(tc.in)
+		gotT, gotS, gotI, ok := scanner.ParseSeriesFromTitle(tc.in)
 		if !ok {
 			t.Fatalf("ParseSeriesFromTitle(%q) failed to match", tc.in)
 		}
@@ -118,9 +119,9 @@ func TestMessyHomeserverHeuristics(t *testing.T) {
 		})
 	}
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(ctx context.Context, path string) (*ProbedTrack, error) {
-		return &ProbedTrack{
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(ctx context.Context, path string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{
 			Path:       path,
 			Ext:        filepath.Ext(path),
 			DurationMS: 600_000,
@@ -269,10 +270,10 @@ func TestMessyHomeserverHeuristics(t *testing.T) {
 }
 
 func TestStripKnownSeriesPrefixNumberAndJunkAuthorCleanup(t *testing.T) {
-	if clean := CleanAuthorString("Unknown artist"); clean != "" {
+	if clean := scanner.CleanAuthorString("Unknown artist"); clean != "" {
 		t.Fatalf("expected junk 'Unknown artist' cleared, got %q", clean)
 	}
-	if clean := CleanAuthorString("Track"); clean != "" {
+	if clean := scanner.CleanAuthorString("Track"); clean != "" {
 		t.Fatalf("expected junk 'Track' cleared, got %q", clean)
 	}
 
@@ -292,7 +293,7 @@ func TestStripKnownSeriesPrefixNumberAndJunkAuthorCleanup(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
 	if _, err := sc.ReorganizeLibraryMetadata(); err != nil {
 		t.Fatalf("ReorganizeLibraryMetadata: %v", err)
 	}
@@ -303,14 +304,14 @@ func TestStripKnownSeriesPrefixNumberAndJunkAuthorCleanup(t *testing.T) {
 }
 
 func TestFilterBogusFolderAndAuthorSeries(t *testing.T) {
-	if !IsJunkSeriesName("Book") || !IsJunkSeriesName("Short Stories") || !IsJunkSeriesName("Audiobooks") {
+	if !scanner.IsJunkSeriesName("Book") || !scanner.IsJunkSeriesName("Short Stories") || !scanner.IsJunkSeriesName("Audiobooks") {
 		t.Fatalf("expected generic container words to be rejected as junk series names")
 	}
-	if IsJunkSeriesName("Redwall") || IsJunkSeriesName("Foundation") {
+	if scanner.IsJunkSeriesName("Redwall") || scanner.IsJunkSeriesName("Foundation") {
 		t.Fatalf("valid series names were falsely marked as junk")
 	}
 	// "Book 1 - Foundation" must NEVER create a series named "Book"
-	if _, ser, _, ok := ParseSeriesFromTitle("Book 1 - Foundation"); ok && ser == "Book" {
+	if _, ser, _, ok := scanner.ParseSeriesFromTitle("Book 1 - Foundation"); ok && ser == "Book" {
 		t.Fatalf("ParseSeriesFromTitle falsely parsed generic 'Book' as a series")
 	}
 
@@ -357,9 +358,9 @@ func TestFilterBogusFolderAndAuthorSeries(t *testing.T) {
 		}
 	}
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(ctx context.Context, path string) (*ProbedTrack, error) {
-		return &ProbedTrack{Path: path, Ext: ".mp3", DurationMS: 600_000, Codec: "mp3", Tags: tagMap[path]}, nil
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(ctx context.Context, path string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{Path: path, Ext: ".mp3", DurationMS: 600_000, Codec: "mp3", Tags: tagMap[path]}, nil
 	}
 
 	if err := sc.SeedEnvRoots(nil, []string{audioRoot}, nil, false, false); err != nil {
@@ -383,11 +384,11 @@ func TestFilterBogusFolderAndAuthorSeries(t *testing.T) {
 
 func TestBrokenAlbumTagRecoveryFromFolderAndChapters(t *testing.T) {
 	// 1. Tight dash without space after '-' works for titles, while numeric ranges like "9-16" stay rejected.
-	gotT, gotS, gotI, ok := ParseSeriesFromTitle("Magic Tree House 32 -Winter of the Ice Wizard")
+	gotT, gotS, gotI, ok := scanner.ParseSeriesFromTitle("Magic Tree House 32 -Winter of the Ice Wizard")
 	if !ok || gotT != "Winter of the Ice Wizard" || gotS != "Magic Tree House" || gotI != 32 {
 		t.Fatalf("expected tight-dash series parse, got (%q, %q, %v, %v)", gotT, gotS, gotI, ok)
 	}
-	if _, _, _, badOK := ParseSeriesFromTitle("Magic Tree House Books 9-16"); badOK {
+	if _, _, _, badOK := scanner.ParseSeriesFromTitle("Magic Tree House Books 9-16"); badOK {
 		t.Fatalf("expected numeric range '9-16' to be rejected")
 	}
 
@@ -459,9 +460,9 @@ func TestBrokenAlbumTagRecoveryFromFolderAndChapters(t *testing.T) {
 		}
 	}
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(ctx context.Context, path string) (*ProbedTrack, error) {
-		return &ProbedTrack{Path: path, Ext: ".mp3", DurationMS: 300_000, Codec: "mp3", Tags: tagMap[path]}, nil
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(ctx context.Context, path string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{Path: path, Ext: ".mp3", DurationMS: 300_000, Codec: "mp3", Tags: tagMap[path]}, nil
 	}
 
 	if err := sc.SeedEnvRoots(nil, []string{audioRoot}, nil, false, false); err != nil {
@@ -538,13 +539,12 @@ func TestDetectCleanupSuggestionsSkipsSelfNarratedAndFindsSeriesVariants(t *test
 	seed(db.BookRow{Slug: "div-2", Title: "Insurgent", Author: "Veronica Roth", Series: "Divergent", SeriesIndex: 2, AudioSource: "imported"})
 	seed(db.BookRow{Slug: "div-3", Title: "Allegiant", Author: "Veronica Roth", Series: "Divergent Trilogy", SeriesIndex: 3, AudioSource: "imported"})
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	suggs, err := sc.DetectCleanupSuggestions()
+	suggs, err := scanner.DetectCleanupSuggestions(database)
 	if err != nil {
 		t.Fatalf("DetectCleanupSuggestions: %v", err)
 	}
 
-	seen := map[string]CleanupSuggestion{}
+	seen := map[string]scanner.CleanupSuggestion{}
 	for _, s := range suggs {
 		seen[s.Kind+":"+s.SourceSlug] = s
 	}
@@ -573,7 +573,7 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		"Unknown album (1/15/2020 12:00:00 PM)",
 		"Disc_01",
 	} {
-		if !IsJunkAudioTitle(junk) {
+		if !scanner.IsJunkAudioTitle(junk) {
 			t.Fatalf("expected IsJunkAudioTitle(%q) == true", junk)
 		}
 	}
@@ -585,13 +585,13 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		"The Dot.com Era",
 		"Apollo 13: The Lost Moon Mission",
 	} {
-		if IsJunkAudioTitle(valid) {
+		if scanner.IsJunkAudioTitle(valid) {
 			t.Fatalf("expected IsJunkAudioTitle(%q) == false", valid)
 		}
 	}
 
 	// 2. Audible Reels promo URL in `album` falls back cleanly to `title` and parses SERIES + PART.
-	onyx := InferAudiobookMetadata([]*ProbedTrack{{
+	onyx := scanner.InferAudiobookMetadata([]*scanner.ProbedTrack{{
 		Path: "/media/audiobooks/Rebecca Yarros/Onyx Storm/Onyx Storm - Empyrean, Book 3.m4b",
 		Ext:  ".m4b",
 		Tags: map[string]string{
@@ -609,7 +609,7 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 
 	// 3. Long unrelated promo blurb in `album` (even without URL/|adbl|) falls back to clean `title`,
 	// whereas legitimate "Title: Subtitle" album tags are preserved.
-	blurb := InferAudiobookMetadata([]*ProbedTrack{{
+	blurb := scanner.InferAudiobookMetadata([]*scanner.ProbedTrack{{
 		Path: "/media/audiobooks/Andy Weir/Project Hail Mary/Project Hail Mary.m4b",
 		Ext:  ".m4b",
 		Tags: map[string]string{
@@ -621,7 +621,7 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		t.Fatalf("expected blurb album fallback to title, got %+v", blurb)
 	}
 
-	subtitled := InferAudiobookMetadata([]*ProbedTrack{{
+	subtitled := scanner.InferAudiobookMetadata([]*scanner.ProbedTrack{{
 		Path: "/media/audiobooks/Carl Sagan/Cosmos/book.m4b",
 		Ext:  ".m4b",
 		Tags: map[string]string{
@@ -635,10 +635,10 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 
 	// 4. Bare colon subtitle after a number in a standalone title is NOT misparsed as a series,
 	// while explicit "Book N:" / "#N:" markers still match.
-	if _, ser, _, ok := ParseSeriesFromTitle("Apollo 13: The Lost Moon Mission"); ok {
+	if _, ser, _, ok := scanner.ParseSeriesFromTitle("Apollo 13: The Lost Moon Mission"); ok {
 		t.Fatalf("expected Apollo 13 colon subtitle NOT to match series, got %q", ser)
 	}
-	if gotT, gotS, gotI, ok := ParseSeriesFromTitle("Mistborn Book 1: The Final Empire"); !ok || gotT != "The Final Empire" || gotS != "Mistborn" || gotI != 1 {
+	if gotT, gotS, gotI, ok := scanner.ParseSeriesFromTitle("Mistborn Book 1: The Final Empire"); !ok || gotT != "The Final Empire" || gotS != "Mistborn" || gotI != 1 {
 		t.Fatalf("expected explicit 'Book 1:' series match, got (%q, %q, %v, %v)", gotT, gotS, gotI, ok)
 	}
 
@@ -691,9 +691,9 @@ func TestAudibleReelsAndJunkAudioTagInference(t *testing.T) {
 		})
 	}
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(ctx context.Context, path string) (*ProbedTrack, error) {
-		return &ProbedTrack{Path: path, Ext: filepath.Ext(path), DurationMS: 600_000, Codec: "aac", Tags: tagMap[path]}, nil
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(ctx context.Context, path string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{Path: path, Ext: filepath.Ext(path), DurationMS: 600_000, Codec: "aac", Tags: tagMap[path]}, nil
 	}
 	if err := sc.SeedEnvRoots(nil, []string{audioRoot}, nil, false, false); err != nil {
 		t.Fatal(err)

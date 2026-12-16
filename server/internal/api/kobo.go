@@ -246,7 +246,6 @@ func (s *Server) handleKoboLibrarySync(w http.ResponseWriter, r *http.Request) {
 		}
 		prog, _ := s.DB.GetProgress(u.ID, b.Slug)
 		if !since.IsZero() {
-			// Skip unchanged books on incremental sync
 			bookMod, _ := time.Parse(time.RFC3339Nano, b.UpdatedAt)
 			selMod, _ := time.Parse(time.RFC3339Nano, sel.UpdatedAt)
 			progMod := time.Time{}
@@ -482,7 +481,7 @@ func (s *Server) handleKoboDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
-	s.serveOriginalEPUB(w, r, slug)
+	s.serveOriginalEPUB(w, r.WithContext(auth.WithUser(r.Context(), u)), slug)
 }
 
 func (s *Server) handleKoboCover(w http.ResponseWriter, r *http.Request) {

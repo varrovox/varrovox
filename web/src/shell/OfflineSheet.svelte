@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
-  import { bookCoverUrl, fmtBytes, fmtRelativeTimeInline, type BookSummary } from '../lib/api';
+  import { tick } from 'svelte';
+  import type { BookSummary } from '../lib/api';
+  import { covers } from '../lib/covers.svelte';
+  import { displayBookTitle, fmtBytes, fmtRelativeTimeInline } from '../lib/format';
   import { offline } from '../lib/offline.svelte';
-  import { displayBookTitle } from '../lib/shelf';
   import {
     Button,
     ConfirmDialog,
@@ -50,106 +51,19 @@
   let confirmRemoveOpen = $state(false);
   let lastRemovedIndex = 0;
   let sheetScopeEl = $state<HTMLDivElement | null>(null);
-  let offlineCoverUrls = $state<Record<string, string>>({});
-  let missingOfflineCovers = $state<Set<string>>(new Set());
-  let failedRemoteCovers = $state<Set<string>>(new Set());
-  const pendingCoverLoads = new Set<string>();
-  let destroyed = false;
 
   $effect(() => {
     if (open) {
       offline.refreshStorageStats().catch(() => {});
+      covers.ensureOffline(
+        savedList.map((item) => item.slug),
+        { eager: true }
+      );
     }
   });
-
-  // Revoke object URLs and clear lookup state whenever a saved book is removed (here or elsewhere).
-  $effect(() => {
-    const activeSlugs = new Set(savedList.map((item) => item.slug));
-    let removedUrl = false;
-    const nextUrls: Record<string, string> = {};
-    for (const [slug, url] of Object.entries(offlineCoverUrls)) {
-      if (activeSlugs.has(slug)) {
-        nextUrls[slug] = url;
-      } else {
-        URL.revokeObjectURL(url);
-        removedUrl = true;
-      }
-    }
-    if (removedUrl) {
-      offlineCoverUrls = nextUrls;
-    }
-
-    let removedMissing = false;
-    for (const slug of missingOfflineCovers) {
-      if (!activeSlugs.has(slug)) {
-        removedMissing = true;
-        break;
-      }
-    }
-    if (removedMissing) {
-      missingOfflineCovers = new Set([...missingOfflineCovers].filter((s) => activeSlugs.has(s)));
-    }
-  });
-
-  $effect(() => {
-    if (!open) return;
-    for (const item of savedList) {
-      if (
-        !offlineCoverUrls[item.slug] &&
-        !pendingCoverLoads.has(item.slug) &&
-        !missingOfflineCovers.has(item.slug)
-      ) {
-        loadOfflineCover(item.slug);
-      }
-    }
-  });
-
-  function markMissingOfflineCover(slug: string) {
-    if (!missingOfflineCovers.has(slug)) {
-      const next = new Set(missingOfflineCovers);
-      next.add(slug);
-      missingOfflineCovers = next;
-    }
-  }
-
-  function loadOfflineCover(slug: string) {
-    if (destroyed || pendingCoverLoads.has(slug) || missingOfflineCovers.has(slug)) return;
-    pendingCoverLoads.add(slug);
-    offline
-      .getCoverBlob(slug)
-      .then((blob) => {
-        pendingCoverLoads.delete(slug);
-        if (destroyed || !offline.savedBooks[slug]) return;
-        if (!blob) {
-          markMissingOfflineCover(slug);
-          return;
-        }
-        const prev = offlineCoverUrls[slug];
-        if (prev) URL.revokeObjectURL(prev);
-        offlineCoverUrls = { ...offlineCoverUrls, [slug]: URL.createObjectURL(blob) };
-      })
-      .catch(() => {
-        pendingCoverLoads.delete(slug);
-        if (!destroyed) markMissingOfflineCover(slug);
-      });
-  }
 
   function coverSrcFor(slug: string): string | null {
-    if (offlineCoverUrls[slug]) return offlineCoverUrls[slug];
-    // Wait for local IndexedDB lookup to finish before asking the server.
-    if (!missingOfflineCovers.has(slug)) return null;
-    if (offline.isOffline || failedRemoteCovers.has(slug)) return null;
-    const srv = serverBookBySlug.get(slug);
-    if (!srv?.cover_path) return null;
-    return bookCoverUrl(srv.slug, srv.updated_at, srv.cover_path);
-  }
-
-  function markRemoteCoverFailed(slug: string) {
-    if (!failedRemoteCovers.has(slug)) {
-      const next = new Set(failedRemoteCovers);
-      next.add(slug);
-      failedRemoteCovers = next;
-    }
+    return covers.forSlug(slug, serverBookBySlug);
   }
 
   function formatSavedMeta(
@@ -210,12 +124,7 @@
       savedList.findIndex((s) => s.slug === target.slug)
     );
     await offline.removeBookOffline(target.slug);
-    const existingUrl = offlineCoverUrls[target.slug];
-    if (existingUrl) {
-      URL.revokeObjectURL(existingUrl);
-      const { [target.slug]: _, ...rest } = offlineCoverUrls;
-      offlineCoverUrls = rest;
-    }
+    covers.invalidate(target.slug);
     onNotify(`Removed the offline copy of “${target.title}”`);
     removeTarget = null;
   }
@@ -224,13 +133,6 @@
     await tick();
     focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="remove-saved"]', lastRemovedIndex);
   }
-
-  onDestroy(() => {
-    destroyed = true;
-    for (const url of Object.values(offlineCoverUrls)) {
-      URL.revokeObjectURL(url);
-    }
-  });
 </script>
 
 <div class="off-sheet-scope" bind:this={sheetScopeEl}>
@@ -357,7 +259,7 @@
                 src={coverSrcFor(item.slug)}
                 {title}
                 decorative
-                onerror={() => markRemoteCoverFailed(item.slug)}
+                onerror={() => covers.markFailed(item.slug, coverSrcFor(item.slug))}
               />
               <span class="off-book-info">
                 <span class="off-item-title">{title}</span>

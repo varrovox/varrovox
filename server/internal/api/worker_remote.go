@@ -1,9 +1,6 @@
 package api
 
 import (
-	"archive/tar"
-	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -12,10 +9,8 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 
-	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/worker"
 )
 
@@ -48,7 +43,6 @@ func (s *Server) handleWorkerClaim(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid claim JSON: %w", err))
 		return
 	}
-	req.WaitDuration = 0 // HTTP callers only control wait_sec (clamped 1..30)
 	lease, err := s.RemoteBroker.Claim(r.Context(), req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
@@ -80,101 +74,20 @@ func (s *Server) handleWorkerBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bookDir, err := s.Lib.BookDir(lease.Slug)
+	data, err := s.RemoteBroker.BuildBundle(lease)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	tomlPath := filepath.Join(bookDir, "book.toml")
-	cfg, err := library.ReadBookToml(tomlPath)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("read book.toml: %w", err))
-		return
-	}
-
-	scriptDir := filepath.Join(bookDir, "script")
-	if lease.ChapterFile == "" || strings.ContainsAny(lease.ChapterFile, `/\`) || !library.IsSafeSubpath(scriptDir, lease.ChapterFile) {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid chapter file"))
-		return
-	}
-	scriptPath := filepath.Join(scriptDir, lease.ChapterFile)
-
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-
-	addRegularFile := func(arcName, srcPath string, required bool) error {
-		lst, err := os.Lstat(srcPath)
-		if err != nil {
-			if !required && os.IsNotExist(err) {
-				return nil
-			}
-			return err
+		status := http.StatusInternalServerError
+		if errors.Is(err, worker.ErrInvalidBundle) {
+			status = http.StatusBadRequest
 		}
-		if !lst.Mode().IsRegular() {
-			return fmt.Errorf("refusing non-regular file %q", arcName)
-		}
-		data, err := os.ReadFile(srcPath)
-		if err != nil {
-			return err
-		}
-		hdr := &tar.Header{
-			Name:     arcName,
-			Mode:     0o644,
-			Size:     int64(len(data)),
-			Typeflag: tar.TypeReg,
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		_, err = tw.Write(data)
-		return err
-	}
-
-	if err := addRegularFile("book.toml", tomlPath, true); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("bundle book.toml: %w", err))
-		return
-	}
-	if err := addRegularFile("segments.json", filepath.Join(bookDir, "segments.json"), false); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("bundle segments.json: %w", err))
-		return
-	}
-	if err := addRegularFile("lexicon.toml", filepath.Join(bookDir, "lexicon.toml"), false); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("bundle lexicon.toml: %w", err))
-		return
-	}
-	for _, lexName := range cfg.Lexicons {
-		if err := library.ValidateSlug(lexName); err != nil {
-			continue
-		}
-		rel := lexName + ".toml"
-		if !library.IsSafeSubpath(s.Cfg.LexiconsDir, rel) {
-			continue
-		}
-		src := filepath.Join(s.Cfg.LexiconsDir, rel)
-		if err := addRegularFile("lexicons/"+rel, src, false); err != nil {
-			writeErr(w, http.StatusInternalServerError, fmt.Errorf("bundle lexicon %s: %w", lexName, err))
-			return
-		}
-	}
-	if err := addRegularFile("script/"+lease.ChapterFile, scriptPath, true); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("bundle script: %w", err))
-		return
-	}
-
-	if err := tw.Close(); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("close tar: %w", err))
-		return
-	}
-	if err := gz.Close(); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("close gzip: %w", err))
+		writeErr(w, status, err)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +117,7 @@ func (s *Server) handleWorkerResult(w http.ResponseWriter, r *http.Request) {
 	workerID := strings.TrimSpace(r.Header.Get("X-Worker-Id"))
 	lease, err := s.RemoteBroker.GetActiveLease(leaseID, workerID)
 	if err != nil {
-		// Spec 4.4: unknown, expired, or cancelled lease returns 409 Conflict.
+		// Unknown, expired, or cancelled lease returns 409 Conflict.
 		writeLeaseErr(w, err, http.StatusConflict)
 		return
 	}
@@ -270,40 +183,23 @@ func (s *Server) handleWorkerResult(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusBadRequest, fmt.Errorf("duplicate audio field"))
 				return
 			}
-			audioDir, derr := s.RemoteBroker.AudioOutDir(lease.Slug)
-			if derr != nil {
-				_ = part.Close()
-				writeErr(w, http.StatusInternalServerError, derr)
-				return
-			}
-			if err := os.MkdirAll(audioDir, 0o755); err != nil {
-				_ = part.Close()
-				writeErr(w, http.StatusInternalServerError, err)
-				return
-			}
-			tf, terr := os.CreateTemp(audioDir, ".varrovox-remote-*.tmp.m4a")
-			if terr != nil {
-				_ = part.Close()
-				writeErr(w, http.StatusInternalServerError, terr)
-				return
-			}
-			tmpAudioPath = tf.Name()
-			n, cerr := io.Copy(tf, part)
-			closeErr := tf.Close()
+			stagedPath, n, serr := s.RemoteBroker.StageAudioUpload(lease.Slug, part)
 			_ = part.Close()
-			if cerr != nil {
+			if serr != nil {
 				var tooLarge *http.MaxBytesError
-				if errors.As(cerr, &tooLarge) {
+				if errors.As(serr, &tooLarge) {
 					writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("chapter upload exceeds limit"))
 					return
 				}
-				writeErr(w, http.StatusBadRequest, fmt.Errorf("read audio upload: %w", cerr))
+				var readErr *worker.UploadReadError
+				if errors.As(serr, &readErr) {
+					writeErr(w, http.StatusBadRequest, serr)
+					return
+				}
+				writeErr(w, http.StatusInternalServerError, serr)
 				return
 			}
-			if closeErr != nil {
-				writeErr(w, http.StatusInternalServerError, closeErr)
-				return
-			}
+			tmpAudioPath = stagedPath
 			audioBytes = n
 			hasAudio = true
 

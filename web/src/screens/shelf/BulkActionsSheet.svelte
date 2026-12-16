@@ -1,6 +1,5 @@
 <script lang="ts">
   import type { JobRow } from '../../lib/api';
-  import { pushBackLayer } from '../../lib/backStack';
   import { formatBulkSheetTitle } from '../../lib/bulk';
   import { Dialog, Icon, ListRow } from '../../lib/ui';
 
@@ -23,7 +22,6 @@
     syncReadyCount?: number;
     syncQueueableCount?: number;
     onSelect: (action: BulkActionChoice) => void;
-    onclose?: () => void;
   }
 
   let {
@@ -35,7 +33,6 @@
     syncReadyCount = 0,
     syncQueueableCount = 0,
     onSelect,
-    onclose,
   }: Props = $props();
 
   let title = $derived(formatBulkSheetTitle(count));
@@ -59,20 +56,13 @@
     return 'Another fill is running';
   });
 
-  // Back button closes this sheet. Mount BulkActionsSheet after its destination dialogs
-  // so handing off to an action pushes the destination layer before this one releases.
-  $effect(() => {
-    if (!open) return;
-    return pushBackLayer(() => (open = false));
-  });
-
   function choose(action: BulkActionChoice) {
     open = false;
     onSelect(action);
   }
 </script>
 
-<Dialog bind:open {title} {onclose}>
+<Dialog bind:open {title}>
   <div class="ba-rows">
     <ListRow title="Add to a series" onclick={() => choose('series')}>
       {#snippet leading()}<Icon name="series" size="md" />{/snippet}

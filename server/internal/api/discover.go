@@ -18,7 +18,10 @@ import (
 	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/discover"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 const maxRequestJSONBytes = 64 << 10 // 64 KB cap for book request payloads
@@ -43,7 +46,7 @@ func (s *Server) handleDiscoverSearch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	q := db.TruncateRunes(strings.TrimSpace(r.URL.Query().Get("q")), 200)
+	q := textnorm.TruncateRunes(strings.TrimSpace(r.URL.Query().Get("q")), 200)
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
 	visible, _ := s.visibleBooksForUser(user)
 	res, err := s.Discover.SearchWithSource(r.Context(), q, source, visible, user.ID, user.IsAdmin)
@@ -78,13 +81,13 @@ func (s *Server) handleDiscoverDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dq := discover.DetailQuery{
-		OLWorkID:    db.ParseOLWorkID(qv.Get("ol_work_id")),
+		OLWorkID:    textnorm.ParseOLWorkID(qv.Get("ol_work_id")),
 		GutenbergID: gtID,
 		CoverID:     coverID,
-		Title:       db.TruncateRunes(strings.TrimSpace(qv.Get("title")), 200),
-		Author:      db.TruncateRunes(strings.TrimSpace(qv.Get("author")), 150),
+		Title:       textnorm.TruncateRunes(strings.TrimSpace(qv.Get("title")), 200),
+		Author:      textnorm.TruncateRunes(strings.TrimSpace(qv.Get("author")), 150),
 		Year:        year,
-		ISBN:        db.NormalizeISBN(qv.Get("isbn")),
+		ISBN:        textnorm.NormalizeISBN(qv.Get("isbn")),
 		Pages:       pages,
 	}
 	visible, _ := s.visibleBooksForUser(user)
@@ -208,13 +211,13 @@ func (s *Server) handleDiscoverImport(w http.ResponseWriter, r *http.Request) {
 		"cleanup_upload": true,
 		"gutenberg_id":   req.GutenbergID,
 	}
-	if title := db.TruncateRunes(strings.TrimSpace(req.Title), 300); title != "" {
+	if title := textnorm.TruncateRunes(strings.TrimSpace(req.Title), 300); title != "" {
 		params["source_title"] = title
 	}
-	if author := db.TruncateRunes(strings.TrimSpace(req.Author), 200); author != "" {
+	if author := textnorm.TruncateRunes(strings.TrimSpace(req.Author), 200); author != "" {
 		params["source_author"] = author
 	}
-	if reqID := db.TruncateRunes(strings.TrimSpace(req.RequestID), 80); reqID != "" {
+	if reqID := textnorm.TruncateRunes(strings.TrimSpace(req.RequestID), 80); reqID != "" {
 		params["request_id"] = reqID
 	}
 	// Best-effort fetch of Project Gutenberg marc520 summary so newly imported books
@@ -225,7 +228,7 @@ func (s *Server) handleDiscoverImport(w http.ResponseWriter, r *http.Request) {
 	}
 	sumCancel()
 
-	job, err := s.Jobs.Enqueue("", "extract", params)
+	job, err := s.Jobs.Enqueue("", model.JobKindExtract, params)
 	if err != nil {
 		_ = os.Remove(dstPath)
 		writeErr(w, http.StatusInternalServerError, err)
@@ -299,13 +302,13 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	title := db.TruncateRunes(strings.TrimSpace(req.Title), 300)
+	title := textnorm.TruncateRunes(strings.TrimSpace(req.Title), 300)
 	if title == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("title is required"))
 		return
 	}
-	author := db.TruncateRunes(strings.TrimSpace(req.Author), 200)
-	note := db.TruncateRunes(strings.TrimSpace(req.Note), 280)
+	author := textnorm.TruncateRunes(strings.TrimSpace(req.Author), 200)
+	note := textnorm.TruncateRunes(strings.TrimSpace(req.Note), 280)
 	coverURL := strings.TrimSpace(req.CoverURL)
 	if coverURL != "" && !safeDiscoverCoverPathRe.MatchString(coverURL) {
 		coverURL = ""
@@ -332,7 +335,7 @@ func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		Author:      author,
 		Year:        year,
 		ISBN:        req.ISBN,
-		OLWorkID:    db.ParseOLWorkID(req.OLWorkID),
+		OLWorkID:    textnorm.ParseOLWorkID(req.OLWorkID),
 		GutenbergID: gtID,
 		CoverURL:    coverURL,
 		Note:        note,
@@ -378,7 +381,7 @@ func (s *Server) handleUpdateRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	slug := strings.TrimSpace(req.BookSlug)
 	if slug != "" {
-		if err := library.ValidateSlug(slug); err != nil {
+		if err := fsutil.ValidateSlug(slug); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -443,6 +446,10 @@ func (s *Server) handleFetchBookSummary(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	slug := r.PathValue("slug")
+	if err := fsutil.ValidateSlug(slug); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	detail, err := s.Lib.GetBookDetail(slug)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
@@ -464,7 +471,10 @@ func (s *Server) handleFetchBookSummary(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	updated.Progress, _ = s.DB.GetProgress(user.ID, slug)
+	if s.markPublishedM4BStale(slug) {
+		updated.PublishedM4BStale = true
+	}
+	s.prepareBookDetailForUser(user, updated)
 	s.Hub.Publish("library_updated", map[string]string{"slug": slug})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"detail": updated,

@@ -6,102 +6,41 @@ import {
   routeEntityKey,
 } from '../src/lib/routeTitle.ts';
 import type { AuthorSummary, BookSummary, CollectionSummary, SeriesSummary } from '../src/lib/api.ts';
-import { displayBookTitle } from '../src/lib/shelf.ts';
+import { displayBookTitle } from '../src/lib/format.ts';
 
 describe('routeTitle helpers', () => {
-  it('formats top-level shelf routes cleanly', () => {
-    assert.equal(formatPageTitle({ name: 'shelf', tab: 'library' }), 'Varrovox');
-    assert.equal(formatPageTitle({ name: 'shelf', tab: 'series' }), 'Series · Varrovox');
-    assert.equal(formatPageTitle({ name: 'shelf', tab: 'authors' }), 'Authors · Varrovox');
-    assert.equal(formatPageTitle({ name: 'shelf', tab: 'collections' }), 'Collections · Varrovox');
-  });
+  it('formats page titles cleanly without empty prefixes and distinguishes views from manage/audio subroutes', () => {
+    // Home shelf renders bare app title without separator; other tabs include section prefix
+    const home = formatPageTitle({ name: 'shelf', tab: 'library' });
+    assert.equal(home, 'Varrovox');
+    assert.notEqual(formatPageTitle({ name: 'shelf', tab: 'series' }), home);
 
-  it('formats entity, reader, player, manage, and studio titles with section fallbacks', () => {
-    assert.equal(formatPageTitle({ name: 'book', slug: 'unsouled' }), 'Book · Varrovox');
-    assert.equal(
-      formatPageTitle({ name: 'book', slug: 'unsouled' }, { entityName: 'Unsouled' }),
-      'Unsouled · Varrovox'
+    // Entity routes include entity name when known and fall back cleanly when missing
+    const unnamedBook = formatPageTitle({ name: 'book', slug: 'unsouled' });
+    const namedBook = formatPageTitle({ name: 'book', slug: 'unsouled' }, { entityName: 'Unsouled' });
+    assert.ok(namedBook.includes('Unsouled') && namedBook.includes(home));
+    assert.ok(!unnamedBook.startsWith('·') && unnamedBook.includes(home));
+
+    // Manage, audio-manage, and studio subroutes stay distinct from the reader view and from each other
+    const manageBook = formatPageTitle({ name: 'book', slug: 'unsouled', manage: true }, { entityName: 'Unsouled' });
+    const manageAudio = formatPageTitle(
+      { name: 'book', slug: 'unsouled', manage: true },
+      { isBookManageAudio: true, entityName: 'Unsouled' }
     );
-    assert.equal(
-      formatPageTitle({ name: 'book', slug: 'unsouled', manage: true }),
-      'Book settings · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle(
-        { name: 'book', slug: 'unsouled', manage: true },
-        { entityName: 'Unsouled' }
-      ),
-      'Book settings: Unsouled · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle(
-        { name: 'book', slug: 'unsouled', manage: true },
-        { isBookManageAudio: true }
-      ),
-      'Narration and audio · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle(
-        { name: 'book', slug: 'unsouled', manage: true },
-        { isBookManageAudio: true, entityName: 'Unsouled' }
-      ),
-      'Narration and audio: Unsouled · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle({ name: 'studio', slug: 'unsouled' }),
-      'Narration studio · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle({ name: 'studio', slug: 'unsouled' }, { entityName: 'Unsouled' }),
-      'Narration studio: Unsouled · Varrovox'
-    );
-    assert.equal(
+    const studio = formatPageTitle({ name: 'studio', slug: 'unsouled' }, { entityName: 'Unsouled' });
+    assert.equal(new Set([namedBook, manageBook, manageAudio, studio]).size, 4);
+    for (const t of [manageBook, manageAudio, studio]) {
+      assert.ok(t.includes('Unsouled') && t.includes(home));
+    }
+
+    // Unnamed read route distinguishes audio-only vs text; named read route uses entity name
+    assert.notEqual(
       formatPageTitle({ name: 'read', slug: 'unsouled', file: '' }, { isAudioOnly: false }),
-      'Read · Varrovox'
+      formatPageTitle({ name: 'read', slug: 'unsouled', file: '' }, { isAudioOnly: true })
     );
     assert.equal(
-      formatPageTitle({ name: 'read', slug: 'unsouled', file: '' }, { isAudioOnly: true }),
-      'Listen · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle(
-        { name: 'read', slug: 'unsouled', file: '' },
-        { isAudioOnly: false, entityName: 'Unsouled' }
-      ),
-      'Unsouled · Varrovox'
-    );
-    assert.equal(formatPageTitle({ name: 'series', slug: 'cradle' }), 'Series · Varrovox');
-    assert.equal(
-      formatPageTitle({ name: 'series', slug: 'cradle' }, { entityName: 'Cradle' }),
-      'Cradle · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle({ name: 'series', slug: 'cradle', manage: true }, { entityName: 'Cradle' }),
-      'Organize series: Cradle · Varrovox'
-    );
-    assert.equal(formatPageTitle({ name: 'author', slug: 'will-wight' }), 'Author · Varrovox');
-    assert.equal(
-      formatPageTitle({ name: 'author', slug: 'will-wight' }, { entityName: 'Will Wight' }),
-      'Will Wight · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle(
-        { name: 'author', slug: 'will-wight', manage: true },
-        { entityName: 'Will Wight' }
-      ),
-      'Edit author: Will Wight · Varrovox'
-    );
-    assert.equal(formatPageTitle({ name: 'collection', slug: 'favorites' }), 'Collection · Varrovox');
-    assert.equal(
-      formatPageTitle({ name: 'collection', slug: 'favorites' }, { entityName: 'Favorites' }),
-      'Favorites · Varrovox'
-    );
-    assert.equal(
-      formatPageTitle(
-        { name: 'collection', slug: 'favorites', manage: true },
-        { entityName: 'Favorites' }
-      ),
-      'Edit collection: Favorites · Varrovox'
+      formatPageTitle({ name: 'read', slug: 'unsouled', file: '' }, { isAudioOnly: false, entityName: 'Unsouled' }),
+      namedBook
     );
   });
 

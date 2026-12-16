@@ -14,7 +14,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 // ErrDRMProtected indicates a DRM-encrypted ebook that Varrovox refuses to index or decrypt.
@@ -106,51 +107,15 @@ func IsMOBIDRMProtected(path string) bool {
 	return binary.BigEndian.Uint16(rec0Head[12:14]) != 0
 }
 
-// CacheEbookCover caches a downscaled JPEG/WebP cover thumbnail from a Calibre sidecar cover,
-// EPUB zip cover href, or raw embedded cover bytes (MOBI/AZW3/FB2).
 func CacheEbookCover(cacheDir, rootPath, fingerprint, ebookPath, coverZipHref string, coverBytes []byte, sidecarDir string) string {
-	if library.IsEPUBExt(ebookPath) {
+	if fsutil.IsEPUBExt(ebookPath) {
 		return CacheEPUBCover(cacheDir, rootPath, fingerprint, ebookPath, coverZipHref, sidecarDir)
 	}
-	if cacheDir == "" || fingerprint == "" {
-		return ""
-	}
-	coversDir := filepath.Join(cacheDir, "covers")
-	sidecarFile := ""
-	if sidecarDir != "" {
-		for _, cand := range []string{"cover.jpg", "cover.jpeg", "cover.png", "cover.webp"} {
-			p := filepath.Join(sidecarDir, cand)
-			if ok, _ := IsPathInsideDir(rootPath, p); ok {
-				sidecarFile = p
-				break
-			}
-		}
-	}
-	shortFP := coverCacheShortKey(fingerprint, sidecarFile)
-	if tok := existingCachedCoverToken(coversDir, shortFP); tok != "" {
-		return tok
-	}
-
-	var imgBytes []byte
-	var rawExt string
-	if sidecarFile != "" {
-		if b, err := os.ReadFile(sidecarFile); err == nil && len(b) > 0 && len(b) <= 16<<20 {
-			imgBytes = b
-			rawExt = strings.ToLower(filepath.Ext(sidecarFile))
-		}
-	}
-	if len(imgBytes) == 0 && len(coverBytes) > 0 && len(coverBytes) <= 16<<20 {
-		imgBytes = coverBytes
-	}
-	if len(imgBytes) == 0 {
-		return ""
-	}
-	return writeCoverThumbnail(coversDir, shortFP, imgBytes, rawExt)
+	sidecarFile := findSidecarCoverFile(rootPath, sidecarDir)
+	return cacheCoverImage(cacheDir, rootPath, fingerprint, sidecarFile, func() []byte {
+		return coverBytes
+	})
 }
-
-// ---------------------------------------------------------------------------
-// Pure-Go MOBI / AZW3 / KF8 PalmDB + MOBI + EXTH header parser
-// ---------------------------------------------------------------------------
 
 func decodeMOBIString(b []byte, encoding uint32) string {
 	b = bytes.TrimRight(b, "\x00")
@@ -161,15 +126,11 @@ func decodeMOBIString(b []byte, encoding uint32) string {
 		var sb strings.Builder
 		sb.Grow(len(b))
 		for _, c := range b {
-			if c >= 0x80 && c <= 0x9F {
-				sb.WriteRune(cp1252Extra[c-0x80])
-			} else {
-				sb.WriteRune(rune(c))
-			}
+			sb.WriteRune(fsutil.DecodeCP1252Byte(c))
 		}
-		return cleanWhitespace(sb.String())
+		return textnorm.CleanWhitespace(sb.String())
 	}
-	return cleanWhitespace(string(b))
+	return textnorm.CleanWhitespace(string(b))
 }
 
 func readPalmRecord(f *os.File, fileSize int64, offsets []uint32, idx uint64, maxBytes int64) ([]byte, error) {
@@ -251,7 +212,7 @@ func ParseMOBIMetadata(path string) (*EPUBMeta, error) {
 		return nil, fmt.Errorf("%w (MOBI encryption type %d)", ErrDRMProtected, encryption)
 	}
 
-	dbName := cleanWhitespace(strings.ReplaceAll(string(bytes.TrimRight(hdr[0:32], "\x00")), "_", " "))
+	dbName := textnorm.CleanWhitespace(strings.ReplaceAll(string(bytes.TrimRight(hdr[0:32], "\x00")), "_", " "))
 	meta := &EPUBMeta{
 		Title:    dbName,
 		Language: "en",
@@ -316,7 +277,7 @@ func ParseMOBIMetadata(path string) (*EPUBMeta, error) {
 							authors = appendUnique(authors, s)
 						}
 					case 103: // Description
-						if s := stripHTMLToText(decodeMOBIString(payload, encoding)); s != "" && meta.Description == "" {
+						if s := textnorm.StripHTML(decodeMOBIString(payload, encoding)); s != "" && meta.Description == "" {
 							meta.Description = s
 						}
 					case 104: // ISBN
@@ -329,10 +290,8 @@ func ParseMOBIMetadata(path string) (*EPUBMeta, error) {
 						}
 					case 106: // Publishing date
 						if meta.Year == 0 {
-							if m := year4Re.FindStringSubmatch(decodeMOBIString(payload, encoding)); len(m) == 2 {
-								if y, err := strconv.Atoi(m[1]); err == nil && y >= 1000 && y <= 2100 {
-									meta.Year = y
-								}
+							if y := textnorm.ExtractYear4(decodeMOBIString(payload, encoding)); y >= 1000 && y <= 2100 {
+								meta.Year = y
 							}
 						}
 					case 113: // ASIN
@@ -371,9 +330,9 @@ func ParseMOBIMetadata(path string) (*EPUBMeta, error) {
 		if len(authors) > 0 {
 			meta.Author = strings.Join(authors, ", ")
 		}
-		meta.Genre = pickCleanGenre(subjects)
+		meta.Genre = textnorm.PickCleanGenre(subjects)
 		meta.Identifiers = identifiers
-		meta.ISBN = extractISBN(identifiers)
+		meta.ISBN = textnorm.ExtractISBN(identifiers)
 
 		if hasFirstImg && (hasCoverOff || hasThumbOff) {
 			imgOff := thumbOffset
@@ -390,34 +349,30 @@ func ParseMOBIMetadata(path string) (*EPUBMeta, error) {
 	}
 
 	if strings.TrimSpace(meta.Title) == "" {
-		meta.Title = cleanWhitespace(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+		meta.Title = textnorm.CleanWhitespace(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
 	}
 	return meta, nil
 }
-
-// ---------------------------------------------------------------------------
-// Pure-Go FictionBook 2 (.fb2) metadata + cover parser
-// ---------------------------------------------------------------------------
 
 func fb2CharsetReader(charset string, input io.Reader) (io.Reader, error) {
 	low := strings.ToLower(strings.TrimSpace(charset))
 	switch low {
 	case "windows-1251", "cp1251", "win-1251":
-		return &singleByteUTF8Reader{src: input, mapByte: func(b byte) rune {
+		return fsutil.NewSingleByteUTF8Reader(input, func(b byte) rune {
 			if b < 0x80 {
 				return rune(b)
 			}
 			return cp1251High[b-0x80]
-		}}, nil
+		}), nil
 	case "koi8-r", "koi8r":
-		return &singleByteUTF8Reader{src: input, mapByte: func(b byte) rune {
+		return fsutil.NewSingleByteUTF8Reader(input, func(b byte) rune {
 			if b < 0x80 {
 				return rune(b)
 			}
 			return koi8rHigh[b-0x80]
-		}}, nil
+		}), nil
 	default:
-		return xmlCharsetReader(charset, input)
+		return fsutil.XMLCharsetReader(charset, input)
 	}
 }
 
@@ -434,7 +389,7 @@ func ParseFB2Metadata(path string) (*EPUBMeta, error) {
 		return nil, err
 	}
 
-	dec := newLenientXMLDecoder(raw)
+	dec := fsutil.NewLenientXMLDecoder(raw)
 	dec.CharsetReader = fb2CharsetReader
 
 	meta := &EPUBMeta{Language: "en"}
@@ -539,7 +494,7 @@ func ParseFB2Metadata(path string) (*EPUBMeta, error) {
 					for _, a := range t.Attr {
 						switch strings.ToLower(a.Name.Local) {
 						case "name":
-							meta.Series = cleanWhitespace(a.Value)
+							meta.Series = textnorm.CleanWhitespace(a.Value)
 						case "number":
 							if v, err := strconv.ParseFloat(strings.TrimSpace(a.Value), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
 								meta.SeriesIndex = v
@@ -551,10 +506,8 @@ func ParseFB2Metadata(path string) (*EPUBMeta, error) {
 				if meta.Year == 0 {
 					for _, a := range t.Attr {
 						if strings.EqualFold(a.Name.Local, "value") {
-							if m := year4Re.FindStringSubmatch(a.Value); len(m) == 2 {
-								if y, err := strconv.Atoi(m[1]); err == nil && y >= 1000 && y <= 2100 {
-									meta.Year = y
-								}
+							if y := textnorm.ExtractYear4(a.Value); y >= 1000 && y <= 2100 {
+								meta.Year = y
 							}
 						}
 					}
@@ -568,7 +521,7 @@ func ParseFB2Metadata(path string) (*EPUBMeta, error) {
 
 		case xml.CharData:
 			if inAnnotation {
-				if val := cleanWhitespace(string(t)); val != "" {
+				if val := textnorm.CleanWhitespace(string(t)); val != "" {
 					descParts = append(descParts, val)
 				}
 				continue
@@ -580,7 +533,7 @@ func ParseFB2Metadata(path string) (*EPUBMeta, error) {
 		case xml.EndElement:
 			name := strings.ToLower(t.Name.Local)
 			if curTag == name {
-				val := cleanWhitespace(textBuf.String())
+				val := textnorm.CleanWhitespace(textBuf.String())
 				textBuf.Reset()
 				if val != "" {
 					if inPublishInfo && name == "isbn" {
@@ -609,10 +562,8 @@ func ParseFB2Metadata(path string) (*EPUBMeta, error) {
 								meta.Language = val
 							case "date":
 								if meta.Year == 0 {
-									if m := year4Re.FindStringSubmatch(val); len(m) == 2 {
-										if y, err := strconv.Atoi(m[1]); err == nil && y >= 1000 && y <= 2100 {
-											meta.Year = y
-										}
+									if y := textnorm.ExtractYear4(val); y >= 1000 && y <= 2100 {
+										meta.Year = y
 									}
 								}
 							}
@@ -656,13 +607,13 @@ done:
 		meta.Author = strings.Join(authors, ", ")
 	}
 	if len(descParts) > 0 {
-		meta.Description = cleanWhitespace(strings.Join(descParts, " "))
+		meta.Description = textnorm.CleanWhitespace(strings.Join(descParts, " "))
 	}
-	meta.Genre = pickCleanGenre(subjects)
+	meta.Genre = textnorm.PickCleanGenre(subjects)
 	meta.Identifiers = identifiers
-	meta.ISBN = extractISBN(identifiers)
+	meta.ISBN = textnorm.ExtractISBN(identifiers)
 	if strings.TrimSpace(meta.Title) == "" {
-		meta.Title = cleanWhitespace(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+		meta.Title = textnorm.CleanWhitespace(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
 	}
 	return meta, nil
 }

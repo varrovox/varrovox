@@ -3,9 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,8 +13,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/scanner"
 )
 
@@ -23,7 +24,6 @@ func isValidLibraryKind(kind string) bool {
 	return kind == "ebooks" || kind == "audiobooks" || kind == "mixed"
 }
 
-// isConfinedToMediaRoot checks whether targetPath resides at or inside cfg.MediaRoot (when configured).
 func (s *Server) isConfinedToMediaRoot(targetPath string) (string, error) {
 	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
@@ -42,33 +42,11 @@ func (s *Server) isConfinedToMediaRoot(targetPath string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("media root unavailable")
 		}
-		rel, err := filepath.Rel(rootRes, resolved)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		if !fsutil.PathAtOrInsideDir(rootRes, resolved) {
 			return "", fmt.Errorf("path must stay inside VARROVOX_MEDIA_ROOT (%s)", s.Cfg.MediaRoot)
 		}
 	}
 	return resolved, nil
-}
-
-func pathsOverlap(a, b string) bool {
-	ra, err1 := filepath.EvalSymlinks(a)
-	if err1 != nil {
-		ra = filepath.Clean(a)
-	}
-	rb, err2 := filepath.EvalSymlinks(b)
-	if err2 != nil {
-		rb = filepath.Clean(b)
-	}
-	if ra == rb {
-		return true
-	}
-	if rel, err := filepath.Rel(ra, rb); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-		return true
-	}
-	if rel, err := filepath.Rel(rb, ra); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-		return true
-	}
-	return false
 }
 
 func (s *Server) handleListLibraries(w http.ResponseWriter, r *http.Request) {
@@ -167,13 +145,13 @@ func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	if roots, err := s.DB.ListLibraryRoots(); err == nil {
 		for _, r := range roots {
-			if pathsOverlap(r.Path, cleanPath) {
+			if fsutil.PathsOverlap(r.Path, cleanPath) {
 				writeErr(w, http.StatusConflict, fmt.Errorf("path %s overlaps with existing library root %q (%s)", cleanPath, r.Name, r.Path))
 				return
 			}
 		}
 	}
-	writable := scanner.ProbeWritable(cleanPath)
+	writable := fsutil.ProbeDirWritable(cleanPath)
 	if req.PublishTarget {
 		if kind == "ebooks" {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("ebook-only library roots cannot be an M4B publish target"))
@@ -205,12 +183,18 @@ func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if row.PublishTarget {
-		_ = s.DB.ClearOtherPublishTargets(row.ID)
+		if err := s.DB.ClearOtherPublishTargets(row.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
 	}
 	if (req.ScanNow == nil || *req.ScanNow) && s.Scanner != nil {
-		go func(id string) {
-			_, _ = s.Scanner.ScanRoot(context.Background(), id)
-		}(row.ID)
+		rootID := row.ID
+		s.goBackground(func(ctx context.Context) {
+			if _, err := s.Scanner.ScanRoot(ctx, rootID); err != nil && ctx.Err() == nil {
+				log.Printf("[libraries] background scan of root %s failed: %v", rootID, err)
+			}
+		})
 	}
 	if s.Hub != nil {
 		s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
@@ -260,7 +244,7 @@ func (s *Server) handleUpdateLibrary(w http.ResponseWriter, r *http.Request) {
 	if req.ExcludeGlobs != nil {
 		cur.ExcludeGlobs = *req.ExcludeGlobs
 	}
-	cur.Writable = scanner.ProbeWritable(cur.Path)
+	cur.Writable = fsutil.ProbeDirWritable(cur.Path)
 	if req.PublishTarget != nil {
 		if *req.PublishTarget {
 			if !cur.Enabled {
@@ -286,7 +270,10 @@ func (s *Server) handleUpdateLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cur.PublishTarget {
-		_ = s.DB.ClearOtherPublishTargets(cur.ID)
+		if err := s.DB.ClearOtherPublishTargets(cur.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
 	}
 	if s.Hub != nil {
 		s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
@@ -364,12 +351,18 @@ func (s *Server) reconcileSurvivingExternalBook(slug string) {
 		row.TotalDurationMS = 0
 		row.ChaptersMeta = nil
 	}
-	_ = s.DB.UpsertBook(*row)
+	if err := s.DB.UpsertBook(*row); err != nil {
+		log.Printf("[libraries] reconcile upsert %s: %v", slug, err)
+	}
 	if !hasAudioSrc && !hasManagedAudioDir {
-		s.Lib.ClearExternalAlignmentOnDisk(slug)
+		if err := s.Lib.ClearExternalAlignmentOnDisk(slug); err != nil {
+			log.Printf("[libraries] clear external alignment on %s: %v", slug, err)
+		}
 	} else if dir, dErr := s.Lib.BookDir(slug); dErr == nil {
 		if _, stErr := os.Stat(filepath.Join(dir, "book.toml")); stErr == nil {
-			_, _ = s.Lib.SyncBook(slug)
+			if _, sErr := s.Lib.SyncBook(slug); sErr != nil {
+				log.Printf("[libraries] reconcile sync %s: %v", slug, sErr)
+			}
 		}
 	}
 }
@@ -386,7 +379,7 @@ func (s *Server) handleScanLibraries(w http.ResponseWriter, r *http.Request) {
 		RootID string `json:"root_id"`
 		Sync   bool   `json:"sync"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -404,13 +397,16 @@ func (s *Server) handleScanLibraries(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "results": res})
 		return
 	}
-	go func(rootID string) {
+	rootID := req.RootID
+	s.goBackground(func(ctx context.Context) {
 		if rootID != "" {
-			_, _ = s.Scanner.ScanRoot(context.Background(), rootID)
+			if _, err := s.Scanner.ScanRoot(ctx, rootID); err != nil && ctx.Err() == nil {
+				log.Printf("[libraries] background scan of root %s failed: %v", rootID, err)
+			}
 		} else {
-			s.Scanner.ScanAll(context.Background())
+			s.Scanner.ScanAll(ctx)
 		}
-	}(req.RootID)
+	})
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "status": "scanning"})
 }
 
@@ -466,7 +462,7 @@ func (s *Server) handleBrowseLibraryDirs(w http.ResponseWriter, r *http.Request)
 		"path":       cleanPath,
 		"parent":     parent,
 		"media_root": s.Cfg.MediaRoot,
-		"writable":   scanner.ProbeWritable(cleanPath),
+		"writable":   fsutil.ProbeDirWritable(cleanPath),
 		"dirs":       dirs,
 	})
 }
@@ -502,7 +498,7 @@ func (s *Server) handlePruneMissingBooks(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Slugs []string `json:"slugs"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -532,7 +528,7 @@ func (s *Server) handlePruneMissingBooks(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		seenSlug[slug] = true
-		if err := library.ValidateSlug(slug); err != nil {
+		if err := fsutil.ValidateSlug(slug); err != nil {
 			skipped++
 			continue
 		}
@@ -575,7 +571,7 @@ func (s *Server) handleHideBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -593,7 +589,7 @@ func (s *Server) handleUnhideBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -606,11 +602,12 @@ func (s *Server) handleUnhideBook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResetExternalBookState(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
+	user, ok := s.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -632,6 +629,7 @@ func (s *Server) handleResetExternalBookState(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.prepareBookDetailForUser(user, detail)
 	s.Hub.Publish("library_updated", map[string]string{"slug": slug})
 	writeJSON(w, http.StatusOK, detail)
 }
@@ -640,7 +638,7 @@ func (s *Server) handleResetExternalBookState(w http.ResponseWriter, r *http.Req
 // without copying original.epub, coalescing duplicate concurrent requests cleanly.
 func (s *Server) handlePrepareBook(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -649,7 +647,6 @@ func (s *Server) handlePrepareBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Serialize prepare checks + coalescing per server
 	s.importMu.Lock()
 	defer s.importMu.Unlock()
 
@@ -684,7 +681,7 @@ func (s *Server) handlePrepareBook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Only admins get priority preemption; non-admin prepares run normally so they cannot starve admin renders/hotfixes.
-	job, err := s.Jobs.EnqueueWithPriority(slug, "extract", map[string]any{
+	job, err := s.Jobs.EnqueueWithPriority(slug, model.JobKindExtract, map[string]any{
 		"epub":         epubPath,
 		"slug":         slug,
 		"force":        false,
@@ -769,7 +766,7 @@ func (s *Server) handleListMatchSuggestions(w http.ResponseWriter, r *http.Reque
 	}
 	slug := strings.TrimSpace(r.URL.Query().Get("slug"))
 	if slug != "" {
-		if err := library.ValidateSlug(slug); err != nil {
+		if err := fsutil.ValidateSlug(slug); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -811,24 +808,10 @@ func (s *Server) handleAcceptAllMatchSuggestions(w http.ResponseWriter, r *http.
 			skipped++
 			continue
 		}
-		if s.hasActiveWorkOnSlug(m.EPUBSlug) != "" || s.hasActiveWorkOnSlug(m.AudioSlug) != "" || s.hasLocalSourceAudio(m.EPUBSlug) {
+		if _, _, err := s.mergeExternalAudioBookLocked(m.EPUBSlug, m.AudioSlug, m.ID, m.Score, m.Reason); err != nil {
 			skipped++
 			continue
 		}
-		auBook, _ := s.DB.GetBook(m.AudioSlug)
-		auNarrator := ""
-		if auBook != nil {
-			auNarrator = auBook.Narrator
-		}
-		if s.Jobs != nil {
-			s.Jobs.CancelRepublishTimer(m.EPUBSlug)
-		}
-		if err := s.DB.MergeExternalAudioIntoEPUB(m.EPUBSlug, m.AudioSlug, true, m.ID, m.Score, m.Reason); err != nil {
-			skipped++
-			continue
-		}
-		s.Lib.AttachExternalAudioOnDisk(m.EPUBSlug, auNarrator)
-		s.cleanupMergedAudioSidecar(m.AudioSlug)
 		merged++
 	}
 
@@ -857,6 +840,63 @@ func (s *Server) hasLocalSourceAudio(slug string) bool {
 	return err == nil && st.IsDir()
 }
 
+func (s *Server) mergeExternalAudioBookLocked(epubSlug, audioSlug, matchID string, score float64, reason string) (string, int, error) {
+	if kind := s.hasActiveWorkOnSlug(epubSlug); kind != "" {
+		return "", http.StatusConflict, fmt.Errorf("wait for active %s job on %s to finish first", kind, epubSlug)
+	}
+	if kind := s.hasActiveWorkOnSlug(audioSlug); kind != "" {
+		return "", http.StatusConflict, fmt.Errorf("wait for active %s job on %s to finish first", kind, audioSlug)
+	}
+	if s.hasLocalSourceAudio(epubSlug) {
+		return "", http.StatusConflict, fmt.Errorf("book %q already has uploaded audiobook files; revert to AI voice first", epubSlug)
+	}
+	auBook, _ := s.DB.GetBook(audioSlug)
+	auNarrator := ""
+	if auBook != nil {
+		auNarrator = auBook.Narrator
+	}
+	if s.Jobs != nil {
+		s.Jobs.CancelRepublishTimer(epubSlug)
+	}
+	if err := s.DB.MergeExternalAudioIntoEPUB(epubSlug, audioSlug, true, matchID, score, reason); err != nil {
+		return "", http.StatusConflict, err
+	}
+	if err := s.Lib.AttachExternalAudioOnDisk(epubSlug, auNarrator); err != nil {
+		log.Printf("[libraries] attach external audio on disk for %s: %v", epubSlug, err)
+	}
+	s.cleanupMergedAudioSidecar(audioSlug)
+	return auNarrator, http.StatusOK, nil
+}
+
+func (s *Server) respondLinkedBookLocked(w http.ResponseWriter, user auth.User, epubSlug, audioSlug, narrator string, wantSync bool) {
+	var alignJob *db.JobRow
+	var syncErrMsg string
+	if wantSync {
+		j, _, syncErr := s.enqueueAlignLocked(epubSlug, alignRequest{Narrator: narrator})
+		if syncErr != nil {
+			syncErrMsg = syncErr.Error()
+		} else {
+			alignJob = j
+		}
+	}
+	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
+	detail, _ := s.Lib.GetBookDetail(epubSlug)
+	s.prepareBookDetailForUser(user, detail)
+	resp := map[string]any{
+		"ok":         true,
+		"epub_slug":  epubSlug,
+		"audio_slug": audioSlug,
+		"book":       detail,
+	}
+	if alignJob != nil {
+		resp["job"] = alignJob
+	}
+	if syncErrMsg != "" {
+		resp["sync_error"] = syncErrMsg
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleAcceptMatchSuggestion(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.requireAdmin(w, r)
 	if !ok {
@@ -870,11 +910,9 @@ func (s *Server) handleAcceptMatchSuggestion(w http.ResponseWriter, r *http.Requ
 	var req struct {
 		Sync bool `json:"sync"`
 	}
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
-			return
-		}
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
 	s.importMu.Lock()
 	defer s.importMu.Unlock()
@@ -892,60 +930,12 @@ func (s *Server) handleAcceptMatchSuggestion(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusConflict, fmt.Errorf("match suggestion is already %s", m.Status))
 		return
 	}
-	if kind := s.hasActiveWorkOnSlug(m.EPUBSlug); kind != "" {
-		writeErr(w, http.StatusConflict, fmt.Errorf("wait for active %s job on %s to finish first", kind, m.EPUBSlug))
+	auNarrator, status, err := s.mergeExternalAudioBookLocked(m.EPUBSlug, m.AudioSlug, m.ID, m.Score, m.Reason)
+	if err != nil {
+		writeErr(w, status, err)
 		return
 	}
-	if kind := s.hasActiveWorkOnSlug(m.AudioSlug); kind != "" {
-		writeErr(w, http.StatusConflict, fmt.Errorf("wait for active %s job on %s to finish first", kind, m.AudioSlug))
-		return
-	}
-	if s.hasLocalSourceAudio(m.EPUBSlug) {
-		writeErr(w, http.StatusConflict, fmt.Errorf("book %q already has uploaded audiobook files; revert to AI voice first", m.EPUBSlug))
-		return
-	}
-	auBook, _ := s.DB.GetBook(m.AudioSlug)
-	auNarrator := ""
-	if auBook != nil {
-		auNarrator = auBook.Narrator
-	}
-	if s.Jobs != nil {
-		s.Jobs.CancelRepublishTimer(m.EPUBSlug)
-	}
-	if err := s.DB.MergeExternalAudioIntoEPUB(m.EPUBSlug, m.AudioSlug, true, m.ID, m.Score, m.Reason); err != nil {
-		writeErr(w, http.StatusConflict, err)
-		return
-	}
-	s.Lib.AttachExternalAudioOnDisk(m.EPUBSlug, auNarrator)
-	s.cleanupMergedAudioSidecar(m.AudioSlug)
-	var alignJob *db.JobRow
-	var syncErrMsg string
-	if req.Sync {
-		j, _, syncErr := s.enqueueAlignLocked(m.EPUBSlug, alignRequest{Narrator: auNarrator})
-		if syncErr != nil {
-			syncErrMsg = syncErr.Error()
-		} else {
-			alignJob = j
-		}
-	}
-	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
-	detail, _ := s.Lib.GetBookDetail(m.EPUBSlug)
-	if detail != nil {
-		detail.Progress, _ = s.DB.GetProgress(user.ID, m.EPUBSlug)
-	}
-	resp := map[string]any{
-		"ok":         true,
-		"epub_slug":  m.EPUBSlug,
-		"audio_slug": m.AudioSlug,
-		"book":       detail,
-	}
-	if alignJob != nil {
-		resp["job"] = alignJob
-	}
-	if syncErrMsg != "" {
-		resp["sync_error"] = syncErrMsg
-	}
-	writeJSON(w, http.StatusOK, resp)
+	s.respondLinkedBookLocked(w, user, m.EPUBSlug, m.AudioSlug, auNarrator, req.Sync)
 }
 
 func (s *Server) handleDismissMatchSuggestion(w http.ResponseWriter, r *http.Request) {
@@ -984,7 +974,7 @@ func (s *Server) handleLinkBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -1009,11 +999,11 @@ func (s *Server) handleLinkBook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide audio_slug or epub_slug"))
 		return
 	}
-	if err := library.ValidateSlug(epubSlug); err != nil {
+	if err := fsutil.ValidateSlug(epubSlug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := library.ValidateSlug(audioSlug); err != nil {
+	if err := fsutil.ValidateSlug(audioSlug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -1021,60 +1011,12 @@ func (s *Server) handleLinkBook(w http.ResponseWriter, r *http.Request) {
 	s.importMu.Lock()
 	defer s.importMu.Unlock()
 
-	if kind := s.hasActiveWorkOnSlug(epubSlug); kind != "" {
-		writeErr(w, http.StatusConflict, fmt.Errorf("wait for active %s job on %s to finish first", kind, epubSlug))
+	auNarrator, status, err := s.mergeExternalAudioBookLocked(epubSlug, audioSlug, "", 1.0, "Manually linked by admin")
+	if err != nil {
+		writeErr(w, status, err)
 		return
 	}
-	if kind := s.hasActiveWorkOnSlug(audioSlug); kind != "" {
-		writeErr(w, http.StatusConflict, fmt.Errorf("wait for active %s job on %s to finish first", kind, audioSlug))
-		return
-	}
-	if s.hasLocalSourceAudio(epubSlug) {
-		writeErr(w, http.StatusConflict, fmt.Errorf("book %q already has uploaded audiobook files; revert to AI voice first", epubSlug))
-		return
-	}
-	auBook, _ := s.DB.GetBook(audioSlug)
-	auNarrator := ""
-	if auBook != nil {
-		auNarrator = auBook.Narrator
-	}
-	if s.Jobs != nil {
-		s.Jobs.CancelRepublishTimer(epubSlug)
-	}
-	if err := s.DB.MergeExternalAudioIntoEPUB(epubSlug, audioSlug, true, "", 1.0, "Manually linked by admin"); err != nil {
-		writeErr(w, http.StatusConflict, err)
-		return
-	}
-	s.Lib.AttachExternalAudioOnDisk(epubSlug, auNarrator)
-	s.cleanupMergedAudioSidecar(audioSlug)
-	var alignJob *db.JobRow
-	var syncErrMsg string
-	if req.Sync {
-		j, _, syncErr := s.enqueueAlignLocked(epubSlug, alignRequest{Narrator: auNarrator})
-		if syncErr != nil {
-			syncErrMsg = syncErr.Error()
-		} else {
-			alignJob = j
-		}
-	}
-	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
-	detail, _ := s.Lib.GetBookDetail(epubSlug)
-	if detail != nil {
-		detail.Progress, _ = s.DB.GetProgress(user.ID, epubSlug)
-	}
-	resp := map[string]any{
-		"ok":         true,
-		"epub_slug":  epubSlug,
-		"audio_slug": audioSlug,
-		"book":       detail,
-	}
-	if alignJob != nil {
-		resp["job"] = alignJob
-	}
-	if syncErrMsg != "" {
-		resp["sync_error"] = syncErrMsg
-	}
-	writeJSON(w, http.StatusOK, resp)
+	s.respondLinkedBookLocked(w, user, epubSlug, audioSlug, auNarrator, req.Sync)
 }
 
 func (s *Server) handleUnlinkBook(w http.ResponseWriter, r *http.Request) {
@@ -1083,7 +1025,7 @@ func (s *Server) handleUnlinkBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -1150,12 +1092,12 @@ func (s *Server) handleUnlinkBook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
-	s.Lib.ClearExternalAlignmentOnDisk(slug)
+	if err := s.Lib.ClearExternalAlignmentOnDisk(slug); err != nil {
+		log.Printf("[libraries] clear external alignment on %s: %v", slug, err)
+	}
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	detail, _ := s.Lib.GetBookDetail(slug)
-	if detail != nil {
-		detail.Progress, _ = s.DB.GetProgress(user.ID, slug)
-	}
+	s.prepareBookDetailForUser(user, detail)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"epub_slug":  slug,

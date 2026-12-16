@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 const (
@@ -30,9 +32,8 @@ var (
 	gutenbergYearsRe      = regexp.MustCompile(`,?\s*(?:active\s+|ca\.\s+|fl\.\s+|b\.\s+|d\.\s+)?\d{1,4}\??\s*(?:B\.?C\.?E?\.?|C\.?E\.?|A\.?D\.?)?\s*-\s*(?:\d{1,4}\??\s*(?:B\.?C\.?E?\.?|C\.?E\.?|A\.?D\.?)?)?`)
 	gutenbergSingleYr     = regexp.MustCompile(`,?\s*(?:b\.|d\.|fl\.|ca\.)\s*\d{3,4}\??`)
 	gutenbergRoleRe       = regexp.MustCompile(`\s*\[[^\]]+\]`)
-	gutenbergTitleRe      = regexp.MustCompile(`(?i),?\s*\b(?:graf|gräfin|baron|baroness|comte|comtesse|viscount|marquis|marquess|duchess|duke|earl|lord|lady|sir|saint|st\.|emperor of rome|king of [a-z\s]+|queen of [a-z\s]+|prince of [a-z\s]+)\b\.?`)
-	gutenbergAutoNoteRe   = regexp.MustCompile(`(?i)\s*\(This is an automatically generated summary\.?\)\s*$`)
-	wsCollapseRe          = regexp.MustCompile(`\s+`)
+	gutenbergTitleRe    = regexp.MustCompile(`(?i),?\s*\b(?:graf|gräfin|baron|baroness|comte|comtesse|viscount|marquis|marquess|duchess|duke|earl|lord|lady|sir|saint|st\.|emperor of rome|king of [a-z\s]+|queen of [a-z\s]+|prince of [a-z\s]+)\b\.?`)
+	gutenbergAutoNoteRe = regexp.MustCompile(`(?i)\s*\(This is an automatically generated summary\.?\)\s*$`)
 )
 
 // ParseGutenbergCatalogCSV parses Project Gutenberg's official pg_catalog.csv stream
@@ -107,8 +108,8 @@ func ParseGutenbergCatalogCSV(r io.Reader) ([]db.GutenbergEntry, error) {
 			Issued:      issued,
 			Subjects:    subjects,
 			Bookshelves: shelves,
-			NormKey:     db.NormalizeBookMatchKey(title, author),
-			BaseNormKey: db.NormalizeBaseBookMatchKey(title, author),
+			NormKey:     textnorm.NormalizeBookMatchKey(title, author),
+			BaseNormKey: textnorm.NormalizeBaseBookMatchKey(title, author),
 		})
 	}
 	return entries, nil
@@ -141,7 +142,7 @@ func cleanGutenbergTitle(raw string) string {
 	joined = strings.ReplaceAll(joined, ";: ", "; ")
 	joined = strings.ReplaceAll(joined, ":: ", ": ")
 	joined = strings.ReplaceAll(joined, ".: ", ". ")
-	return strings.TrimSpace(wsCollapseRe.ReplaceAllString(joined, " "))
+	return textnorm.CleanWhitespace(joined)
 }
 
 func cleanGutenbergAuthors(raw string) string {
@@ -206,7 +207,7 @@ func formatSingleGutenbergAuthor(raw string) string {
 			s = last
 		}
 	}
-	return strings.TrimSpace(wsCollapseRe.ReplaceAllString(s, " "))
+	return textnorm.CleanWhitespace(s)
 }
 
 func cleanGutenbergLanguage(raw string) string {
@@ -238,7 +239,6 @@ func cleanGutenbergList(raw string) string {
 type capReader struct {
 	r         io.Reader
 	remaining int64
-	exceeded  bool
 }
 
 func (c *capReader) Read(p []byte) (int, error) {
@@ -246,7 +246,6 @@ func (c *capReader) Read(p []byte) (int, error) {
 		var probe [1]byte
 		n, err := c.r.Read(probe[:])
 		if n > 0 {
-			c.exceeded = true
 			return 0, fmt.Errorf("catalog exceeds maximum size limit (%d bytes)", maxCatalogUncompressedBytes)
 		}
 		if err != nil {
@@ -436,7 +435,6 @@ func (s *Service) tryDownloadEPUB(ctx context.Context, u string, gutenbergID int
 		return "", &epubDownloadErr{err: fmt.Errorf("downloaded file too small to be a valid EPUB"), retryable: true}
 	}
 
-	// Verify ZIP local file header magic ("PK\x03\x04")
 	check, err := os.Open(dstPath)
 	if err != nil {
 		_ = os.Remove(dstPath)
@@ -484,7 +482,7 @@ func cleanGutenbergSummary(raw string) string {
 	s = strings.TrimSpace(s)
 	s = gutenbergAutoNoteRe.ReplaceAllString(s, "")
 	s = strings.TrimSpace(s)
-	return db.TruncateRunes(s, 4000)
+	return textnorm.TruncateRunes(s, 4000)
 }
 
 func (s *Service) summariesCacheDir() string {
@@ -502,12 +500,9 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 		return "", nil
 	}
 
-	s.cacheMu.RLock()
-	if ce, ok := s.gtSummaryCache[gutenbergID]; ok && time.Now().Before(ce.expiresAt) {
-		s.cacheMu.RUnlock()
-		return ce.summary, nil
+	if summary, ok := s.gtSummaryCache.get(gutenbergID); ok {
+		return summary, nil
 	}
-	s.cacheMu.RUnlock()
 
 	dir := s.summariesCacheDir()
 	txtPath := filepath.Join(dir, fmt.Sprintf("gt-%d.txt", gutenbergID))
@@ -515,11 +510,11 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 
 	if raw, err := os.ReadFile(txtPath); err == nil && len(raw) > 0 {
 		summary := strings.TrimSpace(string(raw))
-		s.putGTSummaryCache(gutenbergID, summary)
+		s.gtSummaryCache.put(gutenbergID, summary)
 		return summary, nil
 	}
 	if st, err := os.Stat(missPath); err == nil && time.Since(st.ModTime()) < missingCoverTTL {
-		s.putGTSummaryCache(gutenbergID, "")
+		s.gtSummaryCache.put(gutenbergID, "")
 		return "", nil
 	}
 
@@ -543,7 +538,7 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 	if resp.StatusCode == http.StatusNotFound {
 		_ = os.MkdirAll(dir, 0o755)
 		_ = os.WriteFile(missPath, []byte("404"), 0o644)
-		s.putGTSummaryCache(gutenbergID, "")
+		s.gtSummaryCache.put(gutenbergID, "")
 		return "", nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -558,47 +553,13 @@ func (s *Service) FetchGutenbergSummary(ctx context.Context, gutenbergID int) (s
 	_ = os.MkdirAll(dir, 0o755)
 	if summary == "" {
 		_ = os.WriteFile(missPath, []byte("empty"), 0o644)
-		s.putGTSummaryCache(gutenbergID, "")
+		s.gtSummaryCache.put(gutenbergID, "")
 		return "", nil
 	}
 
-	if tmpFile, err := os.CreateTemp(dir, fmt.Sprintf("gt-%d.tmp-*", gutenbergID)); err == nil {
-		tmpPath := tmpFile.Name()
-		_, wErr := tmpFile.WriteString(summary)
-		cErr := tmpFile.Close()
-		if wErr == nil && cErr == nil {
-			if os.Rename(tmpPath, txtPath) != nil {
-				_ = os.Remove(tmpPath)
-			} else {
-				_ = os.Remove(missPath)
-			}
-		} else {
-			_ = os.Remove(tmpPath)
-		}
+	if fsutil.AtomicWriteFile(txtPath, []byte(summary)) == nil {
+		_ = os.Remove(missPath)
 	}
-	s.putGTSummaryCache(gutenbergID, summary)
+	s.gtSummaryCache.put(gutenbergID, summary)
 	return summary, nil
-}
-
-func (s *Service) putGTSummaryCache(gutenbergID int, summary string) {
-	s.cacheMu.Lock()
-	if s.gtSummaryCache == nil {
-		s.gtSummaryCache = map[int]gtSummaryCacheEntry{}
-	}
-	if len(s.gtSummaryCache) >= maxWorkCacheSize {
-		now := time.Now()
-		for k, v := range s.gtSummaryCache {
-			if now.After(v.expiresAt) {
-				delete(s.gtSummaryCache, k)
-			}
-		}
-		if len(s.gtSummaryCache) >= maxWorkCacheSize {
-			s.gtSummaryCache = map[int]gtSummaryCacheEntry{}
-		}
-	}
-	s.gtSummaryCache[gutenbergID] = gtSummaryCacheEntry{
-		summary:   summary,
-		expiresAt: time.Now().Add(workCacheTTL),
-	}
-	s.cacheMu.Unlock()
 }

@@ -9,11 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
-
-// --- Audio & Pronunciation Studio ---
 
 func (a *App) cmdAudio(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -88,13 +85,7 @@ func (a *App) cmdAudioVoices(ctx context.Context, args []string) error {
 		return err
 	}
 	var meta struct {
-		Voices []struct {
-			ID     string `json:"id"`
-			Name   string `json:"name"`
-			Label  string `json:"label"`
-			Lang   string `json:"lang"`
-			Gender string `json:"gender"`
-		} `json:"voices"`
+		Voices []model.VoiceOption `json:"voices"`
 	}
 	if err := c.DoJSON(ctx, http.MethodGet, "/api/meta", nil, &meta); err != nil {
 		return err
@@ -134,7 +125,10 @@ func (a *App) cmdAudioScan(ctx context.Context, args []string) error {
 		return err
 	}
 	if run || wait {
-		var job db.JobRow
+		if a.Global.DryRun {
+			return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(slug)+"/scan", nil)
+		}
+		var job model.JobRow
 		if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(slug)+"/scan", nil, &job); err != nil {
 			return err
 		}
@@ -181,11 +175,14 @@ func (a *App) cmdAudioPrep(ctx context.Context, args []string) error {
 	if len(pos) != 1 {
 		return &CLIError{Code: ExitUsage, Message: "usage: vv audio prep <slug> [--wait]"}
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/prep", nil)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
 	}
-	var job db.JobRow
+	var job model.JobRow
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/prep", nil, &job); err != nil {
 		return err
 	}
@@ -205,7 +202,7 @@ func (a *App) cmdAudioProposals(ctx context.Context, args []string) error {
 		return err
 	}
 	var res struct {
-		Proposals []db.ProposalRow `json:"proposals"`
+		Proposals []model.ProposalRow `json:"proposals"`
 	}
 	if err := c.DoJSON(ctx, http.MethodGet, "/api/books/"+url.PathEscape(args[0])+"/proposals", nil, &res); err != nil {
 		return err
@@ -242,12 +239,15 @@ func (a *App) cmdAudioApplyProposal(ctx context.Context, args []string) error {
 	if reject {
 		action = "reject"
 	}
+	p := fmt.Sprintf("/api/books/%s/proposals/%s/apply", url.PathEscape(pos[0]), url.PathEscape(pos[1]))
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, p, map[string]string{"action": action})
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
 	}
 	var res map[string]any
-	p := fmt.Sprintf("/api/books/%s/proposals/%s/apply", url.PathEscape(pos[0]), url.PathEscape(pos[1]))
 	if err := c.DoJSON(ctx, http.MethodPost, p, map[string]string{"action": action}, &res); err != nil {
 		return err
 	}
@@ -287,11 +287,14 @@ func (a *App) cmdAudioRender(ctx context.Context, args []string) error {
 	if len(only) > 0 {
 		req["only"] = only
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/render", req)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
 	}
-	var job db.JobRow
+	var job model.JobRow
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/render", req, &job); err != nil {
 		return err
 	}
@@ -332,12 +335,12 @@ func (a *App) cmdAudioAlign(ctx context.Context, args []string) error {
 		}
 		if a.Global.DryRun {
 			var listResp struct {
-				Books []db.BookRow `json:"books"`
+				Books []model.BookRow `json:"books"`
 			}
 			if err := c.DoJSON(ctx, http.MethodGet, "/api/books", nil, &listResp); err != nil {
 				return err
 			}
-			bySlug := make(map[string]db.BookRow, len(listResp.Books))
+			bySlug := make(map[string]model.BookRow, len(listResp.Books))
 			for _, b := range listResp.Books {
 				bySlug[b.Slug] = b
 			}
@@ -355,7 +358,7 @@ func (a *App) cmdAudioAlign(ctx context.Context, args []string) error {
 				}
 			} else {
 				for _, b := range listResp.Books {
-					if b.HasEPUB && b.HasExternalAudio && !b.HasAlignment && !b.Missing && !b.Hidden {
+					if model.IsBookReadyToSync(b) {
 						preview = append(preview, map[string]any{"slug": b.Slug, "title": b.Title, "author": b.Author})
 					}
 				}
@@ -393,7 +396,7 @@ func (a *App) cmdAudioAlign(ctx context.Context, args []string) error {
 			AlreadyActive int              `json:"already_active"`
 			AlreadySynced int              `json:"already_synced"`
 			Skipped       int              `json:"skipped"`
-			Jobs          []db.JobRow      `json:"jobs"`
+			Jobs          []model.JobRow      `json:"jobs"`
 			Errors        []map[string]any `json:"errors"`
 		}
 		if err := c.DoJSON(ctx, http.MethodPost, "/api/books/align-bulk", req, &res); err != nil {
@@ -437,6 +440,16 @@ func (a *App) cmdAudioAlign(ctx context.Context, args []string) error {
 	if noCache {
 		req["use_cache"] = false
 	}
+	if a.Global.DryRun {
+		preview := map[string]any{"narrator": narrator, "force": force}
+		if noCache {
+			preview["use_cache"] = false
+		}
+		if len(uploadFiles) > 0 {
+			preview["files"] = uploadFiles
+		}
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/align", preview)
+	}
 	if len(uploadFiles) > 0 {
 		uid, err := c.UploadChunkedSession(ctx, uploadFiles)
 		if err != nil {
@@ -444,7 +457,7 @@ func (a *App) cmdAudioAlign(ctx context.Context, args []string) error {
 		}
 		req["upload_id"] = uid
 	}
-	var job db.JobRow
+	var job model.JobRow
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/align", req, &job); err != nil {
 		return err
 	}
@@ -523,9 +536,12 @@ func (a *App) cmdAudioHotfix(ctx context.Context, args []string) error {
 		return &CLIError{Code: ExitUsage, Message: "specify --word <w>, or --seg <id> with --text <str> or --skip"}
 	}
 
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(slug)+"/hotfix", req)
+	}
 	var res struct {
 		OK  bool       `json:"ok"`
-		Job *db.JobRow `json:"job"`
+		Job *model.JobRow `json:"job"`
 	}
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(slug)+"/hotfix", req, &res); err != nil {
 		return err
@@ -607,11 +623,14 @@ func (a *App) cmdAudioPackage(ctx context.Context, args []string) error {
 	if noPublish {
 		req["publish"] = false
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/package", req)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
 	}
-	var job db.JobRow
+	var job model.JobRow
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/package", req, &job); err != nil {
 		return err
 	}
@@ -754,8 +773,6 @@ func (a *App) cmdAudioProof(ctx context.Context, args []string) error {
 	})
 }
 
-// --- Lexicons ---
-
 func (a *App) cmdLexicon(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		a.printLexiconHelp()
@@ -808,7 +825,7 @@ func (a *App) cmdLexiconList(ctx context.Context, args []string) error {
 		return err
 	}
 	var res struct {
-		Lexicons []library.SharedLexiconSummary `json:"lexicons"`
+		Lexicons []model.SharedLexiconSummary `json:"lexicons"`
 	}
 	if err := c.DoJSON(ctx, http.MethodGet, "/api/lexicons", nil, &res); err != nil {
 		return err
@@ -846,7 +863,7 @@ func (a *App) cmdLexiconGet(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var doc library.LexiconDoc
+	var doc model.LexiconDoc
 	if err := c.DoJSON(ctx, http.MethodGet, p, nil, &doc); err != nil {
 		return err
 	}
@@ -876,8 +893,8 @@ func (a *App) cmdLexiconGet(ctx context.Context, args []string) error {
 	})
 }
 
-func buildLexiconEntry(word, ipa, respell, say, ph, example, note string, caseSens bool) library.LexiconEntry {
-	e := library.LexiconEntry{
+func buildLexiconEntry(word, ipa, respell, say, ph, example, note string, caseSens bool) model.LexiconEntry {
+	e := model.LexiconEntry{
 		Word:    strings.TrimSpace(word),
 		Respell: strings.TrimSpace(respell),
 		Say:     strings.TrimSpace(say),
@@ -964,11 +981,11 @@ func (a *App) cmdLexiconSet(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var doc library.LexiconDoc
+	var doc model.LexiconDoc
 	if err := c.DoJSON(ctx, http.MethodGet, p, nil, &doc); err != nil {
 		// Allow creating a brand-new shared lexicon cleanly on 404.
 		if shared != "" && ExitCodeForError(err) == ExitNotFound {
-			doc = library.LexiconDoc{Name: shared, Entries: []library.LexiconEntry{}}
+			doc = model.LexiconDoc{Name: shared, Entries: []model.LexiconEntry{}}
 		} else {
 			return err
 		}
@@ -1037,11 +1054,11 @@ func (a *App) cmdLexiconRemove(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var doc library.LexiconDoc
+	var doc model.LexiconDoc
 	if err := c.DoJSON(ctx, http.MethodGet, p, nil, &doc); err != nil {
 		return err
 	}
-	filtered := make([]library.LexiconEntry, 0, len(doc.Entries))
+	filtered := make([]model.LexiconEntry, 0, len(doc.Entries))
 	removed := false
 	for _, e := range doc.Entries {
 		if strings.EqualFold(strings.TrimSpace(e.Word), strings.TrimSpace(word)) {
@@ -1084,8 +1101,6 @@ func (a *App) cmdLexiconRecommended(ctx context.Context, args []string) error {
 	}
 	return a.emitJSON(res)
 }
-
-// --- Scripts ---
 
 func (a *App) cmdScript(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -1146,16 +1161,19 @@ func (a *App) cmdScript(ctx context.Context, args []string) error {
 		if len(pos) != 2 || strings.TrimSpace(segID) == "" {
 			return &CLIError{Code: ExitUsage, Message: "usage: vv script patch <slug> <chapter-file> --seg <id> (--text <str> | --skip | --restore)"}
 		}
-		patch := library.SentencePatch{SegID: strings.TrimSpace(segID), Text: text, Skip: skip, Restore: restore}
+		patch := model.SentencePatch{SegID: strings.TrimSpace(segID), Text: text, Skip: skip, Restore: restore}
 		if !fs.Changed("text") && !skip && !restore {
 			return &CLIError{Code: ExitUsage, Message: "specify one of --text, --skip, or --restore"}
+		}
+		p := fmt.Sprintf("/api/books/%s/chapters/%s/script", url.PathEscape(pos[0]), url.PathEscape(pos[1]))
+		if a.Global.DryRun {
+			return a.emitDryRun(http.MethodPatch, p, patch)
 		}
 		c, _, err := a.client()
 		if err != nil {
 			return err
 		}
 		var view map[string]any
-		p := fmt.Sprintf("/api/books/%s/chapters/%s/script", url.PathEscape(pos[0]), url.PathEscape(pos[1]))
 		if err := c.DoJSON(ctx, http.MethodPatch, p, patch, &view); err != nil {
 			return err
 		}

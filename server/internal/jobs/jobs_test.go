@@ -1,4 +1,4 @@
-package jobs
+package jobs_test
 
 import (
 	"context"
@@ -14,7 +14,10 @@ import (
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
+	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/worker"
 )
 
@@ -27,13 +30,16 @@ type fakeWorker struct {
 func (f *fakeWorker) Extract(ctx context.Context, epubPath, slug string, force bool) (*worker.ExtractResult, error) {
 	return &worker.ExtractResult{Slug: slug}, nil
 }
+func (f *fakeWorker) ExtractWithOpts(ctx context.Context, opts worker.ExtractOpts) (*worker.ExtractResult, error) {
+	return f.Extract(ctx, opts.EPUB, opts.Slug, opts.Force)
+}
 func (f *fakeWorker) Scan(ctx context.Context, slug string) (map[string]any, error) {
 	return map[string]any{}, nil
 }
 func (f *fakeWorker) Prep(ctx context.Context, slug string, onProgress worker.ProgressFunc) (json.RawMessage, error) {
 	return json.RawMessage(`{"lexicon":[],"sentence_edits":[],"sentence_skips":[]}`), nil
 }
-func (f *fakeWorker) Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *worker.SayOverride) (*worker.SayResult, error) {
+func (f *fakeWorker) Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *model.LexiconEntry) (*worker.SayResult, error) {
 	return &worker.SayResult{}, nil
 }
 func (f *fakeWorker) Proof(ctx context.Context, slug string, compare bool, outPath string) (*worker.ProofResult, error) {
@@ -57,6 +63,9 @@ func (f *fakeWorker) Render(ctx context.Context, slug string, only []int, onProg
 }
 func (f *fakeWorker) Package(ctx context.Context, slug string, m4b, mp3, readaloud bool, onProgress worker.ProgressFunc) (*worker.PackageResult, error) {
 	return &worker.PackageResult{Artifacts: map[string]string{}}, nil
+}
+func (f *fakeWorker) PackageWithOpts(ctx context.Context, slug string, opts worker.PackageOpts, onProgress worker.ProgressFunc) (*worker.PackageResult, error) {
+	return f.Package(ctx, slug, opts.M4B, opts.MP3, opts.Readaloud, onProgress)
 }
 func (f *fakeWorker) ImportAudio(ctx context.Context, opts worker.ImportAudioOpts, onProgress worker.ProgressFunc) (*worker.ExtractResult, error) {
 	return &worker.ExtractResult{Slug: opts.Slug}, nil
@@ -147,7 +156,9 @@ func TestGracefulShutdownPausesAndAutoResumesFromCheckpoint(t *testing.T) {
 		},
 	}
 
-	jm1 := NewManager(database, lib, fw1, nil, NewHub())
+	hub1 := events.NewHub()
+	defer hub1.Close()
+	jm1 := jobs.NewManager(database, lib, fw1, nil, hub1)
 	job, err := jm1.Enqueue(slug, "render", map[string]any{})
 	if err != nil {
 		t.Fatalf("enqueue: %v", err)
@@ -175,7 +186,9 @@ func TestGracefulShutdownPausesAndAutoResumesFromCheckpoint(t *testing.T) {
 
 	// Simulate server restart with a fresh Manager against the same SQLite DB
 	fw2 := &fakeWorker{}
-	jm2 := NewManager(database, lib, fw2, nil, NewHub())
+	hub2 := events.NewHub()
+	defer hub2.Close()
+	jm2 := jobs.NewManager(database, lib, fw2, nil, hub2)
 	defer jm2.Close()
 
 	done := waitForJobStatus(t, database, job.ID, "done")
@@ -213,7 +226,7 @@ func TestCrashRecoveryAndCrashLoopGuard(t *testing.T) {
 		Kind:       "render",
 		Status:     "running",
 		ParamsJSON: `{"only":[3]}`,
-		Attempts:   MaxCrashAttempts,
+		Attempts:   jobs.MaxCrashAttempts,
 		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := database.CreateJob(resumable); err != nil {
@@ -224,7 +237,9 @@ func TestCrashRecoveryAndCrashLoopGuard(t *testing.T) {
 	}
 
 	fw := &fakeWorker{}
-	jm := NewManager(database, lib, fw, nil, NewHub())
+	hub := events.NewHub()
+	defer hub.Close()
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
 	defer jm.Close()
 
 	waitForJobStatus(t, database, resumable.ID, "done")
@@ -265,7 +280,9 @@ func TestUserCancelAndRetryPreservesCheckpoint(t *testing.T) {
 		},
 	}
 
-	jm := NewManager(database, lib, fw, nil, NewHub())
+	hub := events.NewHub()
+	defer hub.Close()
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
 	defer jm.Close()
 
 	job, err := jm.Enqueue(slug, "render", map[string]any{"only": []int{1, 2}})
@@ -298,37 +315,21 @@ func TestUserCancelAndRetryPreservesCheckpoint(t *testing.T) {
 	}
 }
 
-func TestHubCloseSafeUnsubscribe(t *testing.T) {
-	hub := NewHub()
-	ch := hub.Subscribe()
-	hub.Close()
-	if _, ok := <-ch; ok {
-		t.Fatal("expected subscriber channel to be closed on Hub.Close()")
-	}
-	// Must not panic when called after Close
-	hub.Unsubscribe(ch)
-	hub.Publish("job_updated", map[string]string{"id": "x"})
-	ch2 := hub.Subscribe()
-	if _, ok := <-ch2; ok {
-		t.Fatal("expected late subscribe after Close to return closed channel")
-	}
-}
-
 func TestHighPriorityPreemptsBulkRenderAtChapterBoundary(t *testing.T) {
 	database, lib, slug := setupTestEnv(t)
 
 	ch1Started := make(chan struct{})
 	releaseCh1 := make(chan struct{})
 	var eventsMu sync.Mutex
-	var events []string
+	var evLog []string
 
 	fw := &fakeWorker{
 		onRender: func(ctx context.Context, s string, only []int, onProgress worker.ProgressFunc) (map[string]any, error) {
 			eventsMu.Lock()
 			for _, ch := range only {
-				events = append(events, "render:"+string(rune('0'+ch)))
+				evLog = append(evLog, "render:"+string(rune('0'+ch)))
 			}
-			first := len(events) == 1
+			first := len(evLog) == 1
 			eventsMu.Unlock()
 			if first {
 				close(ch1Started)
@@ -343,7 +344,9 @@ func TestHighPriorityPreemptsBulkRenderAtChapterBoundary(t *testing.T) {
 		},
 	}
 
-	jm := NewManager(database, lib, fw, nil, NewHub())
+	hub := events.NewHub()
+	defer hub.Close()
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
 	defer jm.Close()
 
 	// Enqueue a low-priority bulk 3-chapter render.
@@ -373,7 +376,7 @@ func TestHighPriorityPreemptsBulkRenderAtChapterBoundary(t *testing.T) {
 	}
 
 	eventsMu.Lock()
-	got := append([]string(nil), events...)
+	got := append([]string(nil), evLog...)
 	eventsMu.Unlock()
 	// Chapter 1 runs first, then high-priority ch 3 runs BEFORE bulk resumes ch 2 and ch 3.
 	want := []string{"render:1", "render:3", "render:2", "render:3"}
@@ -385,7 +388,9 @@ func TestHighPriorityPreemptsBulkRenderAtChapterBoundary(t *testing.T) {
 func TestRetryRejectsDoneJob(t *testing.T) {
 	database, lib, slug := setupTestEnv(t)
 	fw := &fakeWorker{}
-	jm := NewManager(database, lib, fw, nil, NewHub())
+	hub := events.NewHub()
+	defer hub.Close()
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
 	defer jm.Close()
 
 	job, err := jm.Enqueue(slug, "scan", map[string]any{})
@@ -415,7 +420,9 @@ func TestChapterProgressPreservesTitleAndPercent(t *testing.T) {
 		},
 	}
 
-	jm := NewManager(database, lib, fw, nil, NewHub())
+	hub := events.NewHub()
+	defer hub.Close()
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
 	defer jm.Close()
 
 	job, err := jm.Enqueue(slug, "render", map[string]any{"only": []int{2}})
@@ -456,11 +463,12 @@ func TestRemoveAndClearJobs(t *testing.T) {
 		},
 	}
 
-	hub := NewHub()
+	hub := events.NewHub()
+	defer hub.Close()
 	evCh := hub.Subscribe()
 	defer hub.Unsubscribe(evCh)
 
-	jm := NewManager(database, lib, fw, nil, hub)
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
 	defer jm.Close()
 
 	// Seed finished rows directly.
@@ -491,13 +499,13 @@ func TestRemoveAndClearJobs(t *testing.T) {
 	}
 
 	// Removing active (running or queued) jobs must fail with ErrJobActive.
-	if err := jm.Remove(runningJob.ID); !errors.Is(err, ErrJobActive) {
+	if err := jm.Remove(runningJob.ID); !errors.Is(err, jobs.ErrJobActive) {
 		t.Fatalf("expected ErrJobActive for running job, got %v", err)
 	}
-	if err := jm.Remove(queuedJob.ID); !errors.Is(err, ErrJobActive) {
+	if err := jm.Remove(queuedJob.ID); !errors.Is(err, jobs.ErrJobActive) {
 		t.Fatalf("expected ErrJobActive for queued job, got %v", err)
 	}
-	if err := jm.Remove("nonexistent"); !errors.Is(err, ErrJobNotFound) {
+	if err := jm.Remove("nonexistent"); !errors.Is(err, jobs.ErrJobNotFound) {
 		t.Fatalf("expected ErrJobNotFound for unknown job, got %v", err)
 	}
 
@@ -508,7 +516,7 @@ func TestRemoveAndClearJobs(t *testing.T) {
 	if got, err := database.GetJob("job-fail-1"); err != nil || got != nil {
 		t.Fatalf("expected job-fail-1 deleted, got %+v err=%v", got, err)
 	}
-	waitForEvent := func(wantType string) Event {
+	waitForEvent := func(wantType string) events.Event {
 		t.Helper()
 		deadline := time.After(2 * time.Second)
 		for {
@@ -525,10 +533,10 @@ func TestRemoveAndClearJobs(t *testing.T) {
 	waitForEvent("jobs_cleared")
 
 	// Clearing invalid or active status must fail without removing anything.
-	if _, err := jm.Clear([]string{"running"}); !errors.Is(err, ErrInvalidClearStatus) {
+	if _, err := jm.Clear([]string{"running"}); !errors.Is(err, jobs.ErrInvalidClearStatus) {
 		t.Fatalf("expected ErrInvalidClearStatus for running, got %v", err)
 	}
-	if _, err := jm.Clear([]string{"failed", "queued"}); !errors.Is(err, ErrInvalidClearStatus) {
+	if _, err := jm.Clear([]string{"failed", "queued"}); !errors.Is(err, jobs.ErrInvalidClearStatus) {
 		t.Fatalf("expected ErrInvalidClearStatus for failed+queued, got %v", err)
 	}
 	if got, _ := database.GetJob("job-fail-2"); got == nil {
@@ -586,8 +594,9 @@ func TestListJobsPreservesAllActiveAndCancelQueued(t *testing.T) {
 			return map[string]any{"chapters": 1}, nil
 		},
 	}
-	hub := NewHub()
-	jm := NewManager(database, lib, fw, nil, hub)
+	hub := events.NewHub()
+	defer hub.Close()
+	jm := jobs.NewManager(database, lib, fw, nil, hub)
 	defer jm.Close()
 
 	// Seed 65 finished jobs first so finished rows exceed the default limit=50.

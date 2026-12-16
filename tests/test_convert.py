@@ -12,7 +12,6 @@ from unittest import mock
 
 from PIL import Image
 
-from varrovox import epub as epub_mod
 from varrovox.convert import (
     DRMProtectedError,
     convert_to_epub,
@@ -193,8 +192,7 @@ class TestFormatConversion(unittest.TestCase):
             src = Path(td) / "earthsea.fb2"
             src.write_text(fb2_xml, encoding="utf-8")
             books_dir = Path(td) / "books"
-            with mock.patch.object(epub_mod, "BOOKS", books_dir):
-                info = extract_with_info(src, copy_epub=False)
+            info = extract_with_info(src, copy_epub=False, books_dir=books_dir)
             self.assertEqual(info.source_format, "fb2")
             self.assertEqual(info.warnings, [])
             self.assertTrue((info.book_dir / "original.epub").exists())
@@ -227,8 +225,7 @@ class TestFormatConversion(unittest.TestCase):
             doc.save(str(src))
 
             books_dir = Path(td) / "books"
-            with mock.patch.object(epub_mod, "BOOKS", books_dir):
-                info = extract_with_info(src)
+            info = extract_with_info(src, books_dir=books_dir)
             self.assertEqual(info.source_format, "docx")
             meta = tomllib.loads((info.book_dir / "book.toml").read_text(encoding="utf-8"))
             self.assertEqual(meta["title"], "Field Manual")
@@ -350,8 +347,7 @@ A calm room restores attention better than any crowd.
                 _build_minimal_mobi(html_body, title="Moby Mini", author="Herman Melville", cover_bytes=_tiny_jpeg_bytes())
             )
             books_dir = Path(td) / "books"
-            with mock.patch.object(epub_mod, "BOOKS", books_dir):
-                info = extract_with_info(clean_path)
+            info = extract_with_info(clean_path, books_dir=books_dir)
             self.assertEqual(info.source_format, "mobi")
             meta = tomllib.loads((info.book_dir / "book.toml").read_text(encoding="utf-8"))
             self.assertEqual(meta["title"], "Moby Mini")
@@ -390,8 +386,7 @@ A calm room restores attention better than any crowd.
             src_pdf = Path(td) / "report.pdf"
             src_pdf.write_bytes(_build_minimal_pdf(pages, title="Systems Report"))
             books_dir = Path(td) / "books"
-            with mock.patch.object(epub_mod, "BOOKS", books_dir):
-                info = extract_with_info(src_pdf)
+            info = extract_with_info(src_pdf, books_dir=books_dir)
             self.assertEqual(info.source_format, "pdf")
             self.assertTrue(any("Best-effort PDF" in w for w in info.warnings))
             meta = tomllib.loads((info.book_dir / "book.toml").read_text(encoding="utf-8"))
@@ -478,7 +473,6 @@ A calm room restores attention better than any crowd.
     def test_docx_preserves_hyperlinks_tables_and_h2_split(self):
         from docx import Document
         from docx.oxml import OxmlElement
-        from docx.oxml.ns import qn
 
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "linked.docx"
@@ -587,8 +581,7 @@ A calm room restores attention better than any crowd.
             book_dir = books_dir / "custom-slug"
             book_dir.mkdir(parents=True)
             (book_dir / "book.toml").write_text('title = "Custom"\nchapters = []\n', encoding="utf-8")
-            with mock.patch.object(epub_mod, "BOOKS", books_dir):
-                extract_with_info(src, slug="custom-slug", force=False)
+            extract_with_info(src, slug="custom-slug", force=False, books_dir=books_dir)
             meta = tomllib.loads((book_dir / "book.toml").read_text(encoding="utf-8"))
             self.assertEqual(meta["title"], "Custom")
             self.assertEqual(meta["source_format"], "md")

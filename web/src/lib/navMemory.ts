@@ -1,4 +1,6 @@
-export const NAV_STATE_KEY = '__vvNav';
+import { NAV_STATE_KEY, navPathname, normalizeNavPath, readNavStamp } from './router.ts';
+
+export { NAV_STATE_KEY, navPathname, normalizeNavPath, readNavStamp };
 
 export type ArrivalKind = 'push' | 'history';
 
@@ -40,45 +42,6 @@ export interface NavMemoryOptions {
   maxScrollEntries?: number;
 }
 
-/**
- * Extract a valid positive integer navigation stamp from a browser history.state object.
- */
-export function readNavStamp(state: unknown): number | null {
-  if (!state || typeof state !== 'object') return null;
-  const raw = (state as Record<string, unknown>)[NAV_STATE_KEY];
-  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : null;
-}
-
-/**
- * Normalize a hash or route path into a canonical leading-slash path without trailing slash,
- * preserving any non-empty hash query string intact (e.g. `#/series/?q=foo` -> `/series?q=foo`).
- */
-export function normalizeNavPath(raw?: string | null): string {
-  const stripped = (raw || '').replace(/^#/, '').trim();
-  if (!stripped || stripped === '/') return '/';
-  const qIdx = stripped.indexOf('?');
-  const rawPath = qIdx >= 0 ? stripped.slice(0, qIdx) : stripped;
-  const rawQuery = qIdx >= 0 ? stripped.slice(qIdx + 1) : '';
-  let normPath = '/';
-  if (rawPath && rawPath !== '/') {
-    const withSlash = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-    normPath = withSlash.length > 1 ? withSlash.replace(/\/+$/, '') || '/' : '/';
-  }
-  return rawQuery ? `${normPath}?${rawQuery}` : normPath;
-}
-
-/**
- * Return only the normalized pathname portion of a hash or route path (stripping any `?query`).
- */
-export function navPathname(raw?: string | null): string {
-  const norm = normalizeNavPath(raw);
-  const qIdx = norm.indexOf('?');
-  return qIdx >= 0 ? norm.slice(0, qIdx) || '/' : norm;
-}
-
-/**
- * Map a book's return path to the concise label shown on the book page's back button.
- */
 export function bookBackLabelForPath(returnPath?: string | null): BookBackLabel {
   const p = navPathname(returnPath);
   if (p === '/series' || p.startsWith('/series/')) return 'Series';
@@ -105,9 +68,6 @@ function isDetailOriginPath(path: string): boolean {
   return false;
 }
 
-/**
- * Map a detail page's return path to a concise label for its back button.
- */
 export function detailBackLabelForPath(
   returnPath: string | null | undefined,
   fallback: 'Series' | 'Authors' | 'Collections'
@@ -187,7 +147,6 @@ export class BoundedCache<K, V> {
   get(key: K): V | undefined {
     if (!this.map.has(key)) return undefined;
     const val = this.map.get(key)!;
-    // Refresh recency
     this.map.delete(key);
     this.map.set(key, val);
     return val;
@@ -281,9 +240,6 @@ export class NavMemory {
     return this.index > 0 ? this.entries[this.index - 1].pos : null;
   }
 
-  /**
-   * True only when this mirror itself recorded `target` directly under the current entry.
-   */
   canGoBackTo(target: string): boolean {
     if (this.index <= 0) return false;
     return this.entries[this.index - 1].path === normalizeNavPath(target);
@@ -317,10 +273,6 @@ export class NavMemory {
     return fallback;
   }
 
-  /**
-   * Record an in-app forward navigation (navigate()). Returns the monotonic stamp to write
-   * onto the newly created history entry.
-   */
   recordPush(path: string): NavPushOutcome {
     const p = normalizeNavPath(path);
     const cur = this.entries[this.index];
@@ -436,25 +388,14 @@ export class NavMemory {
   }
 }
 
-/**
- * Shared in-memory response cache for detail screens (cap 24) so returning to a
- * previously visited series, author, or collection paints immediately without a skeleton.
- */
 export const detailResponseCache = new BoundedCache<string, unknown>(24);
 
-/**
- * Shared in-memory view-state cache (cap 48) keyed by history entry stamp (__vvNav),
- * used by detail screens and shelf tab screens (Series, Authors, Collections).
- */
 export const viewStateCache = new BoundedCache<number, unknown>(48);
 
 function arrayIncludesSlug(arr: unknown, bookSlug: string): boolean {
   return Array.isArray(arr) && arr.includes(bookSlug);
 }
 
-/**
- * Return true if a cached series, author, or collection detail payload references `bookSlug`.
- */
 function detailPayloadContainsBook(
   key: string,
   payload: unknown,
@@ -468,7 +409,6 @@ function detailPayloadContainsBook(
     if (
       series &&
       (series.next_book_slug === bookSlug ||
-        series.in_progress_book_slug === bookSlug ||
         arrayIncludesSlug(series.member_book_slugs, bookSlug))
     ) {
       return true;
@@ -490,7 +430,6 @@ function detailPayloadContainsBook(
       seriesList.some(
         (s) =>
           s?.next_book_slug === bookSlug ||
-          s?.in_progress_book_slug === bookSlug ||
           arrayIncludesSlug(s?.member_book_slugs, bookSlug)
       )
     );
@@ -507,7 +446,6 @@ function detailPayloadContainsBook(
       seriesList.some(
         (s) =>
           s?.next_book_slug === bookSlug ||
-          s?.in_progress_book_slug === bookSlug ||
           arrayIncludesSlug(s?.member_book_slugs, bookSlug)
       )
     );
@@ -516,9 +454,6 @@ function detailPayloadContainsBook(
   return false;
 }
 
-/**
- * Evict every cached detail response containing `bookSlug` (leaving view state and scroll intact).
- */
 export function evictDetailCacheForBook(
   bookSlug: string,
   cache: BoundedCache<string, unknown> = detailResponseCache
@@ -528,9 +463,6 @@ export function evictDetailCacheForBook(
   return cache.deleteWhere((key, val) => detailPayloadContainsBook(key, val, slug));
 }
 
-/**
- * Drop all cached detail responses (used on library/organization updates).
- */
 export function evictAllDetailCache(
   cache: BoundedCache<string, unknown> = detailResponseCache
 ): void {

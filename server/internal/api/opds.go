@@ -10,6 +10,7 @@ import (
 
 	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 type opdsFeed struct {
@@ -162,7 +163,7 @@ func (s *Server) handleOPDSFeed(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if query != "" {
-			hay := strings.ToLower(b.Title + " " + b.Author + " " + b.Series + " " + b.Genre + " " + strings.Join(db.ParseGenres(b.Genre), " ") + " " + strings.Join(b.Tags, " "))
+			hay := strings.ToLower(b.Title + " " + b.Author + " " + b.Series + " " + b.Genre + " " + strings.Join(textnorm.ParseGenres(b.Genre), " ") + " " + strings.Join(b.Tags, " "))
 			if !strings.Contains(hay, query) {
 				continue
 			}
@@ -336,18 +337,12 @@ func (s *Server) handleOPDSAuthorBooks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	var found *db.AuthorRow
-	for i := range snap.authorsList {
-		if snap.authorsList[i].Slug == slug {
-			found = &snap.authorsList[i]
-			break
-		}
-	}
-	if found == nil {
+	found, exists := snap.authorBySlug[slug]
+	if !exists {
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
-	_, _, _, allBooks := snap.buildAuthorSummary(*found)
+	_, _, _, allBooks := snap.buildAuthorSummary(found)
 	base := requestOrigin(r) + "/opds/" + token
 	now := time.Now().UTC().Format(time.RFC3339)
 	feed := opdsFeed{
@@ -440,18 +435,12 @@ func (s *Server) handleOPDSCollectionBooks(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	var found *db.CollectionRow
-	for i := range snap.collectionsList {
-		if snap.collectionsList[i].Slug == slug {
-			found = &snap.collectionsList[i]
-			break
-		}
-	}
-	if found == nil {
+	found, exists := snap.collectionBySlug[slug]
+	if !exists {
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
-	cs, _, _, visible := snap.buildCollectionSummary(*found, u)
+	cs, _, _, visible := snap.buildCollectionSummary(found, u)
 	if !visible {
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
@@ -490,7 +479,7 @@ func (s *Server) handleOPDSDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
-	s.serveOriginalEPUB(w, r, slug)
+	s.serveOriginalEPUB(w, r.WithContext(auth.WithUser(r.Context(), u)), slug)
 }
 
 func (s *Server) handleOPDSCover(w http.ResponseWriter, r *http.Request) {

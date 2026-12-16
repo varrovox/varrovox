@@ -111,10 +111,6 @@
     const dialog = (e.currentTarget as HTMLElement | null)?.closest('dialog');
     dialog?.close();
   }
-
-  let activeChapterSub = $derived(
-    isPlaying ? 'Playing · 12:40 of 17:35' : 'Paused at 12:40 of 17:35'
-  );
 </script>
 
 <div class="gallery-page" data-gallery-marker={GALLERY_MARKER}>
@@ -131,7 +127,6 @@
   </header>
 
   <main class="gallery-main">
-    <!-- 1. Icon -->
     <section class="gallery-section" aria-labelledby="sec-icon">
       <h2 id="sec-icon" class="gallery-heading">Icon</h2>
       <p class="gallery-desc">Single 24×24 stroke set (1.75px) in sm (14px), md (18px), and lg (20px).</p>
@@ -150,7 +145,6 @@
       </div>
     </section>
 
-    <!-- 2. Button & IconButton -->
     <section class="gallery-section" aria-labelledby="sec-buttons">
       <h2 id="sec-buttons" class="gallery-heading">Button and IconButton</h2>
       <p class="gallery-desc">Neutral ink primary actions; zero amber. All controls at least 44px tall.</p>
@@ -185,7 +179,6 @@
           icon={savedOffline ? 'check' : 'download'}
           label={savedOffline ? 'Saved offline' : 'Save offline'}
           variant="secondary"
-          pressed={savedOffline}
           onclick={() => {
             savedOffline = !savedOffline;
             lastAction = savedOffline ? 'Saved offline' : 'Removed offline copy';
@@ -204,7 +197,6 @@
       </div>
     </section>
 
-    <!-- 3. Field -->
     <section class="gallery-section" aria-labelledby="sec-field">
       <h2 id="sec-field" class="gallery-heading">Field</h2>
       <p class="gallery-desc">Input, select, and textarea with wired label, hint, and error IDs (16px on phones).</p>
@@ -253,7 +245,6 @@
       </div>
     </section>
 
-    <!-- 4. Cover & StatusLine -->
     <section class="gallery-section" aria-labelledby="sec-cover">
       <h2 id="sec-cover" class="gallery-heading">Cover and StatusLine</h2>
       <p class="gallery-desc">2:3 borderless covers with whisper hairline edges, quiet fallbacks, and monochrome statuses.</p>
@@ -316,67 +307,29 @@
       </div>
     </section>
 
-    <!-- 5. ProgressBar -->
     <section class="gallery-section" aria-labelledby="sec-progress">
       <h2 id="sec-progress" class="gallery-heading">ProgressBar</h2>
       <p class="gallery-desc">The narrator's position — the only place amber appears outside the active chapter mark.</p>
       <div class="progress-stack">
         <div class="progress-item">
-          <span class="cover-caption">21% (bar)</span>
+          <span class="cover-caption">21% (narrator)</span>
           <ProgressBar value={21} label="Narrator progress through book" />
         </div>
         <div class="progress-item">
-          <span class="cover-caption">72% (bar)</span>
+          <span class="cover-caption">72% (narrator)</span>
           <ProgressBar value={72} label="Narrator progress through chapter" />
         </div>
         <div class="progress-item">
-          <span class="cover-caption">100% (bar)</span>
-          <ProgressBar value={100} label="Book complete" />
-        </div>
-        <div class="progress-item">
-          <span class="cover-caption">64% (hairline variant)</span>
-          <ProgressBar value={64} label="Chapter hairline progress" variant="hairline" />
+          <span class="cover-caption">100% (neutral)</span>
+          <ProgressBar value={100} tone="neutral" label="Download complete" />
         </div>
       </div>
     </section>
 
-    <!-- 6. ListRow -->
     <section class="gallery-section" aria-labelledby="sec-list">
       <h2 id="sec-list" class="gallery-heading">ListRow</h2>
-      <p class="gallery-desc">Hairline-divided rows for chapters, directories, Manage navigation, and Manage book actions.</p>
+      <p class="gallery-desc">Hairline-divided rows for directories, Manage navigation, and Manage book actions.</p>
       <div class="list-frame">
-        <ListRow
-          title="The Heart of the Game"
-          meta="22:45"
-          metaMono
-          muted
-          onclick={() => (lastAction = 'Selected chapter 4')}
-        >
-          {#snippet leading()}<span class="mono-idx">04</span>{/snippet}
-        </ListRow>
-
-        <ListRow
-          title="The Putter Jack Nicklaus Sees in the Mirror"
-          subtitle={activeChapterSub}
-          meta="17:35"
-          metaMono
-          current
-          progress={72}
-          onclick={() => {
-            isPlaying = !isPlaying;
-            lastAction = isPlaying ? 'Chapter 5 playing' : 'Chapter 5 paused';
-          }}
-        />
-
-        <ListRow
-          title="How Good Putters Think"
-          meta="25:30"
-          metaMono
-          onclick={() => (lastAction = 'Selected chapter 6')}
-        >
-          {#snippet leading()}<span class="mono-idx">06</span>{/snippet}
-        </ListRow>
-
         <ListRow
           title="Connect an e-reader"
           meta="OPDS · Kobo · KOReader"
@@ -386,9 +339,15 @@
         </ListRow>
 
         <ListRow
+          title="Chapter 04 · The Heart of the Game"
+          meta="22:45"
+          metaMono
+          onclick={() => (lastAction = 'Selected row')}
+        />
+
+        <ListRow
           title="Read-along EPUB"
           subtitle="Text with synced chapter audio"
-          truncateTitle={false}
         >
           {#snippet trailing()}
             <Button variant="ghost" onclick={() => (lastAction = 'Rebuild queued')}>Rebuild</Button>
@@ -398,7 +357,6 @@
       </div>
     </section>
 
-    <!-- 7. Disclosure -->
     <section class="gallery-section" aria-labelledby="sec-disclosure">
       <h2 id="sec-disclosure" class="gallery-heading">Disclosure</h2>
       <p class="gallery-desc">Progressive disclosure for secondary metadata fields and phone book synopses.</p>
@@ -416,7 +374,6 @@
       </div>
     </section>
 
-    <!-- 8. RadioList, ToggleRow & Skeleton -->
     <section class="gallery-section" aria-labelledby="sec-controls">
       <h2 id="sec-controls" class="gallery-heading">RadioList, ToggleRow, and Skeleton</h2>
       <p class="gallery-desc">Quiet neutral selection controls for View options and zero-shift loading placeholders.</p>
@@ -463,7 +420,6 @@
       </div>
     </section>
 
-    <!-- 9. Tabs -->
     <section class="gallery-section" aria-labelledby="sec-tabs">
       <h2 id="sec-tabs" class="gallery-heading">Tabs</h2>
       <p class="gallery-desc">
@@ -478,7 +434,6 @@
       />
     </section>
 
-    <!-- 10. Dialog -->
     <section class="gallery-section" aria-labelledby="sec-dialog">
       <h2 id="sec-dialog" class="gallery-heading">Dialog</h2>
       <p class="gallery-desc">
@@ -524,7 +479,7 @@
       <Field label="Voice" as="select" options={VOICE_OPTIONS} bind:value={voiceValue} />
       <Field label="Speed" as="select" options={SPEED_OPTIONS} bind:value={speedValue} />
       <div class="dialog-rows">
-        <ListRow title="Narration studio" subtitle="Fix how names, numbers, and rare words are spoken." truncateTitle={false}>
+        <ListRow title="Narration studio" subtitle="Fix how names, numbers, and rare words are spoken.">
           {#snippet trailing()}
             <Button variant="secondary" onclick={() => (lastAction = 'Opened Narration studio')}>
               Open studio
@@ -537,7 +492,7 @@
             <Field label="ISBN" bind:value={isbnValue} mono />
           </div>
         </Disclosure>
-        <ListRow title="Delete from server" subtitle="Removes this book and its generated audio files." truncateTitle={false}>
+        <ListRow title="Delete from server" subtitle="Removes this book and its generated audio files.">
           {#snippet trailing()}
             <Button variant="danger" onclick={() => (lastAction = 'Delete requested')}>Delete book</Button>
           {/snippet}
@@ -896,11 +851,6 @@
 
   .disclosure-frame {
     border-top: var(--border-hairline) solid var(--color-line);
-  }
-
-  .mono-idx {
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
   }
 
   .dialog-stack {

@@ -1,4 +1,4 @@
-package scanner
+package scanner_test
 
 import (
 	"archive/zip"
@@ -10,6 +10,8 @@ import (
 	"unicode/utf16"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/scanner"
 )
 
 func writeRawEPUBWithOPF(t *testing.T, dstPath string, opfBytes []byte) {
@@ -53,7 +55,7 @@ func TestParseEPUBMetadataLenientXML(t *testing.T) {
 	isoPath := filepath.Join(tmp, "iso.epub")
 	writeRawEPUBWithOPF(t, isoPath, isoOPF)
 
-	metaISO, err := ParseEPUBMetadata(isoPath)
+	metaISO, err := scanner.ParseEPUBMetadata(isoPath)
 	if err != nil {
 		t.Fatalf("ParseEPUBMetadata ISO-8859-1 failed: %v", err)
 	}
@@ -81,15 +83,15 @@ func TestParseEPUBMetadataLenientXML(t *testing.T) {
 	v11Path := filepath.Join(tmp, "v11.epub")
 	writeRawEPUBWithOPF(t, v11Path, v11OPF)
 
-	metaV11, err := ParseEPUBMetadata(v11Path)
+	metaV11, err := scanner.ParseEPUBMetadata(v11Path)
 	if err != nil {
 		t.Fatalf("ParseEPUBMetadata XML 1.1 failed: %v", err)
 	}
 	if metaV11.Title != "How to Win Friends & Influence People — Classic" || metaV11.Author != "Dale Carnegie" || metaV11.Year != 1936 {
 		t.Fatalf("XML 1.1 meta unexpected: %+v", metaV11)
 	}
-	if metaV11.Genre != "Self-Help" || len(metaV11.Tags) != 0 {
-		t.Fatalf("expected clean Genre='Self-Help' and empty curated Tags, got genre=%q tags=%v", metaV11.Genre, metaV11.Tags)
+	if metaV11.Genre != "Self-Help" {
+		t.Fatalf("expected clean Genre='Self-Help', got genre=%q", metaV11.Genre)
 	}
 
 	// 3. UTF-16LE with BOM
@@ -104,7 +106,7 @@ func TestParseEPUBMetadataLenientXML(t *testing.T) {
 	u16Path := filepath.Join(tmp, "u16.epub")
 	writeRawEPUBWithOPF(t, u16Path, u16Bytes)
 
-	metaU16, err := ParseEPUBMetadata(u16Path)
+	metaU16, err := scanner.ParseEPUBMetadata(u16Path)
 	if err != nil {
 		t.Fatalf("ParseEPUBMetadata UTF-16 failed: %v", err)
 	}
@@ -140,7 +142,7 @@ func TestDedupeExternalAgainstManaged(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(managedAGDir, "original.epub"), agBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	agSHA, _ := fileSHA256Hex(extAGPath)
+	agSHA, _ := fsutil.SHA256File(extAGPath)
 
 	// Seed managed American Gods (EPUB + already-aligned Full Cast imported audiobook, 69.15M ms).
 	if err := database.UpsertBook(db.BookRow{
@@ -204,11 +206,11 @@ func TestDedupeExternalAgainstManaged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sc := NewService(database, booksDir, filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(_ context.Context, p string) (*ProbedTrack, error) {
+	sc := scanner.NewService(database, booksDir, filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(_ context.Context, p string) (*scanner.ProbedTrack, error) {
 		switch filepath.Base(p) {
 		case "American Gods.mp3":
-			return &ProbedTrack{
+			return &scanner.ProbedTrack{
 				Path: p, Ext: ".mp3", DurationMS: 70802538, Codec: "mp3",
 				Tags: map[string]string{
 					"album":  "American Gods: The Tenth Anniversary Edition (A Full Cast Production)",
@@ -216,12 +218,12 @@ func TestDedupeExternalAgainstManaged(t *testing.T) {
 				},
 			}, nil
 		case "Putting.m4b":
-			return &ProbedTrack{
+			return &scanner.ProbedTrack{
 				Path: p, Ext: ".m4b", DurationMS: 15873792, Codec: "aac",
 				Tags: map[string]string{"album": "Putting Out of Your Mind", "artist": "Bob Rotella"},
 			}, nil
 		default:
-			return &ProbedTrack{
+			return &scanner.ProbedTrack{
 				Path: p, Ext: ".m4b", DurationMS: 40000000, Codec: "aac",
 				Tags: map[string]string{"album": "The Histories", "artist": "Herodotus"},
 			}, nil

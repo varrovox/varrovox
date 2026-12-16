@@ -1,12 +1,10 @@
 package library
 
 import (
-	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 type segmentsDoc struct {
@@ -314,18 +314,22 @@ type wsCollapser struct {
 	hasEmitted bool
 }
 
+func (c *wsCollapser) advanceRune(r rune) {
+	if unicode.IsSpace(r) {
+		if c.hasEmitted && !c.inSpace {
+			c.count++
+			c.inSpace = true
+		}
+	} else {
+		c.count++
+		c.inSpace = false
+		c.hasEmitted = true
+	}
+}
+
 func (c *wsCollapser) advance(s string) {
 	for _, r := range s {
-		if unicode.IsSpace(r) {
-			if c.hasEmitted && !c.inSpace {
-				c.count++
-				c.inSpace = true
-			}
-		} else {
-			c.count++
-			c.inSpace = false
-			c.hasEmitted = true
-		}
+		c.advanceRune(r)
 	}
 }
 
@@ -339,16 +343,7 @@ func (c *wsCollapser) advanceRunes(s string, maxRunes int) {
 			break
 		}
 		seen++
-		if unicode.IsSpace(r) {
-			if c.hasEmitted && !c.inSpace {
-				c.count++
-				c.inSpace = true
-			}
-		} else {
-			c.count++
-			c.inSpace = false
-			c.hasEmitted = true
-		}
+		c.advanceRune(r)
 	}
 }
 
@@ -409,16 +404,7 @@ func findTextPointAtCollapsedOffset(blk *domNode, targetOffset int) (*domNode, i
 					hitOff = runeIdx
 					return
 				}
-				if unicode.IsSpace(r) {
-					if c.hasEmitted && !c.inSpace {
-						c.count++
-						c.inSpace = true
-					}
-				} else {
-					c.count++
-					c.inSpace = false
-					c.hasEmitted = true
-				}
+				c.advanceRune(r)
 				runeIdx++
 			}
 			return
@@ -648,47 +634,16 @@ func pickSpanForOffset(ranges []segSpanRange, offset int) string {
 }
 
 func readEPUBEntry(epubPath, href string) ([]byte, error) {
-	zr, err := zip.OpenReader(epubPath)
-	if err != nil {
-		return nil, err
-	}
-	defer zr.Close()
 	want := strings.TrimPrefix(filepath.ToSlash(href), "/")
-	for _, f := range zr.File {
-		if f.Name == want {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(rc)
-		}
-	}
-	return nil, fmt.Errorf("entry %q not found in %s", href, epubPath)
+	return readZipEntryFromPath(epubPath, want, maxEPUBEntryReadBytes)
 }
 
 func readSegmentedXHTML(bookDir, spineHref string) ([]byte, error) {
 	rel := filepath.Join("xhtml", filepath.FromSlash(strings.TrimPrefix(spineHref, "/")))
-	if !isSafeSubpath(bookDir, rel) {
+	if !fsutil.IsSafeSubpath(bookDir, rel) {
 		return nil, fmt.Errorf("unsafe xhtml path %q", spineHref)
 	}
 	return os.ReadFile(filepath.Join(bookDir, rel))
-}
-
-func (s *Service) loadAlignment(slug string) (*AlignmentFile, error) {
-	dir, err := s.BookDir(slug)
-	if err != nil {
-		return nil, err
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "out", "alignment.json"))
-	if err != nil {
-		return nil, err
-	}
-	var a AlignmentFile
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return nil, err
-	}
-	return &a, nil
 }
 
 type blockGroup struct {
@@ -696,10 +651,6 @@ type blockGroup struct {
 	segs       []segmentEntry
 	fullNorm   string
 	fullRaw    string
-}
-
-func collapseSpace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }
 
 func groupSpineBlocks(segs []segmentEntry, spineIdx int) []blockGroup {
@@ -727,7 +678,7 @@ func groupSpineBlocks(segs []segmentEntry, spineIdx int) []blockGroup {
 		}
 		joined := b.String()
 		groups[i].fullNorm = normalizeMatchText(joined)
-		groups[i].fullRaw = collapseSpace(joined)
+		groups[i].fullRaw = textnorm.CleanWhitespace(joined)
 	}
 	return groups
 }
@@ -822,7 +773,7 @@ func (s *Service) ProgressToKoSyncXPointer(slug string, b *db.BookRow, p *db.Pro
 	// 1. Resolve sentence ID if missing (via alignment.json chapter_file + position_ms)
 	sentenceID := strings.TrimSpace(p.SentenceID)
 	if sentenceID == "" && p.ChapterFile != "" {
-		if align, err := s.loadAlignment(slug); err == nil && align != nil {
+		if align, err := s.ReadAlignment(slug); err == nil && align != nil {
 			for _, ch := range align.Chapters {
 				if ch.File == p.ChapterFile {
 					var lastID string
@@ -934,7 +885,7 @@ func (s *Service) ProgressToKoSyncXPointer(slug string, b *db.BookRow, p *db.Pro
 			for ord, blk := range origBlocks {
 				blkTxt := blk.fullText()
 				sc := blockMatchScore(normalizeMatchText(blkTxt), targetGroup.fullNorm)
-				if sc == 0 && targetGroup.fullNorm == "" && targetGroup.fullRaw != "" && collapseSpace(blkTxt) == targetGroup.fullRaw {
+				if sc == 0 && targetGroup.fullNorm == "" && targetGroup.fullRaw != "" && textnorm.CleanWhitespace(blkTxt) == targetGroup.fullRaw {
 					sc = 5000
 				}
 				if sc == 0 {
@@ -1215,7 +1166,7 @@ func (s *Service) KoSyncXPointerToProgress(slug, xpointer string) (chapterFile, 
 		groups := groupSpineBlocks(segDoc.Segments, spineIdx)
 		blkFullTxt := targetBlock.fullText()
 		targetNorm := normalizeMatchText(blkFullTxt)
-		targetRaw := collapseSpace(blkFullTxt)
+		targetRaw := textnorm.CleanWhitespace(blkFullTxt)
 		targetOrd := -1
 		if origBody != nil {
 			for i, b := range collectLeafTextBlocks(origBody) {
@@ -1282,8 +1233,8 @@ func (s *Service) KoSyncXPointerToProgress(slug, xpointer string) (chapterFile, 
 		return "", "", 0, false
 	}
 
-	// Resolve chapterFile + positionMS from alignment.json if rendered
-	if align, err := s.loadAlignment(slug); err == nil && align != nil {
+	// Resolve chapterFile + positionMS from alignment.json if rendered.
+	if align, err := s.ReadAlignment(slug); err == nil && align != nil {
 		type alignHit struct {
 			file    string
 			segID   string
@@ -1326,7 +1277,7 @@ func (s *Service) KoSyncXPointerToProgress(slug, xpointer string) (chapterFile, 
 
 	// Fallback for unrendered chapters: find which script/*.md file references this sentenceID
 	if dirErr == nil {
-		if cfg, err := readBookToml(filepath.Join(dir, "book.toml")); err == nil {
+		if cfg, err := ReadBookToml(filepath.Join(dir, "book.toml")); err == nil {
 			for _, ch := range cfg.Chapters {
 				raw, err := os.ReadFile(filepath.Join(dir, "script", ch.File))
 				if err == nil && scriptContainsSentenceID(raw, sentenceID) {

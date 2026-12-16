@@ -15,7 +15,6 @@
   } from '../lib/activity';
   import {
     api,
-    fmtRelativeTime,
     jobKindLabel,
     type BookSummary,
     type ClearableJobStatus,
@@ -23,7 +22,8 @@
     type RemoteWorkerInfo,
     type SeriesSummary,
   } from '../lib/api';
-  import { displayBookTitle } from '../lib/shelf';
+  import { displayBookTitle, fmtRelativeTime } from '../lib/format';
+  import { handleNavLink } from '../lib/router';
   import { slugRenames } from '../lib/slugRenames';
   import {
     Button,
@@ -77,6 +77,7 @@
   let cancelQueuedConfirmOpen = $state(false);
   let clearConfirmOpen = $state(false);
   let clearConfirmScope = $state<ClearJobsScope>('all');
+  let dialogRef = $state<Dialog | null>(null);
   let sheetScopeEl = $state<HTMLDivElement | null>(null);
   let pendingCancelFocus = $state<{
     id: string;
@@ -162,7 +163,6 @@
     clearJobsConfirmCopy(clearConfirmScope, { active: active.length, failed: failedCount })
   );
 
-  // Close the cancel confirmation if the job finishes before the user confirms.
   $effect(() => {
     if (!cancelConfirmOpen || !cancelConfirmJob) return;
     if (!active.some((j) => j.id === cancelConfirmJob!.id)) {
@@ -172,7 +172,6 @@
     }
   });
 
-  // Close the cancel-waiting confirmation if waiting jobs already drained.
   $effect(() => {
     if (!cancelQueuedConfirmOpen || cancellingQueued) return;
     if (queuedJobs.length === 0) {
@@ -180,7 +179,6 @@
     }
   });
 
-  // Close the clear confirmation if another tab already cleared the matching jobs.
   $effect(() => {
     if (!clearConfirmOpen || clearingScope) return;
     const empty = clearConfirmScope === 'failed' ? failedCount === 0 : finishedCount === 0;
@@ -222,11 +220,11 @@
   }
 
   function handleJobClick(e: MouseEvent, path: string) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     if (!onNavigate) return;
-    e.preventDefault();
-    open = false;
-    onNavigate(path);
+    handleNavLink(e, () => {
+      open = false;
+      onNavigate(path);
+    });
   }
 
   function workerStatusText(rw: RemoteWorkerInfo): string {
@@ -247,9 +245,9 @@
   }
 
   function shouldRestoreCancelFocus(triggerEl: HTMLElement | null): boolean {
+    if (focusIsLost()) return true;
     const ae = document.activeElement;
-    if (!ae || ae === document.body || ae === document.documentElement) return true;
-    if (triggerEl && (ae === triggerEl || triggerEl.contains(ae))) return true;
+    if (triggerEl && ae && (ae === triggerEl || triggerEl.contains(ae))) return true;
     return false;
   }
 
@@ -446,10 +444,7 @@
     if (!open) return;
     void tick().then(() => {
       if (focusIsLost()) {
-        const heading =
-          sheetScopeEl?.querySelector<HTMLElement>('.vv-dialog-title[tabindex="-1"]') ??
-          sheetScopeEl?.querySelector<HTMLElement>('dialog[open]');
-        heading?.focus({ preventScroll: true });
+        dialogRef?.focusTitle();
       }
     });
   }
@@ -496,7 +491,7 @@
             </span>
           </span>
         </span>
-        <span class="act-sr-only">{` — open ${target.destinationLabel}`}</span>
+        <span class="sr-only">{` — open ${target.destinationLabel}`}</span>
       </a>
     {:else}
       <div class="act-top">
@@ -553,7 +548,7 @@
 {/snippet}
 
 <div class="act-sheet-scope" bind:this={sheetScopeEl}>
-  <Dialog bind:open title="Activity and jobs" placement="end">
+  <Dialog bind:this={dialogRef} bind:open title="Activity and jobs" placement="end" width="wide">
     {#snippet headerAction()}
       {#if isAdmin && finishedCount > 0}
         <Button
@@ -642,7 +637,7 @@
                     {#if job.progress_msg}
                       <span class="act-item-msg">{job.progress_msg}</span>
                     {/if}
-                    <span class="act-sr-only">{` — open ${target.destinationLabel}`}</span>
+                    <span class="sr-only">{` — open ${target.destinationLabel}`}</span>
                   </a>
                 {:else}
                   <div class="act-top">
@@ -817,23 +812,10 @@
 <style>
   .act-sheet-scope {
     display: contents;
-    --dialog-side-w: var(--dialog-side-w-wide);
   }
 
   .act-focus-slot {
     display: contents;
-  }
-
-  .act-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .act-section-divided {

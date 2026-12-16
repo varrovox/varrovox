@@ -16,6 +16,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/discover"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -377,19 +378,19 @@ func TestStreamErrorSeriesSeparationAndDiacritics(t *testing.T) {
 	}
 
 	// 2. Series books with shared prefix must NOT collapse into the same NormKey
-	k1 := db.NormalizeBookMatchKey("The Lord of the Rings: The Fellowship of the Ring", "J. R. R. Tolkien")
-	k2 := db.NormalizeBookMatchKey("The Lord of the Rings: The Two Towers", "J. R. R. Tolkien")
+	k1 := textnorm.NormalizeBookMatchKey("The Lord of the Rings: The Fellowship of the Ring", "J. R. R. Tolkien")
+	k2 := textnorm.NormalizeBookMatchKey("The Lord of the Rings: The Two Towers", "J. R. R. Tolkien")
 	if k1 == k2 {
 		t.Fatalf("series volumes collapsed to same key: %q", k1)
 	}
 
 	// 3. Diacritics fold cleanly & multi-author comma lists preserve primary surname
-	m1 := db.NormalizeBookMatchKey("Les Misérables", "Victor Hugo")
-	m2 := db.NormalizeBookMatchKey("Les Miserables", "Hugo, Victor")
+	m1 := textnorm.NormalizeBookMatchKey("Les Misérables", "Victor Hugo")
+	m2 := textnorm.NormalizeBookMatchKey("Les Miserables", "Hugo, Victor")
 	if m1 != m2 {
 		t.Fatalf("expected diacritic-folded match: %q != %q", m1, m2)
 	}
-	if s := db.NormalizeAuthorSurname("George R. R. Martin, Gardner Dozois"); s != "martin" {
+	if s := textnorm.NormalizeAuthorSurname("George R. R. Martin, Gardner Dozois"); s != "martin" {
 		t.Fatalf("expected primary surname 'martin', got %q", s)
 	}
 
@@ -412,10 +413,10 @@ func TestStreamErrorSeriesSeparationAndDiacritics(t *testing.T) {
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("parse titled CSV: len=%d err=%v", len(entries), err)
 	}
-	if entries[0].Author != "Leo Tolstoy" || entries[0].NormKey != db.NormalizeBookMatchKey("War and Peace", "Leo Tolstoy") {
+	if entries[0].Author != "Leo Tolstoy" || entries[0].NormKey != textnorm.NormalizeBookMatchKey("War and Peace", "Leo Tolstoy") {
 		t.Fatalf("unexpected Tolstoy parse: %+v", entries[0])
 	}
-	if entries[1].Author != "Marcus Aurelius" || entries[1].NormKey != db.NormalizeBookMatchKey("Meditations", "Marcus Aurelius") {
+	if entries[1].Author != "Marcus Aurelius" || entries[1].NormKey != textnorm.NormalizeBookMatchKey("Meditations", "Marcus Aurelius") {
 		t.Fatalf("unexpected Marcus Aurelius parse: %+v", entries[1])
 	}
 }

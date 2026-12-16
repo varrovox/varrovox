@@ -13,7 +13,6 @@
     primaryLabel?: string;
     primaryBusy?: boolean;
     primaryDisabled?: boolean;
-    secondaryDisabled?: boolean;
     onSecondary: () => void;
     onPrimary: () => void;
   }
@@ -26,7 +25,6 @@
     primaryLabel = 'Save',
     primaryBusy = false,
     primaryDisabled = false,
-    secondaryDisabled = false,
     onSecondary,
     onPrimary,
   }: Props = $props();
@@ -56,7 +54,7 @@
         <div class="sb-actions">
           <Button
             variant="ghost"
-            disabled={secondaryDisabled || primaryBusy}
+            disabled={primaryBusy}
             onclick={onSecondary}
           >
             {secondaryLabel}
@@ -138,13 +136,12 @@
     flex-shrink: 0;
   }
 
-  :global(html.qs.has-save-bar .qs-toast-stack) {
-    bottom: calc(var(--tabbar-height) + var(--space-14) + var(--space-6) + env(safe-area-inset-bottom, 0px));
-    transition-property: none;
+  :global(html.has-save-bar) {
+    --vv-toast-bottom: calc(var(--tabbar-height) + var(--space-14) + var(--space-6) + env(safe-area-inset-bottom, 0px));
   }
 
-  :global(html.ios-standalone-clipped.has-save-bar .qs-toast-stack) {
-    bottom: calc(var(--tabbar-height) + var(--space-14) + var(--space-6));
+  :global(html.ios-standalone-clipped.has-save-bar) {
+    --vv-toast-bottom: calc(var(--tabbar-height) + var(--space-14) + var(--space-6));
   }
 
   @media (min-width: 640px) {
@@ -168,12 +165,12 @@
       padding: var(--space-3) var(--space-8);
     }
 
-    :global(html.qs.has-save-bar .qs-toast-stack) {
-      bottom: calc(var(--space-14) + var(--space-6) + env(safe-area-inset-bottom, 0px));
+    :global(html.has-save-bar) {
+      --vv-toast-bottom: calc(var(--space-14) + var(--space-6) + env(safe-area-inset-bottom, 0px));
     }
 
-    :global(html.ios-standalone-clipped.has-save-bar .qs-toast-stack) {
-      bottom: calc(var(--space-14) + var(--space-6));
+    :global(html.ios-standalone-clipped.has-save-bar) {
+      --vv-toast-bottom: calc(var(--space-14) + var(--space-6));
     }
   }
 </style>

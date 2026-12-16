@@ -1,13 +1,7 @@
 """Render narration scripts to chapter WAVs + M4As + alignment.json, plus `say` and `proof` clips."""
 from __future__ import annotations
 
-import contextlib
-import json
 import os
-import subprocess
-import sys
-import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -15,166 +9,21 @@ from typing import Callable
 import numpy as np
 import soundfile as sf
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    fcntl = None  # type: ignore[assignment]
-
-from .book import Book
-from .text import Lexicon, ScriptBlock, parse_script_blocks
+from .alignment import clamp_segments_to_duration, merge_and_write_alignment
+from .book import Book, emit_event, load_segments_index
+from .device import clear_device_cache, parse_voice_spec, validate_speed
+from .media import encode_chapter_m4a
+from .text import Lexicon, ScriptBlock, clean, parse_script_blocks
 from .tts import (
     SR,
     Kokoro,
-    clear_device_cache,
+    apply_edge_fade,
     flush_tts_cache_writes,
     maybe_prune_tts_cache_async,
     silence,
     soft_limit,
+    voice_for,
 )
-
-
-def voice_for(book: Book) -> tuple[Kokoro, Lexicon]:
-    m = book.meta
-    return Kokoro(m["voice"], m["lang"], float(m.get("speed", 1.0))), Lexicon(book.lexicon_paths(), m["lang"])
-
-
-def _load_segment_index(book: Book) -> dict[str, dict]:
-    if not book.segments_path.exists():
-        return {}
-    data = json.loads(book.segments_path.read_text(encoding="utf-8"))
-    return {s["id"]: s for s in data.get("segments", [])}
-
-
-_AAC_ENCODER_LOCK = threading.Lock()
-_AAC_ENCODER_CACHE: str | None = None
-
-
-def _select_aac_encoder() -> str:
-    """Prefer macOS hardware-accelerated CoreAudio `aac_at` when available (exact duration, ~2x faster)."""
-    global _AAC_ENCODER_CACHE
-    with _AAC_ENCODER_LOCK:
-        if _AAC_ENCODER_CACHE is not None:
-            return _AAC_ENCODER_CACHE
-        chosen = "aac"
-        if sys.platform == "darwin":
-            try:
-                r = subprocess.run(
-                    ["ffmpeg", "-hide_banner", "-encoders"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if r.returncode == 0 and " aac_at " in r.stdout:
-                    chosen = "aac_at"
-            except Exception:
-                pass
-        _AAC_ENCODER_CACHE = chosen
-        return chosen
-
-
-def encode_chapter_m4a(wav_path: Path, m4a_path: Path) -> int:
-    """Encode a chapter WAV to 64kbps mono AAC (.m4a) with exact duration and `-movflags +faststart`,
-    returning actual probed duration in milliseconds.
-    """
-    m4a_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = m4a_path.with_suffix(".tmp.m4a")
-    codec = _select_aac_encoder()
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(wav_path),
-        "-c:a", codec, "-b:a", "64k", "-ac", "1",
-        "-movflags", "+faststart",
-        str(tmp_path),
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode:
-        tmp_path.unlink(missing_ok=True)
-        raise SystemExit(f"ffmpeg chapter m4a encoding failed:\n{r.stderr[-2000:]}")
-    os.replace(tmp_path, m4a_path)
-    return probe_duration_ms(m4a_path, wav_fallback=wav_path)
-
-
-def encode_pcm_to_m4a(audio: np.ndarray, m4a_path: Path, *, sample_rate: int = SR) -> int:
-    """Stream float32 mono PCM directly into `ffmpeg` stdin -> 64kbps mono AAC (.m4a),
-    avoiding writing hundreds of MB of temporary uncompressed WAV audio to disk.
-    """
-    m4a_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = m4a_path.with_suffix(".tmp.m4a")
-    codec = _select_aac_encoder()
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "s16le", "-ar", str(int(sample_rate)), "-ac", "1",
-        "-i", "pipe:0",
-        "-c:a", codec, "-b:a", "64k", "-ac", "1",
-        "-movflags", "+faststart",
-        str(tmp_path),
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    stderr_chunks: list[bytes] = []
-
-    def _drain_stderr():
-        assert proc.stderr is not None
-        stderr_chunks.append(proc.stderr.read())
-
-    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-    err_thread.start()
-    broken_pipe = False
-    try:
-        assert proc.stdin is not None
-        chunk_samples = int(sample_rate) * 2  # ~96 KB per write
-        n = len(audio)
-        for off in range(0, n, chunk_samples):
-            seg = audio[off : off + chunk_samples]
-            pcm = np.clip(seg * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes()
-            try:
-                proc.stdin.write(pcm)
-            except BrokenPipeError:
-                broken_pipe = True
-                break
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
-    finally:
-        rc = proc.wait()
-        err_thread.join(timeout=5.0)
-        if proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
-
-    if rc != 0 or broken_pipe:
-        tmp_path.unlink(missing_ok=True)
-        err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")[-2000:]
-        raise SystemExit(f"ffmpeg piped chapter m4a encoding failed (rc={rc}):\n{err_text}")
-
-    os.replace(tmp_path, m4a_path)
-    dur_ms = probe_duration_ms(m4a_path)
-    if dur_ms <= 0 and len(audio) > 0:
-        dur_ms = round(len(audio) * 1000 / sample_rate)
-    return dur_ms
-
-
-def probe_duration_ms(audio_path: Path, wav_fallback: Path | None = None) -> int:
-    r = subprocess.run(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(audio_path),
-        ],
-        capture_output=True, text=True,
-    )
-    if r.returncode == 0 and r.stdout.strip():
-        try:
-            return round(float(r.stdout.strip()) * 1000)
-        except ValueError:
-            pass
-    if wav_fallback and wav_fallback.exists():
-        info = sf.info(wav_fallback)
-        return round(info.frames * 1000 / info.samplerate)
-    return 0
 
 
 def render_chapter(
@@ -277,72 +126,6 @@ def render_chapter(
     return soft_limit(out, in_place=True), aligned
 
 
-@contextlib.contextmanager
-def _alignment_file_lock(out_dir: Path):
-    """Cross-process advisory lock coordinating `alignment.json` writes between Python and Go."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if fcntl is None:
-        yield
-        return
-    lock_path = out_dir / ".alignment.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
-def _merge_and_write_alignment(book: Book, updated_chapters: dict[str, dict]):
-    """Atomically merge `updated_chapters` (keyed by chapter `file`) into `out/alignment.json`."""
-    book.alignment_path.parent.mkdir(parents=True, exist_ok=True)
-    with _alignment_file_lock(book.alignment_path.parent):
-        existing_by_file: dict[str, dict] = {}
-        if book.alignment_path.exists():
-            try:
-                old = json.loads(book.alignment_path.read_text(encoding="utf-8"))
-                for ch in old.get("chapters", []):
-                    if ch.get("file"):
-                        existing_by_file[ch["file"]] = ch
-            except Exception:
-                pass
-
-        existing_by_file.update(updated_chapters)
-        ordered_chapters = []
-        for idx, ch in enumerate(book.chapters, 1):
-            fname = ch["file"]
-            if fname in existing_by_file:
-                rec = dict(existing_by_file[fname])
-                rec["index"] = idx
-                rec["title"] = ch["title"]
-                ordered_chapters.append(rec)
-
-        doc = {
-            "version": 1,
-            "sample_rate": SR,
-            "voice": book.meta["voice"],
-            "lang": book.meta["lang"],
-            "speed": float(book.meta.get("speed", 1.0)),
-            "chapters": ordered_chapters,
-        }
-        fd, tmp_name = tempfile.mkstemp(dir=book.alignment_path.parent, suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(doc, f, ensure_ascii=False, indent=2)
-                f.write("\n")
-            os.replace(tmp_name, book.alignment_path)
-        except Exception:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
-
-
-def _emit_json(payload: dict):
-    print(json.dumps(payload, ensure_ascii=False), flush=True)
-
-
 def render(
     book: Book,
     only: set[int] | None = None,
@@ -354,8 +137,8 @@ def render(
         tts, lex = voice_for(book)
     else:
         lex = Lexicon(book.lexicon_paths(), book.meta["lang"])
-    send_ev = emit or (_emit_json if json_progress else None)
-    seg_index = _load_segment_index(book)
+    send_ev = emit or (emit_event if json_progress else None)
+    seg_index = load_segments_index(book)
     (book.out / "wav").mkdir(parents=True, exist_ok=True)
     (book.out / "audio").mkdir(parents=True, exist_ok=True)
 
@@ -407,17 +190,12 @@ def render(
         try:
             sf.write(tmp_wav, audio, SR, subtype="PCM_16", format="WAV")
             os.replace(tmp_wav, wav_path)
-        except Exception:
+        except BaseException:
             tmp_wav.unlink(missing_ok=True)
             raise
         wav_ms = round(len(audio) * 1000 / SR)
         m4a_ms = encode_chapter_m4a(wav_path, m4a_path)
-
-        # Clamp segment end_ms to actual encoded m4a duration
-        for seg in segments:
-            if m4a_ms > 0:
-                seg["start_ms"] = min(seg["start_ms"], m4a_ms)
-                seg["end_ms"] = min(seg["end_ms"], m4a_ms)
+        clamp_segments_to_duration(segments, m4a_ms)
 
         updated_chapters[ch["file"]] = {
             "index": i + 1,
@@ -429,8 +207,7 @@ def render(
             "duration_ms": m4a_ms,
             "segments": segments,
         }
-        # Persist incrementally so partial progress survives interruption
-        _merge_and_write_alignment(book, updated_chapters)
+        merge_and_write_alignment(book, updated_chapters, sample_rate=SR)
         flush_tts_cache_writes()
         maybe_prune_tts_cache_async()
 
@@ -477,29 +254,95 @@ def render(
     return summary
 
 
-def say(book: Book, text: str, raw: bool = False):
-    tts, lex = voice_for(book)
-    spoken = text if raw else lex.apply(text)
+def say(
+    book: Book,
+    text: str,
+    *,
+    raw: bool = False,
+    voice: str | None = None,
+    lang: str | None = None,
+    speed: float | None = None,
+    override: dict | None = None,
+    out_path: Path | str | None = None,
+    tts: Kokoro | None = None,
+) -> dict:
+    """Synthesize a single preview line with optional voice/override settings and write WAV."""
+    m = book.meta
+    eff_voice = voice or m["voice"]
+    parse_voice_spec(eff_voice)
+    eff_lang = lang or m["lang"]
+    eff_speed = validate_speed(speed if speed is not None else m.get("speed", 1.0))
+    extra_entries = [override] if isinstance(override, dict) and override.get("word") else None
+    if tts is None:
+        tts = Kokoro(eff_voice, eff_lang, eff_speed)
+
+    cleaned = clean(text)
+    if raw and not extra_entries:
+        spoken = cleaned
+    else:
+        lex_paths = [] if raw else book.lexicon_paths()
+        spoken = Lexicon(lex_paths, eff_lang, extra_entries=extra_entries).apply(cleaned)
+
     _, chunks = tts.phonemize(spoken)
-    print(" ".join(ps for _, ps in chunks))
-    book.out.mkdir(exist_ok=True)
-    sf.write(book.out / "say.wav", tts.speak(spoken), SR, subtype="PCM_16")
-    print(f"-> {book.out / 'say.wav'}")
+    if not chunks:
+        raise ValueError("No speakable text to synthesize")
+    parts = [apply_edge_fade(tts.synth(ps)) for _, ps in chunks]
+    audio = soft_limit(np.concatenate(parts))
+
+    dst = Path(out_path) if out_path else (book.out / "say.wav")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(dst, audio, SR, subtype="PCM_16")
+    return {
+        "phonemes": " ".join(ps for _, ps in chunks),
+        "audio_path": str(dst),
+        "duration_ms": round(len(audio) * 1000 / SR),
+    }
 
 
-def proof(book: Book, compare: bool = False):
-    """One clip with every lexicon example, so all pronunciation fixes can be checked in one listen."""
-    tts, lex = voice_for(book)
-    parts, listing = [silence(0.3)], []
+def proof(
+    book: Book,
+    *,
+    compare: bool = True,
+    voice: str | None = None,
+    lang: str | None = None,
+    speed: float | None = None,
+    out_path: Path | str | None = None,
+    tts: Kokoro | None = None,
+) -> dict:
+    """Synthesize one clip with every lexicon example so pronunciation fixes can be checked together."""
+    m = book.meta
+    eff_voice = voice or m["voice"]
+    parse_voice_spec(eff_voice)
+    eff_lang = lang or m["lang"]
+    eff_speed = validate_speed(speed if speed is not None else m.get("speed", 1.0))
+    if tts is None:
+        tts = Kokoro(eff_voice, eff_lang, eff_speed)
+
+    lex = Lexicon(book.lexicon_paths(), eff_lang)
+    parts: list[np.ndarray] = [silence(0.3)]
+    entries: list[dict] = []
     for e in lex.entries.values():
         if not e.example:
             continue
         if compare:
             parts += [tts.speak(e.example), silence(0.5)]
-        parts += [tts.speak(lex.apply(e.example)), silence(1.0)]
-        _, chunks = tts.phonemize(lex.apply(e.example))
-        listing.append(f"{e.word:18s} {e.example}\n{'':18s} {' '.join(ps for _, ps in chunks)}")
-    book.out.mkdir(exist_ok=True)
-    sf.write(book.out / "proof.wav", np.concatenate(parts), SR, subtype="PCM_16")
-    print("\n".join(listing))
-    print(f"-> {book.out / 'proof.wav'}" + ("  (each example: before, then after)" if compare else ""))
+        applied = lex.apply(e.example)
+        _, chunks = tts.phonemize(applied)
+        spoken_parts = [apply_edge_fade(tts.synth(ps)) for _, ps in chunks]
+        if spoken_parts:
+            parts += [np.concatenate(spoken_parts), silence(1.0)]
+        entries.append({
+            "word": e.word,
+            "example": e.example,
+            "phonemes": " ".join(ps for _, ps in chunks),
+        })
+
+    audio = soft_limit(np.concatenate(parts))
+    dst = Path(out_path) if out_path else (book.out / "proof.wav")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(dst, audio, SR, subtype="PCM_16")
+    return {
+        "audio_path": str(dst),
+        "entries": entries,
+        "duration_ms": round(len(audio) * 1000 / SR),
+    }

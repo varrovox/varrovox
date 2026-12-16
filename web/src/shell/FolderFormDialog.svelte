@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { api, type LibraryRootRow } from '../lib/api';
-  import { pushBackLayer } from '../lib/backStack';
+  import { isIMEComposing } from '../lib/format';
   import {
     Button,
     Dialog,
@@ -46,7 +46,6 @@
   let publishTarget = $state(false);
   let formEl = $state<HTMLDivElement | null>(null);
   let saving = $state(false);
-  let backTick = $state(0);
 
   type FolderAddDraft = {
     pathValue: string;
@@ -68,7 +67,6 @@
   let lastOpenedMode: 'add' | 'edit' = 'add';
   let clearedDraftOnSubmit = false;
 
-  // Inline directory browser (Add mode)
   let browseOpen = $state(false);
   let browseLoading = $state(false);
   let browsePath = $state('');
@@ -161,18 +159,6 @@
       browseOpen = false;
     }
     wasOpen = open;
-  });
-
-  $effect(() => {
-    void backTick;
-    if (!open) return;
-    return pushBackLayer(() => {
-      if (saving) {
-        backTick++;
-        return;
-      }
-      open = false;
-    });
   });
 
   async function focusPathInput() {
@@ -329,14 +315,14 @@
   }
 
   function handleFieldKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !saving) {
+    if (e.key === 'Enter' && !isIMEComposing(e) && !saving) {
       e.preventDefault();
       void handleSubmit();
     }
   }
 </script>
 
-<Dialog bind:open title={dialogTitle} dismissible={!saving}>
+<Dialog bind:open title={dialogTitle} busy={saving}>
   <div class="ff-form" bind:this={formEl}>
     {#if isEdit && root}
       <p class="ff-edit-path">{root.path}</p>
@@ -389,7 +375,7 @@
 
           {#if browseLoading && !browsePath}
             <div class="ff-browser-loading" role="status" aria-busy="true">
-              <span class="ff-sr-only">Reading folders</span>
+              <span class="sr-only">Reading folders</span>
               <Skeleton width="title" size="sm" />
               <Skeleton width="short" size="sm" />
             </div>
@@ -613,17 +599,5 @@
     line-height: var(--leading-normal);
     color: var(--color-danger);
     max-width: var(--prose-max);
-  }
-
-  .ff-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 </style>

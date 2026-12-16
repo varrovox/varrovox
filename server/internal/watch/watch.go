@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -15,14 +14,10 @@ import (
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/jobs"
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
-
-var audioExts = map[string]bool{
-	".m4b": true, ".m4a": true, ".mp3": true, ".opus": true, ".flac": true,
-	".ogg": true, ".oga": true, ".wav": true, ".aac": true, ".wma": true,
-}
 
 type cachedHash struct {
 	size    int64
@@ -45,6 +40,7 @@ type Watcher struct {
 	DB       *db.DB
 	Jobs     *jobs.Manager
 
+	scanMu    sync.Mutex
 	seenSize  map[string]int64
 	seenState map[string]dirSig
 	hashCache map[string]cachedHash
@@ -84,7 +80,7 @@ func (w *Watcher) Start() {
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		w.scanOnce()
+		w.ScanOnce()
 		t := time.NewTicker(w.Interval)
 		defer t.Stop()
 		for {
@@ -92,7 +88,7 @@ func (w *Watcher) Start() {
 			case <-w.stopCh:
 				return
 			case <-t.C:
-				w.scanOnce()
+				w.ScanOnce()
 			}
 		}
 	}()
@@ -105,11 +101,11 @@ func (w *Watcher) Close() {
 	w.wg.Wait()
 }
 
-func isAudioExt(name string) bool {
-	return audioExts[strings.ToLower(filepath.Ext(name))]
-}
-
-func (w *Watcher) scanOnce() {
+// ScanOnce runs one directory scan pass, updating size-stabilization tracking and
+// enqueuing any newly stabilized ebooks, audiobooks, or paired folders.
+func (w *Watcher) ScanOnce() {
+	w.scanMu.Lock()
+	defer w.scanMu.Unlock()
 	entries, err := os.ReadDir(w.Dir)
 	if err != nil {
 		return
@@ -128,8 +124,8 @@ func (w *Watcher) scanOnce() {
 		}
 
 		lower := strings.ToLower(name)
-		isEbook := library.IsUploadEbookExt(lower)
-		isAudio := isAudioExt(lower)
+		isEbook := fsutil.IsUploadEbookExt(lower)
+		isAudio := fsutil.IsAudioExt(lower)
 		if !isEbook && !isAudio {
 			continue
 		}
@@ -152,9 +148,9 @@ func (w *Watcher) scanOnce() {
 			sha = cached.sha
 		} else {
 			if isEbook {
-				sha, err = hashFile(full)
+				sha, err = fsutil.SHA256File(full)
 			} else {
-				sha, err = fastFingerprintFile(full)
+				sha, err = fsutil.FastFingerprintFile(full)
 			}
 			if err != nil {
 				continue
@@ -167,7 +163,7 @@ func (w *Watcher) scanOnce() {
 		}
 		if isEbook {
 			log.Printf("[watch] discovered new ebook: %s", name)
-			if _, err = w.Jobs.Enqueue("", "extract", map[string]any{
+			if _, err = w.Jobs.Enqueue("", model.JobKindExtract, map[string]any{
 				"epub":         full,
 				"watch_sha":    sha,
 				"source_title": strings.TrimSpace(strings.TrimSuffix(name, filepath.Ext(name))),
@@ -177,7 +173,7 @@ func (w *Watcher) scanOnce() {
 			}
 		} else {
 			log.Printf("[watch] discovered new standalone audiobook: %s", name)
-			if _, err = w.Jobs.Enqueue("", "import_audio", map[string]any{
+			if _, err = w.Jobs.Enqueue("", model.JobKindImportAudio, map[string]any{
 				"audio":        []string{full},
 				"watch_sha":    sha,
 				"watch_name":   name,
@@ -242,9 +238,9 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 			return nil
 		}
 		lower := strings.ToLower(base)
-		isStrictEbook := library.IsExternalEbookExt(lower)
-		isLooseDoc := !isStrictEbook && library.IsUploadEbookExt(lower)
-		isAudio := isAudioExt(lower)
+		isStrictEbook := fsutil.IsExternalEbookExt(lower)
+		isLooseDoc := !isStrictEbook && fsutil.IsUploadEbookExt(lower)
+		isAudio := fsutil.IsAudioExt(lower)
 		if !isStrictEbook && !isLooseDoc && !isAudio {
 			return nil
 		}
@@ -329,7 +325,7 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 			if ci != cj {
 				return !ci
 			}
-			ri, rj := library.EbookFormatRank(list[i].path), library.EbookFormatRank(list[j].path)
+			ri, rj := fsutil.EbookFormatRank(list[i].path), fsutil.EbookFormatRank(list[j].path)
 			if ri != rj {
 				return ri < rj
 			}
@@ -342,7 +338,7 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 	switch {
 	case len(strictEbooks) > 0 && len(audios) > 0:
 		log.Printf("[watch] discovered paired ebook+audiobook folder: %s (%d ebook, %d audio)", dirName, len(strictEbooks), len(audios))
-		if _, err := w.Jobs.Enqueue("", "align", map[string]any{
+		if _, err := w.Jobs.Enqueue("", model.JobKindAlign, map[string]any{
 			"epub":         strictEbooks[0].path,
 			"audio":        []string{dirPath},
 			"watch_sha":    sha,
@@ -354,7 +350,7 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 		}
 	case len(audios) > 0:
 		log.Printf("[watch] discovered multi-file audiobook folder: %s (%d files)", dirName, len(audios))
-		if _, err := w.Jobs.Enqueue("", "import_audio", map[string]any{
+		if _, err := w.Jobs.Enqueue("", model.JobKindImportAudio, map[string]any{
 			"audio":        []string{dirPath},
 			"watch_sha":    sha,
 			"watch_name":   dirName,
@@ -365,7 +361,7 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 		}
 	case len(strictEbooks) > 0:
 		log.Printf("[watch] discovered ebook in folder: %s", dirName)
-		if _, err := w.Jobs.Enqueue("", "extract", map[string]any{
+		if _, err := w.Jobs.Enqueue("", model.JobKindExtract, map[string]any{
 			"epub":         strictEbooks[0].path,
 			"watch_sha":    sha,
 			"source_title": dirName,
@@ -375,7 +371,7 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 		}
 	case len(looseDocs) > 0:
 		log.Printf("[watch] discovered document in folder: %s", dirName)
-		if _, err := w.Jobs.Enqueue("", "extract", map[string]any{
+		if _, err := w.Jobs.Enqueue("", model.JobKindExtract, map[string]any{
 			"epub":         looseDocs[0].path,
 			"watch_sha":    sha,
 			"source_title": dirName,
@@ -392,98 +388,6 @@ func (w *Watcher) scanDirectoryEntry(dirPath, dirName string) {
 	}
 }
 
-// ExportArtifact copies a packaged `.m4b` or Readaloud `.epub` into `destRoot` preserving its
-// `<Author>/<Title (Year)>/<File>` relative path under `formatRoot` (e.g. `out/m4b` or `out/readaloud`).
-func ExportArtifact(srcPath, formatRoot, destRoot string) (string, error) {
-	if destRoot == "" {
-		return "", fmt.Errorf("export destination directory is not configured")
-	}
-	rel, err := filepath.Rel(formatRoot, srcPath)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		rel = filepath.Base(srcPath)
-	}
-	dst := filepath.Join(destRoot, rel)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return "", err
-	}
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return "", err
-	}
-	defer src.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".varrovox-export-*.tmp")
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	if _, err := io.Copy(tmp, src); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return "", err
-	}
-	_ = os.Chmod(tmpName, 0o644)
-	if err := os.Rename(tmpName, dst); err != nil {
-		os.Remove(tmpName)
-		return "", err
-	}
-	return dst, nil
-}
-
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// fastFingerprintFile hashes file size + first 64 KB + last 64 KB so gigabyte audiobooks
-// on NAS/ZFS fingerprint in milliseconds while detecting real content changes.
-func fastFingerprintFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "v1:%d:", st.Size())
-	const sampleBytes = 64 * 1024
-	if st.Size() <= sampleBytes*2 {
-		if _, err := io.Copy(h, f); err != nil {
-			return "", err
-		}
-		return hex.EncodeToString(h.Sum(nil)), nil
-	}
-	buf := make([]byte, sampleBytes)
-	if n, err := io.ReadFull(f, buf); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return "", err
-	} else {
-		_, _ = h.Write(buf[:n])
-	}
-	if _, err := f.Seek(st.Size()-sampleBytes, io.SeekStart); err != nil {
-		return "", err
-	}
-	if n, err := io.ReadFull(f, buf); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return "", err
-	} else {
-		_, _ = h.Write(buf[:n])
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
 func fingerprintDir(dirPath string, relFiles []string) (string, error) {
 	sorted := append([]string(nil), relFiles...)
 	sort.Strings(sorted)
@@ -491,7 +395,7 @@ func fingerprintDir(dirPath string, relFiles []string) (string, error) {
 	_, _ = fmt.Fprint(h, "dir-v1:")
 	for _, rel := range sorted {
 		full := filepath.Join(dirPath, rel)
-		fp, err := fastFingerprintFile(full)
+		fp, err := fsutil.FastFingerprintFile(full)
 		if err != nil {
 			return "", err
 		}

@@ -1,7 +1,10 @@
 import {
   api,
   ApiError,
+  bookCoverUrl,
+  isAuthExpired,
   isNetworkError,
+  makeClientId,
   type AlignmentFile,
   type AlignmentTrack,
   type AnnotationRow,
@@ -11,7 +14,7 @@ import {
   type ProgressRow,
   type ServerMeta,
 } from './api';
-import { needsCompatAAC } from './audioClips';
+import { buildAudioStreamUrl, getChapterClips, needsCompatAAC } from './audioClips';
 import {
   audioBlobKey,
   coverBlobKey,
@@ -110,12 +113,8 @@ function collectUniqueAudioFiles(alignment: AlignmentFile | null | undefined): U
     add(t.file, t.file, t.duration_ms);
   }
   for (const ch of alignment.chapters || []) {
-    if (ch.clips && ch.clips.length > 0) {
-      for (const clip of ch.clips) {
-        add(clip.track_file, ch.title, ch.duration_ms);
-      }
-    } else if (ch.audio) {
-      add(ch.audio, ch.title, ch.duration_ms);
+    for (const clip of getChapterClips(ch)) {
+      add(clip.track_file, ch.title, ch.duration_ms);
     }
   }
   return items;
@@ -243,22 +242,14 @@ function newerProgress<P extends ProgressStamp>(a: P, b: P): P {
   return Number.isFinite(ta) && (!Number.isFinite(tb) || ta > tb) ? a : b;
 }
 
-/** 401: signed out (e.g. the Cloudflare Access session expired). Not a verdict on the write itself. */
-function isAuthExpired(e: unknown): boolean {
-  return e instanceof ApiError && e.status === 401;
+function logIdbError(op: string, err: unknown): void {
+  console.warn(`[offline] ${op} failed`, err);
 }
 
 // Statuses that mean the server will never accept this queued write: bad payload, target
 // deleted, too large, or failed validation. Everything else (401, 403, 409, 429, 5xx) may
 // succeed later, so the op stays queued rather than discarding the user's progress or notes.
 const PERMANENT_SYNC_FAILURES = new Set([400, 404, 410, 413, 422]);
-
-function makeLocalId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `local-${crypto.randomUUID()}`;
-  }
-  return `local-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
 function friendlyStorageError(err: unknown): string {
   if (err && typeof err === 'object' && 'name' in err) {
@@ -277,9 +268,9 @@ function friendlyStorageError(err: unknown): string {
 class OfflineManager {
   supported = $state(isIndexedDBAvailable());
   ready = $state(false);
-  online = $state(typeof navigator === 'undefined' ? true : navigator.onLine);
-  serverReachable = $state(typeof navigator === 'undefined' ? true : navigator.onLine);
-  currentUserId = $state('default');
+  private online = $state(typeof navigator === 'undefined' ? true : navigator.onLine);
+  private serverReachable = $state(typeof navigator === 'undefined' ? true : navigator.onLine);
+  private currentUserId = $state('default');
   savedBooks = $state<Record<string, OfflineBookSummary>>({});
   activeDownloads = $state<Record<string, DownloadProgress>>({});
   pendingSyncCount = $state(0);
@@ -360,7 +351,7 @@ class OfflineManager {
       if (r.status === 'downloading' && !this.controllers.has(r.slug)) {
         const epubReady = r.has_epub || r.detail.summary.has_epub === false;
         r.status = epubReady && Object.keys(r.audio_files || {}).length >= r.expected_audio_count ? 'complete' : 'partial';
-        await idbPutBook(r).catch(() => {});
+        await idbPutBook(r).catch((e) => logIdbError('downgrade downloading book', e));
       }
       map[r.slug] = toSummary(r);
       totalBytes += r.total_bytes || 0;
@@ -418,37 +409,23 @@ class OfflineManager {
     }
   }
 
-  // Metadata caches for cold-boot offline launch
   async cacheServerMeta(meta: ServerMeta): Promise<void> {
     if (!this.supported) return;
     this.setCurrentUser(meta.current_user?.id || 'default');
     try {
       await idbPutMetaCache('server_meta', meta);
-    } catch {}
+    } catch (e) {
+      logIdbError('cacheServerMeta', e);
+    }
   }
 
   async getCachedServerMeta(): Promise<ServerMeta | null> {
     if (!this.supported) return null;
     try {
       return await idbGetMetaCache<ServerMeta>('server_meta');
-    } catch {
+    } catch (e) {
+      logIdbError('getCachedServerMeta', e);
       return null;
-    }
-  }
-
-  async cacheBooksSnapshot(books: BookSummary[]): Promise<void> {
-    if (!this.supported) return;
-    try {
-      await idbPutMetaCache('books_snapshot', books);
-    } catch {}
-  }
-
-  async getCachedBooksSnapshot(): Promise<BookSummary[]> {
-    if (!this.supported) return [];
-    try {
-      return (await idbGetMetaCache<BookSummary[]>('books_snapshot')) || [];
-    } catch {
-      return [];
     }
   }
 
@@ -544,6 +521,57 @@ class OfflineManager {
 
   private updateSavedEntry(rec: OfflineBookRecord) {
     this.savedBooks = { ...this.savedBooks, [rec.slug]: toSummary(rec) };
+  }
+
+  private async storeAudioBlob(slug: string, fname: string, res: Response): Promise<OfflineAudioEntry> {
+    const ctype = guessAudioMime(fname, res.headers.get('content-type'));
+    const { blob: ablob } = await responseToTypedBlob(res, ctype);
+    await idbPutBlob({
+      key: audioBlobKey(slug, fname),
+      slug,
+      kind: 'audio',
+      blob: ablob,
+      bytes: ablob.size,
+      content_type: ctype,
+    });
+    return {
+      fname,
+      bytes: ablob.size,
+      content_type: ctype,
+      last_modified: res.headers.get('last-modified') || undefined,
+      downloaded_at: new Date().toISOString(),
+    };
+  }
+
+  private handleOnlineWriteError(e: unknown, rethrowNonAuth: boolean): boolean {
+    if (isNetworkError(e)) {
+      this.setServerReachable(false);
+      return true;
+    }
+    if (isAuthExpired(e)) {
+      // Signed out: fall through and queue it, same as an offline write.
+      return true;
+    }
+    if (rethrowNonAuth) throw e;
+    return false;
+  }
+
+  private async clearCachedProgress(slug: string): Promise<void> {
+    if (!this.supported || !this.savedBooks[slug]) return;
+    try {
+      await idbUpdateBook(slug, (rec) =>
+        rec && {
+          ...rec,
+          detail: {
+            ...rec.detail,
+            summary: { ...rec.detail.summary, progress: null },
+            progress: null,
+          },
+        }
+      );
+    } catch (e) {
+      logIdbError('clearCachedProgress', e);
+    }
   }
 
   cancelDownload(slug: string) {
@@ -678,10 +706,9 @@ class OfflineManager {
       record.total_bytes = computeTotalBytes(record);
       await checkpoint();
 
-      // Cover image (best effort)
       if (detail.summary.cover_path && (!record.has_cover || opts?.forceRefresh)) {
         try {
-          const cres = await fetch(`/api/books/${encodeURIComponent(slug)}/cover`, { signal });
+          const cres = await fetch(bookCoverUrl(slug), { signal });
           if (cres.ok) {
             const { blob: cblob, contentType: ctype } = await responseToTypedBlob(cres, 'image/jpeg', {
               expectImage: true,
@@ -703,7 +730,6 @@ class OfflineManager {
         }
       }
 
-      // Segmented EPUB (skipped for standalone audio-only audiobooks)
       if (detail.summary.has_epub !== false && (!record.has_epub || opts?.forceRefresh)) {
         if (detail.summary.epub_extracted === false) {
           throw new Error('Open or prepare this external EPUB once before saving it offline.');
@@ -735,7 +761,6 @@ class OfflineManager {
         await checkpoint();
       }
 
-      // Remove stale audio blobs (including all previous-voice blobs when voice/lang/speed changed)
       const keepFnames = new Set(uniqueAudioItems.map((it) => it.fname));
       const priorAudioFnames = new Set([
         ...Object.keys(existing?.audio_files || {}),
@@ -779,7 +804,6 @@ class OfflineManager {
         const prevDur = existingUniqueDur.get(fname);
         const sameDuration = prevDur !== undefined && prevDur === item.duration_ms;
 
-        // Resuming partial download: if blob already exists & duration matches & not forced, skip network completely
         if (prev && !forceAudioCheck && sameDuration) {
           const exists = await idbHasBlob(audioBlobKey(slug, fname));
           if (exists) {
@@ -794,59 +818,23 @@ class OfflineManager {
           headers['If-Modified-Since'] = prev.last_modified;
         }
 
-        const audioURL = `/api/books/${encodeURIComponent(slug)}/audio/${encodeURIComponent(fname)}${item.compatAAC ? '?compat=aac' : ''}`;
+        const audioURL = buildAudioStreamUrl(slug, fname, undefined, item.compatAAC);
         updateAudioProgress(`Downloading ${item.label} (${completed}/${total})…`);
-        const ares = await fetch(audioURL, { signal, headers, cache: 'no-store' });
+        let bodyRes = await fetch(audioURL, { signal, headers, cache: 'no-store' });
 
-        if (ares.status === 304 && prev) {
-          // Unchanged on server; confirm blob is still present in IDB
-          const exists = await idbHasBlob(audioBlobKey(slug, fname));
-          if (exists) {
+        if (bodyRes.status === 304 && prev) {
+          if (await idbHasBlob(audioBlobKey(slug, fname))) {
             completed++;
             updateAudioProgress(`Up to date: ${item.label} (${completed}/${total})`);
             continue;
           }
-          // Blob missing unexpectedly: fetch full body
-          const retryRes = await fetch(audioURL, { signal, cache: 'no-store' });
-          if (!retryRes.ok) throw new Error(`Audio download failed for ${item.label} (HTTP ${retryRes.status})`);
-          const ctype = guessAudioMime(fname, retryRes.headers.get('content-type'));
-          const { blob: ablob } = await responseToTypedBlob(retryRes, ctype);
-          await idbPutBlob({
-            key: audioBlobKey(slug, fname),
-            slug,
-            kind: 'audio',
-            blob: ablob,
-            bytes: ablob.size,
-            content_type: ctype,
-          });
-          record.audio_files[fname] = {
-            fname,
-            bytes: ablob.size,
-            content_type: ctype,
-            last_modified: retryRes.headers.get('last-modified') || undefined,
-            downloaded_at: new Date().toISOString(),
-          };
-        } else if (ares.ok) {
-          const ctype = guessAudioMime(fname, ares.headers.get('content-type'));
-          const { blob: ablob } = await responseToTypedBlob(ares, ctype);
-          await idbPutBlob({
-            key: audioBlobKey(slug, fname),
-            slug,
-            kind: 'audio',
-            blob: ablob,
-            bytes: ablob.size,
-            content_type: ctype,
-          });
-          record.audio_files[fname] = {
-            fname,
-            bytes: ablob.size,
-            content_type: ctype,
-            last_modified: ares.headers.get('last-modified') || undefined,
-            downloaded_at: new Date().toISOString(),
-          };
-        } else {
-          throw new Error(`Audio download failed for ${item.label} (HTTP ${ares.status})`);
+          bodyRes = await fetch(audioURL, { signal, cache: 'no-store' });
         }
+
+        if (!bodyRes.ok) {
+          throw new Error(`Audio download failed for ${item.label} (HTTP ${bodyRes.status})`);
+        }
+        record.audio_files[fname] = await this.storeAudioBlob(slug, fname, bodyRes);
 
         record.total_bytes = computeTotalBytes(record);
         record.updated_at = new Date().toISOString();
@@ -870,12 +858,12 @@ class OfflineManager {
           record.status = 'partial';
           record.total_bytes = computeTotalBytes(record);
           record.updated_at = new Date().toISOString();
-          await checkpoint().catch(() => {});
+          await checkpoint().catch((err) => logIdbError('saveBookOffline partial checkpoint', err));
         } else {
-          await idbDeleteBookAndBlobs(slug).catch(() => {});
-          await this.reloadIndex().catch(() => {});
+          await idbDeleteBookAndBlobs(slug).catch((err) => logIdbError('saveBookOffline cleanup', err));
+          await this.reloadIndex().catch((err) => logIdbError('saveBookOffline reloadIndex', err));
         }
-        await this.refreshStorageStats().catch(() => {});
+        await this.refreshStorageStats().catch((err) => logIdbError('saveBookOffline refreshStorageStats', err));
       }
       if (e?.name === 'AbortError' || signal.aborted) {
         return null;
@@ -900,32 +888,14 @@ class OfflineManager {
       const fname = alignCh.audio.split('/').pop() || '';
       if (!fname) return false;
 
-      const res = await fetch(
-        `/api/books/${encodeURIComponent(slug)}/audio/${encodeURIComponent(fname)}?v=${Date.now()}`,
-        { cache: 'no-store' }
-      );
-      if (!res.ok) return false;
-      const ctype = guessAudioMime(fname, res.headers.get('content-type'));
-      const { blob: ablob } = await responseToTypedBlob(res, ctype);
-
-      await idbPutBlob({
-        key: audioBlobKey(slug, fname),
-        slug,
-        kind: 'audio',
-        blob: ablob,
-        bytes: ablob.size,
-        content_type: ctype,
+      const res = await fetch(buildAudioStreamUrl(slug, fname, Date.now(), false), {
+        cache: 'no-store',
       });
+      if (!res.ok) return false;
 
       // Apply onto the row as stored now, not the copy read before the fetch above: the
       // reader may have saved progress or notes in the meantime.
-      const entry: OfflineAudioEntry = {
-        fname,
-        bytes: ablob.size,
-        content_type: ctype,
-        last_modified: res.headers.get('last-modified') || undefined,
-        downloaded_at: new Date().toISOString(),
-      };
+      const entry = await this.storeAudioBlob(slug, fname, res);
       const saved = await idbUpdateBook(slug, (cur) => {
         if (!cur) return null;
         const next: OfflineBookRecord = {
@@ -993,7 +963,9 @@ class OfflineManager {
         return next;
       });
       if (saved) this.updateSavedEntry(saved);
-    } catch {}
+    } catch (e) {
+      logIdbError('syncCachedBookMetadata', e);
+    }
   }
 
   async removeBookOffline(slug: string): Promise<void> {
@@ -1026,7 +998,9 @@ class OfflineManager {
           },
         }
       );
-    } catch {}
+    } catch (e) {
+      logIdbError('updateCachedProgress', e);
+    }
   }
 
   async saveProgress(
@@ -1037,7 +1011,6 @@ class OfflineManager {
     const userId = this.currentUserId || 'default';
     const finishedAt = p.finished ? p.finished_at || now : '';
 
-    // Always mirror into local offline book record if present
     if (this.supported && this.savedBooks[slug]) {
       try {
         await idbUpdateBook(slug, (rec) =>
@@ -1056,7 +1029,9 @@ class OfflineManager {
             },
           }
         );
-      } catch {}
+      } catch (e) {
+        logIdbError('saveProgress cache write', e);
+      }
     }
 
     const opId = `progress:${userId}:${slug}`;
@@ -1077,16 +1052,10 @@ class OfflineManager {
         }
         return res.progress || null;
       } catch (e) {
-        if (isNetworkError(e)) {
-          this.setServerReachable(false);
-        } else if (!isAuthExpired(e)) {
-          return null;
-        }
-        // Signed out: fall through and queue it, same as an offline write.
+        if (!this.handleOnlineWriteError(e, false)) return null;
       }
     }
 
-    // Queue progress for later conflict-safe sync
     if (this.supported) {
       const op: SyncOp = {
         id: opId,
@@ -1101,7 +1070,7 @@ class OfflineManager {
         updated_at: now,
         created_at: now,
       };
-      await idbPutSyncOp(op).catch(() => {});
+      await idbPutSyncOp(op).catch((e) => logIdbError('queue progress sync op', e));
       await this.refreshPendingCount();
     }
     return null;
@@ -1141,20 +1110,7 @@ class OfflineManager {
     const userId = this.currentUserId || 'default';
     const opId = `progress:${userId}:${slug}`;
 
-    if (this.supported && this.savedBooks[slug]) {
-      try {
-        await idbUpdateBook(slug, (rec) =>
-          rec && {
-            ...rec,
-            detail: {
-              ...rec.detail,
-              summary: { ...rec.detail.summary, progress: null },
-              progress: null,
-            },
-          }
-        );
-      } catch {}
-    }
+    await this.clearCachedProgress(slug);
 
     if (!this.isOffline) {
       try {
@@ -1166,11 +1122,7 @@ class OfflineManager {
         }
         return { offlineQueued: false };
       } catch (e) {
-        if (isNetworkError(e)) {
-          this.setServerReachable(false);
-        } else if (!isAuthExpired(e)) {
-          throw e;
-        }
+        this.handleOnlineWriteError(e, true);
       }
     }
 
@@ -1181,7 +1133,7 @@ class OfflineManager {
         user_id: userId,
         slug,
         created_at: now,
-      }).catch(() => {});
+      }).catch((e) => logIdbError('queue progress_reset sync op', e));
       await this.refreshPendingCount();
     }
     return { offlineQueued: true };
@@ -1206,11 +1158,7 @@ class OfflineManager {
         await this.updateCachedAnnotations(slug, (prev) => [row, ...prev.filter((a) => a.id !== row.id)]);
         return { row, offlineQueued: false };
       } catch (e) {
-        if (isNetworkError(e)) {
-          this.setServerReachable(false);
-        } else if (!isAuthExpired(e)) {
-          throw e;
-        }
+        this.handleOnlineWriteError(e, true);
       }
     }
 
@@ -1218,7 +1166,7 @@ class OfflineManager {
       throw new Error('Offline storage unavailable');
     }
     const now = new Date().toISOString();
-    const localId = makeLocalId();
+    const localId = makeClientId('local');
     const row: AnnotationRow = {
       id: localId,
       user_id: userId,
@@ -1262,11 +1210,7 @@ class OfflineManager {
         );
         return { offlineQueued: false };
       } catch (e) {
-        if (isNetworkError(e)) {
-          this.setServerReachable(false);
-        } else if (!isAuthExpired(e)) {
-          throw e;
-        }
+        this.handleOnlineWriteError(e, true);
       }
     }
 
@@ -1331,11 +1275,7 @@ class OfflineManager {
         await this.updateCachedAnnotations(slug, (prev) => prev.filter((a) => a.id !== id));
         return { offlineQueued: false };
       } catch (e) {
-        if (isNetworkError(e)) {
-          this.setServerReachable(false);
-        } else if (!isAuthExpired(e)) {
-          throw e;
-        }
+        this.handleOnlineWriteError(e, true);
       }
     }
 
@@ -1367,7 +1307,9 @@ class OfflineManager {
     if (!this.supported) return;
     try {
       await idbUpdateBook(slug, (rec) => rec && { ...rec, annotations: fn(rec.annotations || []) });
-    } catch {}
+    } catch (e) {
+      logIdbError('updateCachedAnnotations', e);
+    }
   }
 
   async flushSyncQueue(opts?: { slug?: string }): Promise<{
@@ -1432,39 +1374,15 @@ class OfflineManager {
             this.setServerReachable(true);
             await idbDeleteSyncOpIfUnchanged(op.id, op.created_at);
             if (!res.skipped) syncedProgress++;
-            if (res.progress && this.savedBooks[op.slug]) {
-              const serverProgress = res.progress;
-              await idbUpdateBook(
-                op.slug,
-                (rec) =>
-                  rec && {
-                    ...rec,
-                    detail: {
-                      ...rec.detail,
-                      progress: newerProgress(rec.detail.progress, serverProgress),
-                    },
-                  }
-              );
+            if (res.progress) {
+              await this.updateCachedProgress(op.slug, res.progress);
             }
           } else if (op.kind === 'progress_reset') {
             await api.deleteProgress(op.slug);
             this.setServerReachable(true);
             await idbDeleteSyncOpIfUnchanged(op.id, op.created_at);
             syncedProgress++;
-            if (this.savedBooks[op.slug]) {
-              await idbUpdateBook(
-                op.slug,
-                (rec) =>
-                  rec && {
-                    ...rec,
-                    detail: {
-                      ...rec.detail,
-                      summary: { ...rec.detail.summary, progress: null },
-                      progress: null,
-                    },
-                  }
-              );
-            }
+            await this.clearCachedProgress(op.slug);
           } else if (op.kind === 'annotation_create') {
             const created = await api.createAnnotation(op.slug, op.payload);
             this.setServerReachable(true);

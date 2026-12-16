@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 type App struct {
@@ -222,18 +222,8 @@ func (a *App) cmdWhoami(ctx context.Context, args []string) error {
 		return err
 	}
 	var meta struct {
-		AuthMode    string `json:"auth_mode"`
-		CurrentUser struct {
-			ID          string   `json:"id"`
-			DisplayName string   `json:"display_name"`
-			Role        string   `json:"role"`
-			IsAdmin     bool     `json:"is_admin"`
-			AllowedTags []string `json:"allowed_tags"`
-			CanDiscover bool     `json:"can_discover"`
-			TokenID     string   `json:"token_id,omitempty"`
-			TokenScope  string   `json:"token_scope,omitempty"`
-		} `json:"current_user"`
-		BookCount int `json:"book_count"`
+		AuthMode    string                `json:"auth_mode"`
+		CurrentUser model.CurrentUserInfo `json:"current_user"`
 	}
 	if err := c.DoJSON(ctx, http.MethodGet, "/api/meta", nil, &meta); err != nil {
 		return err
@@ -273,7 +263,7 @@ func (a *App) cmdWhoami(ctx context.Context, args []string) error {
 }
 
 func (a *App) cmdConfig(args []string) error {
-	if len(args) == 0 || (a.Global.Help && len(args) == 0) {
+	if len(args) == 0 {
 		fmt.Fprint(a.Out, `Usage: vv config <subcommand>
 
 Subcommands:
@@ -319,7 +309,7 @@ Subcommands:
 			profName = strings.TrimSpace(cf.DefaultProfile)
 		}
 		if profName == "" {
-			profName = "home"
+			profName = defaultProfileName
 		}
 		prof := cf.Profiles[profName]
 		if a.Global.URL != "" {
@@ -555,7 +545,7 @@ func (a *App) cmdAPI(ctx context.Context, args []string) error {
 	return writeRaw(a.Out, raw)
 }
 
-func (a *App) handleMaybeWaitJob(ctx context.Context, c *Client, job *db.JobRow, wait bool) error {
+func (a *App) handleMaybeWaitJob(ctx context.Context, c *Client, job *model.JobRow, wait bool) error {
 	if job == nil {
 		return a.emit(map[string]any{"ok": true}, nil)
 	}
@@ -569,7 +559,7 @@ func (a *App) handleMaybeWaitJob(ctx context.Context, c *Client, job *db.JobRow,
 	return a.emitJob(job)
 }
 
-func (a *App) emitJob(j *db.JobRow) error {
+func (a *App) emitJob(j *model.JobRow) error {
 	return a.emit(j, func() error {
 		return a.emitKV([][2]string{
 			{"Job ID", j.ID},

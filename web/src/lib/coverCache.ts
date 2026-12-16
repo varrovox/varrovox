@@ -5,7 +5,7 @@ const loadedCoverUrls = new BoundedCache<string, true>(MAX_LOADED_COVERS);
 
 function isCacheableCoverUrl(src?: string | null): src is string {
   if (!src) return false;
-  // blob: URLs are created per-screen for offline covers and revoked on unmount.
+  // blob: URLs are ephemeral object URLs managed by CoverStore and revoked on offline removal or invalidation.
   return !src.startsWith('blob:');
 }
 

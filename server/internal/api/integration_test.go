@@ -13,6 +13,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/prep"
@@ -76,23 +77,26 @@ func TestRealServerWithWarmLocalWorkerAndEmbeddedSPA(t *testing.T) {
 		RootDir:           root,
 		BooksDir:          booksDir,
 		LexiconsDir:       filepath.Join(root, "lexicons"),
-		CacheDir:          filepath.Join(root, "cache"),
+		CacheDir:          filepath.Join(tmpDir, "cache"),
 		DBPath:            tmpDB,
 		PythonBin:         pythonBin,
-		WorkerIdleTimeout: 2 * time.Second,
+		WorkerIdleTimeout: 500 * time.Millisecond,
 	}
 	lib := &library.Service{BooksDir: cfg.BooksDir, LexiconsDir: cfg.LexiconsDir, DB: database}
 	if err := lib.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
-	hub := jobs.NewHub()
-	w := worker.NewLocalWorker(cfg.PythonBin, cfg.RootDir, cfg.BooksDir, cfg.LexiconsDir, cfg.CacheDir, cfg.WorkerIdleTimeout)
+	hub := events.NewHub()
+	defer hub.Close()
+	w := worker.NewLocalWorker(cfg.PythonBin, cfg.RootDir, cfg.BooksDir, cfg.LexiconsDir, filepath.Join(root, "cache"), cfg.WorkerIdleTimeout)
 	defer w.Close()
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database}
+	prepSvc := &prep.Service{Lib: lib, DB: database}
 	jm := jobs.NewManager(database, lib, w, prepSvc, hub)
 	defer jm.Close()
 
-	h := api.New(cfg, database, lib, w, jm, prepSvc, hub).Handler()
+	srv := api.New(cfg, database, lib, w, nil, jm, prepSvc, hub)
+	defer srv.Close()
+	h := srv.Handler()
 
 	// 1. Embedded Svelte SPA served cleanly
 	rec := httptest.NewRecorder()
@@ -105,8 +109,9 @@ func TestRealServerWithWarmLocalWorkerAndEmbeddedSPA(t *testing.T) {
 		t.Skip("local .venv python not present; skipping warm Kokoro worker checks")
 	}
 
-	// 2. Real warm Python Kokoro worker: two consecutive /say calls (2nd should be fast & warm)
+	// 2. Real warm Python Kokoro worker: two consecutive /say calls (2nd reuses the same warm worker PID)
 	var prevFile1, prevFile2 string
+	var firstPID int
 	for i, text := range []string{"Herodotus wrote of Marathon.", "Miltiades led the Athenians."} {
 		t0 := time.Now()
 		rec = httptest.NewRecorder()
@@ -124,6 +129,16 @@ func TestRealServerWithWarmLocalWorkerAndEmbeddedSPA(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &res)
 		t.Logf("say #%d (%s): phonemes=%q dur=%dms", i+1, elapsed.Round(time.Millisecond), res.Phonemes, res.DurationMS)
 
+		st := w.Status()
+		if !st.Running || st.PID == 0 {
+			t.Fatalf("expected warm worker running after say #%d, got %+v", i+1, st)
+		}
+		if i == 0 {
+			firstPID = st.PID
+		} else if st.PID != firstPID {
+			t.Fatalf("expected say #2 to reuse warm worker pid=%d, got pid=%d", firstPID, st.PID)
+		}
+
 		// Fetch generated preview WAV and clean it up
 		recWav := httptest.NewRecorder()
 		h.ServeHTTP(recWav, httptest.NewRequest("GET", res.AudioURL, nil))
@@ -140,14 +155,9 @@ func TestRealServerWithWarmLocalWorkerAndEmbeddedSPA(t *testing.T) {
 	_ = os.Remove(prevFile1)
 	_ = os.Remove(prevFile2)
 
-	if !w.Status().Running {
-		t.Fatalf("expected warm worker to be running immediately after say")
-	}
-
 	// 3. Verify automatic idle timeout unloads Python worker cleanly
-	time.Sleep(2600 * time.Millisecond)
-	if w.Status().Running {
-		t.Fatalf("expected warm worker to auto-unload after 2s idle timeout")
-	}
+	pollUntil(t, 5*time.Second, "warm worker idle unload", func() bool {
+		return !w.Status().Running
+	})
 	t.Log("warm worker auto-unloaded cleanly after idle timeout")
 }

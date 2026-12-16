@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,8 +19,10 @@ import (
 	"github.com/varrovox/varrovox/server/internal/cli"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/prep"
 	"github.com/varrovox/varrovox/server/internal/worker"
 )
@@ -27,7 +30,24 @@ import (
 // inMemoryTransport routes HTTP requests directly to an http.Handler with no TCP sockets
 // so tests remain 100% sandbox-compatible.
 type inMemoryTransport struct {
-	handler http.Handler
+	handler        http.Handler
+	mu             sync.Mutex
+	afterRoundTrip func(req *http.Request)
+}
+
+func (t *inMemoryTransport) setAfterRoundTrip(fn func(req *http.Request)) {
+	t.mu.Lock()
+	t.afterRoundTrip = fn
+	t.mu.Unlock()
+}
+
+func (t *inMemoryTransport) notifyAfter(req *http.Request) {
+	t.mu.Lock()
+	fn := t.afterRoundTrip
+	t.mu.Unlock()
+	if fn != nil {
+		fn(req)
+	}
 }
 
 func (t *inMemoryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -39,6 +59,7 @@ func (t *inMemoryTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			t.handler.ServeHTTP(rw, req)
 		}()
 		<-rw.headersReady
+		t.notifyAfter(req)
 		return &http.Response{
 			StatusCode: rw.status,
 			Header:     rw.header.Clone(),
@@ -50,6 +71,7 @@ func (t *inMemoryTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	t.handler.ServeHTTP(rec, req)
 	resp := rec.Result()
 	resp.Request = req
+	t.notifyAfter(req)
 	return resp, nil
 }
 
@@ -91,6 +113,9 @@ type nopWorker struct{}
 func (n *nopWorker) Extract(ctx context.Context, epubPath, slug string, force bool) (*worker.ExtractResult, error) {
 	return &worker.ExtractResult{Slug: slug}, nil
 }
+func (n *nopWorker) ExtractWithOpts(ctx context.Context, opts worker.ExtractOpts) (*worker.ExtractResult, error) {
+	return n.Extract(ctx, opts.EPUB, opts.Slug, opts.Force)
+}
 func (n *nopWorker) ImportAudio(ctx context.Context, opts worker.ImportAudioOpts, onProgress worker.ProgressFunc) (*worker.ExtractResult, error) {
 	return &worker.ExtractResult{Slug: opts.Slug}, nil
 }
@@ -103,7 +128,7 @@ func (n *nopWorker) Scan(ctx context.Context, slug string) (map[string]any, erro
 func (n *nopWorker) Prep(ctx context.Context, slug string, onProgress worker.ProgressFunc) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
-func (n *nopWorker) Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *worker.SayOverride) (*worker.SayResult, error) {
+func (n *nopWorker) Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *model.LexiconEntry) (*worker.SayResult, error) {
 	return &worker.SayResult{AudioPath: outPath}, nil
 }
 func (n *nopWorker) Proof(ctx context.Context, slug string, compare bool, outPath string) (*worker.ProofResult, error) {
@@ -113,6 +138,9 @@ func (n *nopWorker) Render(ctx context.Context, slug string, only []int, onProgr
 	return map[string]any{}, nil
 }
 func (n *nopWorker) Package(ctx context.Context, slug string, m4b, mp3, readaloud bool, onProgress worker.ProgressFunc) (*worker.PackageResult, error) {
+	return &worker.PackageResult{}, nil
+}
+func (n *nopWorker) PackageWithOpts(ctx context.Context, slug string, opts worker.PackageOpts, onProgress worker.ProgressFunc) (*worker.PackageResult, error) {
 	return &worker.PackageResult{}, nil
 }
 func (n *nopWorker) Status() worker.WorkerStatus { return worker.WorkerStatus{Running: false, Mode: "local"} }
@@ -154,7 +182,7 @@ file = "01-ch1.md"
 	}
 }
 
-func setupTestEnv(t *testing.T) (*api.Server, *db.DB, *jobs.Hub, *http.Client, string, string) {
+func setupTestEnv(t *testing.T) (*api.Server, *db.DB, *events.Hub, *http.Client, string, string) {
 	t.Helper()
 	root := t.TempDir()
 	booksDir := filepath.Join(root, "books")
@@ -183,12 +211,14 @@ func setupTestEnv(t *testing.T) (*api.Server, *db.DB, *jobs.Hub, *http.Client, s
 	if err := lib.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
-	hub := jobs.NewHub()
+	hub := events.NewHub()
+	t.Cleanup(hub.Close)
 	fw := &nopWorker{}
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database}
+	prepSvc := &prep.Service{Lib: lib, DB: database}
 	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
 	t.Cleanup(func() { jm.Close() })
-	srv := api.New(cfg, database, lib, fw, jm, prepSvc, hub)
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
+	t.Cleanup(srv.Close)
 
 	if _, err := database.EnsureUser("admin@family.test", "Admin", "admin", nil, true); err != nil {
 		t.Fatal(err)
@@ -208,7 +238,7 @@ func setupTestEnv(t *testing.T) (*api.Server, *db.DB, *jobs.Hub, *http.Client, s
 	return srv, database, hub, hc, writeTok, readTok
 }
 
-func runCLI(t *testing.T, hc *http.Client, cfgPath string, stdin string, argv ...string) (int, string, string) {
+func runCLIWithContext(ctx context.Context, t *testing.T, hc *http.Client, cfgPath string, stdin string, argv ...string) (int, string, string) {
 	t.Helper()
 	var out, errBuf bytes.Buffer
 	app := &cli.App{
@@ -220,8 +250,13 @@ func runCLI(t *testing.T, hc *http.Client, cfgPath string, stdin string, argv ..
 		HTTPClient: hc,
 		Getenv:     func(string) string { return "" },
 	}
-	code := app.Run(context.Background(), argv)
+	code := app.Run(ctx, argv)
 	return code, out.String(), errBuf.String()
+}
+
+func runCLI(t *testing.T, hc *http.Client, cfgPath string, stdin string, argv ...string) (int, string, string) {
+	t.Helper()
+	return runCLIWithContext(context.Background(), t, hc, cfgPath, stdin, argv...)
 }
 
 func TestInterspersedFlagsAndConfigPrecedence(t *testing.T) {
@@ -385,19 +420,61 @@ func TestCLIEndToEndWorkflowsAndSafetyRails(t *testing.T) {
 		}
 	}
 
-	// 8. jobs watch handles >100 KiB SSE payload without bufio.Scanner crash & maps "failed" -> ExitJobFailed (6)
-	bigResult := `{"blob":"` + strings.Repeat("A", 120*1024) + `"}`
+	// 8. jobs watch handles >100 KiB SSE payload without bufio.Scanner crash & maps "failed" -> ExitJobFailed (6).
+	// Keep DB status="running" while publishing the >100 KiB completion event ONLY via SSE after both
+	// /api/events subscription and the initial GET /api/jobs/job-big check complete, so the test always
+	// exercises the large SSE reader path and can never false-pass via DB polling.
+	bigBlob := strings.Repeat("A", 120*1024)
+	bigResult := `{"blob":"` + bigBlob + `"}`
 	_ = database.CreateJob(db.JobRow{ID: "job-big", BookSlug: "unsouled", Kind: "scan", Status: "running"})
+	doneRow := db.JobRow{ID: "job-big", BookSlug: "unsouled", Kind: "scan", Status: "done", ProgressPct: 100, ResultJSON: bigResult}
+
+	transport := hc.Transport.(*inMemoryTransport)
+	sseSubscribed := make(chan struct{}, 1)
+	initialGetDone := make(chan struct{}, 1)
+	transport.setAfterRoundTrip(func(req *http.Request) {
+		switch req.URL.Path {
+		case "/api/events":
+			select {
+			case sseSubscribed <- struct{}{}:
+			default:
+			}
+		case "/api/jobs/job-big":
+			select {
+			case initialGetDone <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	watchCtx, cancelWatch := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelWatch()
+	pubDone := make(chan error, 1)
 	go func() {
-		time.Sleep(40 * time.Millisecond)
-		doneRow := db.JobRow{ID: "job-big", BookSlug: "unsouled", Kind: "scan", Status: "done", ProgressPct: 100, ResultJSON: bigResult}
-		_ = database.UpdateJob(doneRow)
+		select {
+		case <-sseSubscribed:
+		case <-watchCtx.Done():
+			pubDone <- fmt.Errorf("timed out waiting for /api/events subscription")
+			return
+		}
+		select {
+		case <-initialGetDone:
+		case <-watchCtx.Done():
+			pubDone <- fmt.Errorf("timed out waiting for initial GET /api/jobs/job-big")
+			return
+		}
 		hub.Publish("job_updated", doneRow)
+		pubDone <- nil
 	}()
-	code, out, errOut = runCLI(t, hc, cfgPath, "", "jobs", "watch", "job-big")
-	if code != cli.ExitOK || !strings.Contains(out, `"status": "done"`) {
-		t.Fatalf("jobs watch large SSE failed: code=%d err=%s", code, errOut)
+	code, out, errOut = runCLIWithContext(watchCtx, t, hc, cfgPath, "", "jobs", "watch", "job-big")
+	transport.setAfterRoundTrip(nil)
+	if pubErr := <-pubDone; pubErr != nil {
+		t.Fatalf("SSE watch sync failed: %v", pubErr)
 	}
+	if code != cli.ExitOK || !strings.Contains(out, `"status": "done"`) || len(out) <= 100*1024 || !strings.Contains(out, bigBlob[:1024]) {
+		t.Fatalf("jobs watch large SSE failed: code=%d outLen=%d err=%s", code, len(out), errOut)
+	}
+	_ = database.UpdateJob(doneRow)
 
 	_ = database.CreateJob(db.JobRow{ID: "job-fail", BookSlug: "unsouled", Kind: "render", Status: "failed", Error: "boom"})
 	code, _, _ = runCLI(t, hc, cfgPath, "", "jobs", "watch", "job-fail")
@@ -509,6 +586,18 @@ func TestCLIEndToEndWorkflowsAndSafetyRails(t *testing.T) {
 	code, out, errOut = runCLI(t, hc, cfgPath, "", "audio", "align", "--ready")
 	if code != cli.ExitOK || !strings.Contains(out, `"queued": 1`) {
 		t.Fatalf("audio align --ready failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	// Wait deterministically for the enqueued align job to leave queued/running before counting synthetic queued jobs.
+	alignDeadline := time.Now().Add(3 * time.Second)
+	for {
+		activeKind, err := database.ActiveJobKindForSlug("blackflame")
+		if err == nil && activeKind == "" {
+			break
+		}
+		if time.Now().After(alignDeadline) {
+			t.Fatalf("timed out waiting for blackflame align job to finish (active=%q err=%v)", activeKind, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	_ = database.CreateJob(db.JobRow{ID: "job-queued-cli", BookSlug: "blackflame", Kind: "align", Status: "queued"})

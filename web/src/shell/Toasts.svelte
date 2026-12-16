@@ -60,7 +60,7 @@
     top: auto;
     left: var(--space-4);
     right: var(--space-4);
-    bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+    bottom: var(--vv-toast-bottom, calc(var(--space-4) + env(safe-area-inset-bottom, 0px)));
     z-index: var(--z-toast);
     margin: 0;
     padding: 0;
@@ -88,7 +88,7 @@
   }
 
   .qs-toast-above-tabs {
-    bottom: calc(var(--tabbar-height) + var(--space-3) + env(safe-area-inset-bottom, 0px));
+    bottom: var(--vv-toast-bottom, calc(var(--tabbar-height) + var(--space-3) + env(safe-area-inset-bottom, 0px)));
   }
 
   :global(html.qs:has(.reader-shell)) .qs-toast-stack {
@@ -105,11 +105,11 @@
   }
 
   :global(html.ios-standalone-clipped) .qs-toast-stack {
-    bottom: var(--space-4);
+    bottom: var(--vv-toast-bottom, var(--space-4));
   }
 
   :global(html.ios-standalone-clipped) .qs-toast-above-tabs {
-    bottom: calc(var(--tabbar-height) + var(--space-3));
+    bottom: var(--vv-toast-bottom, calc(var(--tabbar-height) + var(--space-3)));
   }
 
   :global(html.ios-standalone-clipped:has(.reader-shell)) .qs-toast-stack {
@@ -160,7 +160,7 @@
   @media (min-width: 960px) {
     .qs-toast-stack,
     .qs-toast-above-tabs {
-      bottom: var(--space-5);
+      bottom: var(--vv-toast-bottom, var(--space-5));
     }
 
     :global(html.qs:has(.reader-shell)) .qs-toast-stack {

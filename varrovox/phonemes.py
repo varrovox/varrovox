@@ -8,6 +8,52 @@ placement (`restress`) and normalization of characters silently dropped by Kokor
 from __future__ import annotations
 
 import re
+from typing import Callable
+
+# Inline pronunciation override link: `[word](/phonemes/)`
+LINK = re.compile(r"\[[^\]]+\]\([^)]*\)")
+_LINK_VISIBLE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+
+# Canonical Unicode typographic ligature expansions (U+FB05 is LATIN SMALL LIGATURE LONG S T -> "st").
+LIGATURES: dict[str, str] = {
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\ufb05": "st",
+    "\ufb06": "st",
+}
+
+
+def apply_outside_links(text: str, fn: Callable[[str], str]) -> str:
+    """Apply `fn` only to segments outside `[word](/phonemes/)` inline pronunciation links."""
+    if "[" not in text:
+        return fn(text)
+    parts: list[str] = []
+    last = 0
+    for m in LINK.finditer(text):
+        parts.append(fn(text[last : m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    parts.append(fn(text[last:]))
+    return "".join(parts)
+
+
+def strip_links(text: str, *, strip_emphasis: bool = False) -> str:
+    """Replace `[word](/phonemes/)` links with their visible `word` text."""
+    out = _LINK_VISIBLE.sub(r"\1", text)
+    return out.replace("*", "") if strip_emphasis else out
+
+
+def normalize_lexicon_key(word: str) -> str:
+    """Case-insensitive canonical lexicon key (curly apostrophes folded to straight)."""
+    return word.lower().replace("’", "'")
+
+
+def exact_lexicon_key(word: str) -> str:
+    """Case-sensitive canonical lexicon key (curly apostrophes folded to straight)."""
+    return word.replace("’", "'")
 
 # Exact Misaki English phoneme vocabularies (from misaki/en.py)
 US_VOCAB = frozenset("AIOTWYbdfhijklmnpstuvwzæðŋɑɔəɛɜɡɪɹɾʃʊʌʒʤʧˈˌθᵊᵻʔ")

@@ -9,14 +9,21 @@
   interface Props {
     items: readonly TabItem[];
     value: string;
-    /** Accessible name for the tablist landmark. */
     label: string;
     /** Optional prefix used to generate tab id (`${idPrefix}-tab-${id}`) and aria-controls (`${idPrefix}-panel-${id}`). */
     idPrefix?: string;
+    borderless?: boolean;
     onchange?: (id: string) => void;
   }
 
-  let { items, value = $bindable(), label, idPrefix = '', onchange }: Props = $props();
+  let {
+    items,
+    value = $bindable(),
+    label,
+    idPrefix = '',
+    borderless = false,
+    onchange,
+  }: Props = $props();
 
   let listEl = $state<HTMLDivElement | null>(null);
 
@@ -64,7 +71,7 @@
   }
 </script>
 
-<div class="vv-tabs" role="tablist" aria-label={label} bind:this={listEl}>
+<div class={['vv-tabs', { 'vv-tabs-borderless': borderless }]} role="tablist" aria-label={label} bind:this={listEl}>
   {#each items as item, idx (item.id)}
     {@const active = value === item.id}
     <button
@@ -100,6 +107,10 @@
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
     border-bottom: var(--border-hairline) solid var(--color-line);
+  }
+
+  .vv-tabs-borderless {
+    border-bottom: 0;
   }
 
   .vv-tabs::-webkit-scrollbar {

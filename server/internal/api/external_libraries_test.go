@@ -1,4 +1,4 @@
-package api
+package api_test
 
 import (
 	"bytes"
@@ -15,10 +15,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/prep"
 	"github.com/varrovox/varrovox/server/internal/scanner"
 	"github.com/varrovox/varrovox/server/internal/worker"
@@ -48,6 +51,9 @@ func (f *extStubWorker) Extract(_ context.Context, _, slug string, _ bool) (*wor
 		cb(slug)
 	}
 	return &worker.ExtractResult{Slug: slug, BookDir: filepath.Join(f.booksDir, slug)}, nil
+}
+func (f *extStubWorker) ExtractWithOpts(ctx context.Context, opts worker.ExtractOpts) (*worker.ExtractResult, error) {
+	return f.Extract(ctx, opts.EPUB, opts.Slug, opts.Force)
 }
 func (f *extStubWorker) ImportAudio(_ context.Context, _ worker.ImportAudioOpts, _ worker.ProgressFunc) (*worker.ExtractResult, error) {
 	return &worker.ExtractResult{}, nil
@@ -82,7 +88,7 @@ func (f *extStubWorker) Prep(_ context.Context, _ string, _ worker.ProgressFunc)
 	}
 	return json.RawMessage(`{}`), nil
 }
-func (f *extStubWorker) Say(_ context.Context, _, _ string, _ bool, _, _ string, _ float64, _ string, _ *worker.SayOverride) (*worker.SayResult, error) {
+func (f *extStubWorker) Say(_ context.Context, _, _ string, _ bool, _, _ string, _ float64, _ string, _ *model.LexiconEntry) (*worker.SayResult, error) {
 	return &worker.SayResult{}, nil
 }
 func (f *extStubWorker) Proof(_ context.Context, _ string, _ bool, _ string) (*worker.ProofResult, error) {
@@ -134,7 +140,7 @@ func (f *extStubWorker) PackageWithOpts(_ context.Context, slug string, opts wor
 func (f *extStubWorker) Status() worker.WorkerStatus { return worker.WorkerStatus{Mode: "stub"} }
 func (f *extStubWorker) Close() error                { return nil }
 
-func newExternalTestServer(t *testing.T, mediaRoot string) (*Server, *scanner.Service, string) {
+func newExternalTestServer(t *testing.T, mediaRoot string) (*api.Server, *scanner.Service, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	booksDir := filepath.Join(tmp, "books")
@@ -151,7 +157,7 @@ func newExternalTestServer(t *testing.T, mediaRoot string) (*Server, *scanner.Se
 	t.Cleanup(func() { _ = database.Close() })
 
 	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, CacheDir: cacheDir, DB: database}
-	hub := jobs.NewHub()
+	hub := events.NewHub()
 	t.Cleanup(hub.Close)
 	fw := &extStubWorker{booksDir: booksDir}
 	cfg := config.Config{
@@ -162,12 +168,13 @@ func newExternalTestServer(t *testing.T, mediaRoot string) (*Server, *scanner.Se
 		AuthMode:            "none",
 		TranscodeCacheMaxGB: 1,
 	}
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database, Worker: fw}
+	prepSvc := &prep.Service{Lib: lib, DB: database, Worker: fw}
 	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
 	t.Cleanup(jm.Close)
 
 	sc := scanner.NewService(database, booksDir, cacheDir, hub, 0)
-	srv := New(cfg, database, lib, fw, jm, prepSvc, hub)
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
+	t.Cleanup(srv.Close)
 	srv.SetScanner(sc)
 	return srv, sc, tmp
 }
@@ -201,9 +208,13 @@ func TestExternalZeroCopyStreamingTranscodeAndSymlinkSecurity(t *testing.T) {
 
 	srv, sc, _ := newExternalTestServer(t, mediaRoot)
 	var transcodeCalls atomic.Int32
-	srv.transcode.runFn = func(_ context.Context, _ string, dstTmp string, _, _ int) error {
+	transcodeStarted := make(chan struct{})
+	transcodeRelease := make(chan struct{})
+	var startOnce sync.Once
+	srv.Transcode.RunFn = func(_ context.Context, _ string, dstTmp string, _, _ int) error {
 		transcodeCalls.Add(1)
-		time.Sleep(40 * time.Millisecond)
+		startOnce.Do(func() { close(transcodeStarted) })
+		<-transcodeRelease
 		return os.WriteFile(dstTmp, []byte("FAKE-TRANSCODED-M4A"), 0o644)
 	}
 
@@ -289,6 +300,15 @@ func TestExternalZeroCopyStreamingTranscodeAndSymlinkSecurity(t *testing.T) {
 			}
 		}()
 	}
+	select {
+	case <-transcodeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for single-flight transcode to start")
+	}
+	pollUntil(t, 3*time.Second, "3 concurrent callers to coalesce behind single-flight transcode", func() bool {
+		return srv.Transcode.InflightWaiters() == 3
+	})
+	close(transcodeRelease)
 	wg.Wait()
 	if got := transcodeCalls.Load(); got != 1 {
 		t.Fatalf("single-flight transcode ran %d times, want 1", got)
@@ -393,7 +413,7 @@ func TestExternalEPUBPrepareAndDirectDownload(t *testing.T) {
 	}
 }
 
-func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
+func TestExternalAuthzTranscodeDeleteAndGuards(t *testing.T) {
 	outer := t.TempDir()
 	mediaRoot := filepath.Join(outer, "media")
 	ebooksRoot := filepath.Join(mediaRoot, "ebooks")
@@ -421,7 +441,7 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = database.Close() })
 	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, CacheDir: cacheDir, DB: database}
-	hub := jobs.NewHub()
+	hub := events.NewHub()
 	t.Cleanup(hub.Close)
 	fw := &extStubWorker{booksDir: booksDir}
 	cfg := config.Config{
@@ -433,11 +453,12 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		AdminUsers:          []string{"admin@example.com"},
 		TranscodeCacheMaxGB: 1,
 	}
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database, Worker: fw}
+	prepSvc := &prep.Service{Lib: lib, DB: database, Worker: fw}
 	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
 	t.Cleanup(jm.Close)
 	sc := scanner.NewService(database, booksDir, cacheDir, hub, 0)
-	srv := New(cfg, database, lib, fw, jm, prepSvc, hub)
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
+	t.Cleanup(srv.Close)
 	srv.SetScanner(sc)
 
 	// Seed audioRoot from env, and add ebooksRoot as a UI-added root (so we test both:
@@ -466,7 +487,7 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 	_ = database.UpsertBookSource(db.BookSourceRow{
 		ID: "s-ep", BookSlug: "unextracted-book", RootID: epubRootID, MediaKind: "epub", SourcePath: epubPath,
 	})
-	// Create a sidecar book.toml so we verify DELETE /api/libraries/{id} deletes it and prevents resurrection (C5).
+	// Create a sidecar book.toml so we verify DELETE /api/libraries/{id} deletes it and prevents resurrection.
 	sidecarDir := filepath.Join(booksDir, "unextracted-book")
 	_ = os.MkdirAll(sidecarDir, 0o755)
 	_ = os.WriteFile(filepath.Join(sidecarDir, "book.toml"), []byte("title = \"Unextracted\"\n"), 0o644)
@@ -495,7 +516,7 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		return req
 	}
 
-	// H1: Non-admin reader gets 404 on hidden book detail and audio even with unrestricted tags.
+	// Non-admin reader gets 404 on hidden book detail and audio even with unrestricted tags.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, asReader(httptest.NewRequest("GET", "/api/books/hidden-audio", nil)))
 	if rec.Code != http.StatusNotFound {
@@ -507,9 +528,9 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		t.Fatalf("reader GET hidden audio = %d, want 404", rec.Code)
 	}
 
-	// H1: ?compat=aac must NOT trigger transcode for .mp3 tracks.
+	// ?compat=aac must NOT trigger transcode for .mp3 tracks.
 	var transcodeHits atomic.Int32
-	srv.transcode.runFn = func(_ context.Context, _ string, dstTmp string, _, _ int) error {
+	srv.Transcode.RunFn = func(_ context.Context, _ string, dstTmp string, _, _ int) error {
 		transcodeHits.Add(1)
 		return os.WriteFile(dstTmp, []byte("AAC-DATA"), 0o644)
 	}
@@ -519,7 +540,7 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		t.Fatalf("?compat=aac on mp3: status=%d body=%q transcodes=%d", rec.Code, rec.Body.String(), transcodeHits.Load())
 	}
 
-	// H6: POST /render on unextracted external EPUB whose source is missing/offline returns 409 Conflict;
+	// POST /render on unextracted external EPUB whose source is missing/offline returns 409 Conflict;
 	// when reachable, POST /render accepts (202) and auto-extracts transparently.
 	_ = os.Remove(epubPath)
 	rec = httptest.NewRecorder()
@@ -529,7 +550,7 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 	}
 	_ = os.WriteFile(epubPath, []byte("PK\x03\x04epub"), 0o644)
 
-	// L1 + Phase C: Non-admin reader GET /api/books/{slug} must NOT leak host paths in sources, source_epub, m4b_path, or published_m4b_path.
+	// Non-admin reader GET /api/books/{slug} must NOT leak host paths in sources, source_epub, m4b_path, or published_m4b_path.
 	pubM4B := filepath.Join(audioRoot, "Author", "Unextracted", "Unextracted.m4b")
 	_ = os.MkdirAll(filepath.Dir(pubM4B), 0o755)
 	_ = os.WriteFile(pubM4B, []byte("M4B-BYTES"), 0o644)
@@ -539,14 +560,14 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, asReader(httptest.NewRequest("GET", "/api/books/unextracted-book", nil)))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("L1: reader GET unextracted book = %d (%s)", rec.Code, rec.Body.String())
+		t.Fatalf("reader GET unextracted book = %d (%s)", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), epubPath) || strings.Contains(rec.Body.String(), audioRoot) {
-		t.Fatalf("L1: reader GET book leaked host path: %s", rec.Body.String())
+		t.Fatalf("reader GET book leaked host path: %s", rec.Body.String())
 	}
 	_ = database.DeletePublishedExport("unextracted-book", "m4b")
 
-	// H1: Non-admin POST /prepare strips server filesystem paths (params_json / result_json).
+	// Non-admin POST /prepare strips server filesystem paths (params_json / result_json).
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, asReader(httptest.NewRequest("POST", "/api/books/unextracted-book/prepare", nil)))
 	if rec.Code != http.StatusAccepted {
@@ -555,8 +576,16 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 	if strings.Contains(rec.Body.String(), epubPath) {
 		t.Fatalf("reader prepare response leaked host path %q: %s", epubPath, rec.Body.String())
 	}
+	var prepResp struct {
+		Ready bool      `json:"ready"`
+		Job   db.JobRow `json:"job"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &prepResp); err != nil {
+		t.Fatalf("decode prepare response: %v (%s)", err, rec.Body.String())
+	}
+	waitForJobStatus(t, database, prepResp.Job.ID, "done")
 
-	// C3: POST /api/libraries rejects overlapping child root with 409 Conflict.
+	// POST /api/libraries rejects overlapping child root with 409 Conflict.
 	childDir := filepath.Join(ebooksRoot, "Author")
 	body, _ := json.Marshal(map[string]any{"path": childDir, "kind": "ebooks"})
 	rec = httptest.NewRecorder()
@@ -565,11 +594,11 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		t.Fatalf("POST overlapping library root = %d, want 409 (%s)", rec.Code, rec.Body.String())
 	}
 
-	// C6: Single-flight HTTP audio transcode survives first caller cancelling its request context.
+	// Single-flight HTTP audio transcode survives first caller cancelling its request context.
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var runs atomic.Int32
-	srv.transcode.runFn = func(ctx context.Context, _ string, dstTmp string, _, _ int) error {
+	srv.Transcode.RunFn = func(ctx context.Context, _ string, dstTmp string, _, _ int) error {
 		runs.Add(1)
 		close(started)
 		select {
@@ -595,7 +624,9 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		h.ServeHTTP(w2, r2)
 		rec2Ch <- w2
 	}()
-	time.Sleep(15 * time.Millisecond)
+	pollUntil(t, 3*time.Second, "caller 2 to coalesce behind single-flight transcode", func() bool {
+		return srv.Transcode.InflightWaiters() == 1
+	})
 	cancel1() // Caller 1 aborts (e.g. Safari Range probe)
 	if w1 := <-rec1Ch; w1.Code == http.StatusOK {
 		t.Fatalf("expected cancelled caller 1 not to succeed, got 200")
@@ -609,14 +640,14 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 		t.Fatalf("expected 1 single-flight transcode run, got %d", got)
 	}
 
-	// Phase C #12: DELETE /api/libraries/{id} rejects env-configured root with 400.
+	// DELETE /api/libraries/{id} rejects env-configured root with 400.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, asAdmin(httptest.NewRequest("DELETE", "/api/libraries/"+audioRootID, nil)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("DELETE env library root = %d, want 400 (%s)", rec.Code, rec.Body.String())
 	}
 
-	// C5: DELETE /api/libraries/{id} on UI-added root removes orphaned external book sidecar dir so Lib.SyncAll does NOT resurrect it.
+	// DELETE /api/libraries/{id} on UI-added root removes orphaned external book sidecar dir so Lib.SyncAll does NOT resurrect it.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, asAdmin(httptest.NewRequest("DELETE", "/api/libraries/"+epubRootID, nil)))
 	if rec.Code != http.StatusOK {
@@ -633,7 +664,7 @@ func TestReviewRegressions_AuthzTranscodeDeleteAndGuards(t *testing.T) {
 	}
 }
 
-func TestPhaseB_MatchAcceptDismissLinkUnlinkAndZeroCopyAlign(t *testing.T) {
+func TestExternalMatchAcceptLinkUnlinkAndZeroCopyAlign(t *testing.T) {
 	outer := t.TempDir()
 	mediaRoot := filepath.Join(outer, "media")
 	ebooksRoot := filepath.Join(mediaRoot, "ebooks")
@@ -722,11 +753,11 @@ func TestPhaseB_MatchAcceptDismissLinkUnlinkAndZeroCopyAlign(t *testing.T) {
 	}
 
 	// 3. POST /api/books/final-empire/align passes book="", zero_copy=true, copy_epub=false, track_ids=[t000] to worker!
-	// Also H3: GET /api/books/final-empire/alignment on paired-but-unaligned EPUB returns 404 (not audio-only fallback).
+	// GET /api/books/final-empire/alignment on paired-but-unaligned EPUB returns 404 (not audio-only fallback).
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/books/final-empire/alignment", nil))
 	if rec.Code != http.StatusNotFound {
-		t.Fatalf("H3: GET alignment on unaligned paired EPUB = %d, want 404 (%s)", rec.Code, rec.Body.String())
+		t.Fatalf("GET alignment on unaligned paired EPUB = %d, want 404 (%s)", rec.Code, rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
@@ -734,6 +765,8 @@ func TestPhaseB_MatchAcceptDismissLinkUnlinkAndZeroCopyAlign(t *testing.T) {
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("POST align = %d: %s", rec.Code, rec.Body.String())
 	}
+	var alignJob db.JobRow
+	_ = json.Unmarshal(rec.Body.Bytes(), &alignJob)
 	select {
 	case <-stub.alignCalled:
 	case <-time.After(3 * time.Second):
@@ -743,17 +776,10 @@ func TestPhaseB_MatchAcceptDismissLinkUnlinkAndZeroCopyAlign(t *testing.T) {
 	gotOpts := stub.lastAlignOpts
 	stub.mu.Unlock()
 	if gotOpts == nil || gotOpts.Book != "" || !gotOpts.ZeroCopy || gotOpts.CopyEPUB == nil || *gotOpts.CopyEPUB != false || len(gotOpts.TrackIDs) != 1 || gotOpts.TrackIDs[0] != "t000" {
-		t.Fatalf("C1: unexpected AlignOpts for unextracted external zero-copy book: %+v", gotOpts)
+		t.Fatalf("unexpected AlignOpts for unextracted external zero-copy book: %+v", gotOpts)
 	}
 
-	// Wait briefly for stub job to finish before unlinking
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if srv.hasActiveWorkOnSlug("final-empire") == "" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForJobStatus(t, srv.DB, alignJob.ID, "done")
 
 	// 4. POST /api/books/final-empire/unlink splits back into separate EPUB + Audiobook & records rejection
 	rec = httptest.NewRecorder()
@@ -775,8 +801,8 @@ func TestPhaseB_MatchAcceptDismissLinkUnlinkAndZeroCopyAlign(t *testing.T) {
 		t.Fatalf("epub after unlink invalid: %+v", epAfter)
 	}
 
-	// C2: Simulate an already-extracted book.toml + segments.json on disk (audio_source="tts") before re-linking;
-	// verify linking updates book.toml and subsequent GET /api/books/final-empire (SyncBook) keeps audio_source="imported" & has_alignment=false.
+	// Simulate an already-extracted book.toml + segments.json on disk (audio_source="tts") before re-linking;
+	// verify linking updates book.toml and subsequent SyncBook keeps audio_source="imported" & has_alignment=false.
 	bdir := filepath.Join(srv.Lib.BooksDir, "final-empire")
 	_ = os.MkdirAll(bdir, 0o755)
 	_ = os.WriteFile(filepath.Join(bdir, "book.toml"), []byte("title = \"Mistborn: The Final Empire\"\nauthor = \"Brandon Sanderson\"\naudio_source = \"tts\"\n"), 0o644)
@@ -793,21 +819,21 @@ func TestPhaseB_MatchAcceptDismissLinkUnlinkAndZeroCopyAlign(t *testing.T) {
 		t.Fatalf("expected final-empire to be re-linked, got %+v", relinked)
 	}
 	if _, err := srv.Lib.SyncBook("final-empire"); err != nil {
-		t.Fatalf("C2: SyncBook after link: %v", err)
+		t.Fatalf("SyncBook after link: %v", err)
 	}
 	afterSync, _ := srv.DB.GetBook("final-empire")
 	if afterSync == nil || afterSync.AudioSource != "imported" || afterSync.HasAlignment || !afterSync.HasExternalAudio {
-		t.Fatalf("C2: SyncBook clobbered linked external audio state: %+v", afterSync)
+		t.Fatalf("SyncBook clobbered linked external audio state: %+v", afterSync)
 	}
 
-	// H2: POST /api/books/final-empire/package with m4b=true on extracted zero-copy external book returns 400.
+	// POST /api/books/final-empire/package with m4b=true on extracted zero-copy external book returns 400.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/final-empire/package", strings.NewReader(`{"m4b":true,"readaloud":false}`)))
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("H2: POST package m4b on zero-copy external book = %d, want 400 (%s)", rec.Code, rec.Body.String())
+		t.Fatalf("POST package m4b on zero-copy external book = %d, want 400 (%s)", rec.Code, rec.Body.String())
 	}
 
-	// H5: POST /api/books/final-empire/align returns 409 Conflict if 1 of 2 external tracks is missing/offline.
+	// POST /api/books/final-empire/align returns 409 Conflict if 1 of 2 external tracks is missing/offline.
 	missingAudio := filepath.Join(audioRoot, "Sanderson", "Disc2Missing.m4b")
 	_ = srv.DB.ReplaceBookAudioTracks("final-empire", []db.BookAudioTrackRow{
 		{BookSlug: "final-empire", TrackID: "t000", TrackIndex: 0, SourcePath: audioPath, Ext: ".m4b", Codec: "aac", DurationMS: 600000},
@@ -816,11 +842,11 @@ func TestPhaseB_MatchAcceptDismissLinkUnlinkAndZeroCopyAlign(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/final-empire/align", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusConflict {
-		t.Fatalf("H5: POST align with 1 offline track = %d, want 409 (%s)", rec.Code, rec.Body.String())
+		t.Fatalf("POST align with 1 offline track = %d, want 409 (%s)", rec.Code, rec.Body.String())
 	}
 }
 
-func TestPhaseC_SafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
+func TestSafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
 	outer := t.TempDir()
 	mediaRoot := filepath.Join(outer, "media")
 	audioRoot := filepath.Join(mediaRoot, "audiobooks")
@@ -931,13 +957,11 @@ func TestPhaseC_SafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
 	}
 
 	// Wait for package job to persist published_exports & finish
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if pub, _ := srv.DB.GetPublishedExport("the-hobbit", "m4b"); pub != nil && !pub.Stale {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	pollUntil(t, 3*time.Second, "published_exports persisted and fresh", func() bool {
+		pub, _ := srv.DB.GetPublishedExport("the-hobbit", "m4b")
+		return pub != nil && !pub.Stale
+	})
+	waitForAllJobsIdle(t, srv.DB)
 
 	// 3. GET /api/books/the-hobbit/exports/m4b serves directly from published_exports.dest_path!
 	rec = httptest.NewRecorder()
@@ -969,37 +993,40 @@ func TestPhaseC_SafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
 		t.Fatalf("hotfix republish changed destination path: got %q, want %q", secondPublished, wantDisambig)
 	}
 	// Wait for republish job to clear stale flag
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if pub, _ := srv.DB.GetPublishedExport("the-hobbit", "m4b"); pub != nil && !pub.Stale {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if pub, _ := srv.DB.GetPublishedExport("the-hobbit", "m4b"); pub == nil || pub.Stale {
-		t.Fatalf("expected published_exports.stale=false after republish, got %+v", pub)
-	}
+	pollUntil(t, 3*time.Second, "republish job to clear stale flag", func() bool {
+		pub, _ := srv.DB.GetPublishedExport("the-hobbit", "m4b")
+		return pub != nil && !pub.Stale
+	})
+	waitForAllJobsIdle(t, srv.DB)
 	if got, _ := os.ReadFile(wantDisambig); string(got) != "VARROVOX-M4B-BUILD-2" {
 		t.Fatalf("expected atomically replaced M4B contents BUILD-2, got %q", string(got))
 	}
 
-	// Regression #3: Read-only POST /scan MUST NOT mark published_exports stale or schedule an unsolicited republish!
+	// Read-only POST /scan MUST NOT mark published_exports stale or schedule an unsolicited republish!
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/the-hobbit/scan", nil))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("POST scan = %d: %s", rec.Code, rec.Body.String())
 	}
-	time.Sleep(160 * time.Millisecond)
+	var scanJob db.JobRow
+	_ = json.Unmarshal(rec.Body.Bytes(), &scanJob)
+	waitForJobStatus(t, srv.DB, scanJob.ID, "done")
 	if pub, _ := srv.DB.GetPublishedExport("the-hobbit", "m4b"); pub == nil || pub.Stale {
-		t.Fatalf("Regression #3: read-only scan marked published M4B stale! pub=%+v", pub)
+		t.Fatalf("read-only scan marked published M4B stale! pub=%+v", pub)
+	}
+	if srv.Jobs.HasScheduledRepublish("the-hobbit") {
+		t.Fatalf("read-only scan scheduled an unexpected M4B republish timer")
+	}
+	if activePkg, _ := srv.DB.HasActiveJobKindForSlug("the-hobbit", model.JobKindPackage); activePkg {
+		t.Fatalf("read-only scan enqueued an unexpected package job")
 	}
 	select {
 	case extra := <-stub.pkgCalled:
-		t.Fatalf("Regression #3: read-only scan triggered unexpected republish to %q!", extra)
+		t.Fatalf("read-only scan triggered unexpected republish to %q!", extra)
 	default:
 	}
 
-	// Regression #6: PATCH /config renaming Title marks published_exports stale; republish writes new path
+	// PATCH /config renaming Title marks published_exports stale; republish writes new path
 	// AND cleans up the superseded old Varrovox-owned M4B so zero duplicates remain!
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("PATCH", "/api/books/the-hobbit/config", strings.NewReader(`{"title":"The Hobbit Revised"}`)))
@@ -1007,13 +1034,15 @@ func TestPhaseC_SafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
 		t.Fatalf("PATCH config rename = %d: %s", rec.Code, rec.Body.String())
 	}
 	if pub, _ := srv.DB.GetPublishedExport("the-hobbit", "m4b"); pub == nil || !pub.Stale {
-		t.Fatalf("Regression #6: title rename did not mark published_exports stale: %+v", pub)
+		t.Fatalf("title rename did not mark published_exports stale: %+v", pub)
 	}
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/the-hobbit/package", strings.NewReader(`{"m4b":true,"readaloud":false,"publish":true}`)))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("POST package after rename = %d: %s", rec.Code, rec.Body.String())
 	}
+	var renamePkgJob db.JobRow
+	_ = json.Unmarshal(rec.Body.Bytes(), &renamePkgJob)
 	var renamedPath string
 	select {
 	case renamedPath = <-stub.pkgCalled:
@@ -1024,22 +1053,16 @@ func TestPhaseC_SafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
 	if filepath.Clean(renamedPath) != filepath.Clean(wantRenamed) {
 		t.Fatalf("renamed M4B path = %q, want %q", renamedPath, wantRenamed)
 	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(wantDisambig); os.IsNotExist(err) {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForJobStatus(t, srv.DB, renamePkgJob.ID, "done")
 	if _, err := os.Stat(wantDisambig); !os.IsNotExist(err) {
-		t.Fatalf("Regression #6: superseded old published M4B %q was NOT cleaned up after rename", wantDisambig)
+		t.Fatalf("superseded old published M4B %q was NOT cleaned up after rename", wantDisambig)
 	}
 	// Human M4B must STILL be untouched!
 	if hb, _ := os.ReadFile(humanPath); string(hb) != "HUMAN-NARRATED-DO-NOT-CLOBBER" {
 		t.Fatalf("HUMAN M4B touched during superseded cleanup: %q", string(hb))
 	}
 
-	// Regression #8: Deleting the published M4B from disk + rendering with auto_publish_m4b OFF prunes
+	// Deleting the published M4B from disk + rendering with auto_publish_m4b OFF prunes
 	// the dead published_exports row and does NOT silently resurrect the deleted M4B!
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("PATCH", "/api/libraries/settings", strings.NewReader(`{"auto_publish_m4b":false}`)))
@@ -1054,17 +1077,25 @@ func TestPhaseC_SafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("POST render after manual M4B delete = %d", rec.Code)
 	}
-	time.Sleep(200 * time.Millisecond)
+	var postDeleteRenderJob db.JobRow
+	_ = json.Unmarshal(rec.Body.Bytes(), &postDeleteRenderJob)
+	waitForJobStatus(t, srv.DB, postDeleteRenderJob.ID, "done")
 	if pub, _ := srv.DB.GetPublishedExport("the-hobbit", "m4b"); pub != nil {
-		t.Fatalf("Regression #8: dead published_exports row was not pruned after manual delete: %+v", pub)
+		t.Fatalf("dead published_exports row was not pruned after manual delete: %+v", pub)
+	}
+	if srv.Jobs.HasScheduledRepublish("the-hobbit") {
+		t.Fatalf("render after manual M4B delete scheduled an unexpected republish timer")
+	}
+	if activePkg, _ := srv.DB.HasActiveJobKindForSlug("the-hobbit", model.JobKindPackage); activePkg {
+		t.Fatalf("render after manual M4B delete enqueued an unexpected package job")
 	}
 	select {
 	case resurrected := <-stub.pkgCalled:
-		t.Fatalf("Regression #8: deleted M4B was resurrected at %q despite auto_publish_m4b=false!", resurrected)
+		t.Fatalf("deleted M4B was resurrected at %q despite auto_publish_m4b=false!", resurrected)
 	default:
 	}
 
-	// Regression #13: Kokoro comma-blend voice formats cleanly in disambiguated filename (no raw "=60,am_onyx=40").
+	// Kokoro comma-blend voice formats cleanly in disambiguated filename (no raw "=60,am_onyx=40").
 	_ = srv.DB.UpsertBook(db.BookRow{
 		Slug: "blend-book", Title: "The Hobbit", Author: "J.R.R. Tolkien", Year: 1937,
 		Voice: "bm_george=60,am_onyx=40", Origin: "managed", HasEPUB: true,
@@ -1075,16 +1106,16 @@ func TestPhaseC_SafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
 	}
 	wantBlend := filepath.Join(resolvedAudioRoot, "J.R.R. Tolkien", "The Hobbit (1937)", "The Hobbit (Varrovox - George + Onyx).m4b")
 	if filepath.Clean(blendDest) != filepath.Clean(wantBlend) {
-		t.Fatalf("Regression #13: blend voice disambig = %q, want %q", blendDest, wantBlend)
+		t.Fatalf("blend voice disambig = %q, want %q", blendDest, wantBlend)
 	}
 
-	// Regression #12: Disabling a library root clears publish_target=false, and changing kind on a from_env root returns 400.
+	// Disabling a library root clears publish_target=false, and changing kind on a from_env root returns 400.
 	rootsList, _ := srv.DB.ListLibraryRoots()
 	auRootID := rootsList[0].ID
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("PATCH", "/api/libraries/"+auRootID, strings.NewReader(`{"kind":"mixed"}`)))
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("Regression #12: PATCH kind on from_env root = %d, want 400 (%s)", rec.Code, rec.Body.String())
+		t.Fatalf("PATCH kind on from_env root = %d, want 400 (%s)", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("PATCH", "/api/libraries/"+auRootID, strings.NewReader(`{"enabled":false}`)))
@@ -1092,7 +1123,7 @@ func TestPhaseC_SafeM4BPublishingAutoPublishAndHotfixDebounce(t *testing.T) {
 		t.Fatalf("PATCH disable root = %d: %s", rec.Code, rec.Body.String())
 	}
 	if rAfter, _ := srv.DB.GetLibraryRoot(auRootID); rAfter == nil || rAfter.PublishTarget {
-		t.Fatalf("Regression #12: disabling root kept publish_target=true: %+v", rAfter)
+		t.Fatalf("disabling root kept publish_target=true: %+v", rAfter)
 	}
 	// Re-enable before symlink escape check
 	_ = srv.DB.UpdateLibraryRoot(db.LibraryRootRow{
@@ -1466,4 +1497,5 @@ func TestStreamlinedFlow_AutoExtractAutoPrepApplyAllAndLinkSync(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Align worker call from link+sync")
 	}
+	waitForJobStatus(t, srv.DB, linkResp.Job.ID, "done")
 }

@@ -29,10 +29,16 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .phonemes import ipa_to_misaki, validate_misaki
+from .phonemes import (
+    LIGATURES,
+    apply_outside_links,
+    exact_lexicon_key,
+    ipa_to_misaki,
+    normalize_lexicon_key,
+    validate_misaki,
+)
 from .roman import normalize_roman_numerals
 
-LINK = re.compile(r"\[[^\]]+\]\([^)]*\)")
 COMMENT = re.compile(r"<!--.*?-->", re.S)
 # Anchored sentence ID prefix like `[p004-s0012] ` — negative lookahead avoids `[word](/ph/)` links
 SEG_ID_PREFIX = re.compile(r"^\[([A-Za-z]\d+-[A-Za-z]\d+(?:,[A-Za-z]\d+-[A-Za-z]\d+)*)\](?!\()\s*")
@@ -43,12 +49,8 @@ class Entry:
     word: str
     ph: str | None = None
     say: str | None = None
-    ipa: str | None = None
-    respell: str | None = None
     example: str | None = None
-    note: str | None = None
     case: bool = False
-    source: str = ""
 
 
 @dataclass
@@ -62,10 +64,6 @@ class ScriptLine:
 class ScriptBlock:
     kind: str  # "heading" | "subheading" | "para" | "section"
     lines: list[ScriptLine]
-
-    @property
-    def text(self) -> str:
-        return " ".join(ln.text for ln in self.lines if ln.text)
 
 
 def _resolve_dialect_field(val, lang: str, file_lang: str | None) -> tuple[str | None, bool]:
@@ -140,18 +138,18 @@ class Lexicon:
             word=word,
             ph=resolved_ph,
             say=effective_say,
-            ipa=ipa_val,
-            respell=raw_respell,
             example=v.get("example"),
-            note=v.get("note"),
             case=bool(v.get("case", False)),
-            source=source,
         )
+        norm_key = self.key(word)
         if entry.case:
             self._cs_entries[self.exact_key(word)] = entry
+            self._ci_entries.pop(norm_key, None)
         else:
-            self._ci_entries[self.key(word)] = entry
-        self.entries[self.key(word)] = entry
+            self._ci_entries[norm_key] = entry
+            for k in [k for k in self._cs_entries if self.key(k) == norm_key]:
+                del self._cs_entries[k]
+        self.entries[norm_key] = entry
 
     def _rebuild_patterns(self):
         cs_words = sorted((e.word for e in self._cs_entries.values()), key=lambda w: -len(w))
@@ -166,13 +164,11 @@ class Lexicon:
         alts = "|".join(re.escape(w).replace("'", "['’]").replace("’", "['’]") for w in words)
         return re.compile(rf"(?<![\w'’])({alts})(['’]s(?![\w'’])|['’](?![\w'’])|(?![\w'’]))", flags)
 
-    @staticmethod
-    def key(word: str) -> str:
-        return word.lower().replace("’", "'")
+    key = staticmethod(normalize_lexicon_key)
+    exact_key = staticmethod(exact_lexicon_key)
 
-    @staticmethod
-    def exact_key(word: str) -> str:
-        return word.replace("’", "'")
+    def all_keys(self) -> set[str]:
+        return set(self.entries.keys()) | {self.key(w) for w in self._cs_entries}
 
     @staticmethod
     def possessive(ph: str) -> str:
@@ -193,23 +189,15 @@ class Lexicon:
 
     def apply(self, text: str, *, is_heading: bool = False) -> str:
         """Normalize contextual Roman numerals and substitute lexicon words, leaving [word](/ph/) overrides untouched."""
-        skip_keys = set(self.entries.keys()) | {self.key(w) for w in self._cs_entries}
-        text = normalize_roman_numerals(text, is_heading=is_heading, skip_keys=skip_keys)
+        text = normalize_roman_numerals(text, is_heading=is_heading, skip_keys=self.all_keys())
         return self._apply_preserving_links(text)
 
     def _apply_preserving_links(self, text: str) -> str:
         # Apply case-sensitive pass first, then re-protect any newly created [word](/ph/) links
         # before applying the case-insensitive pass so entries never nest inside each other.
         for pat, sub_fn in ((self._cs, self._sub_cs), (self._ci, self._sub_ci)):
-            if not pat:
-                continue
-            out, last = [], 0
-            for m in LINK.finditer(text):
-                out.append(pat.sub(sub_fn, text[last:m.start()]))
-                out.append(m.group(0))
-                last = m.end()
-            out.append(pat.sub(sub_fn, text[last:]))
-            text = "".join(out)
+            if pat:
+                text = apply_outside_links(text, lambda seg, p=pat, fn=sub_fn: p.sub(fn, seg))
         return text
 
 
@@ -226,11 +214,12 @@ def _strip_seg_id(line: str) -> tuple[str | None, tuple[str, ...], str]:
     return ids[0], tuple(ids[1:]), line[m.end():]
 
 
-def parse_script_blocks(md: str) -> list[ScriptBlock]:
+def parse_script_blocks(md: str, *, clean_text: bool = True) -> list[ScriptBlock]:
     """Parse narration script into structured `ScriptBlock`s preserving sentence `[id]` anchors.
 
     Backwards-compatible with untagged legacy scripts (paragraphs without `[id]` prefixes collapse
-    into a single `ScriptLine(seg_id=None, text=...)`).
+    into a single `ScriptLine(seg_id=None, text=...)`). Pass `clean_text=False` to preserve raw
+    markdown text (for in-place script patching in Auto-Prep).
     """
     md = COMMENT.sub("", md)
     blocks: list[ScriptBlock] = []
@@ -256,10 +245,14 @@ def parse_script_blocks(md: str) -> list[ScriptBlock]:
                 seg_id, extra, rest = _strip_seg_id(body)
                 if seg_id is not None:
                     any_id = True
-                cleaned = clean(rest)
-                if cleaned:
-                    parsed.append(ScriptLine(seg_id, ensure_stop(cleaned), extra))
-            if not any_id and len(parsed) > 1:
+                if clean_text:
+                    cleaned = clean(rest)
+                    processed = ensure_stop(cleaned) if cleaned else ""
+                else:
+                    processed = rest.strip()
+                if processed:
+                    parsed.append(ScriptLine(seg_id, processed, extra))
+            if clean_text and not any_id and len(parsed) > 1:
                 # Legacy untagged multi-line heading: join into one spoken heading
                 joined = ensure_stop(" ".join(p.text.rstrip(".") for p in parsed))
                 parsed = [ScriptLine(None, joined)]
@@ -272,18 +265,19 @@ def parse_script_blocks(md: str) -> list[ScriptBlock]:
         if any(seg_id is not None for seg_id, _, _ in tagged):
             parsed = []
             for seg_id, extra, rest in tagged:
-                cleaned = clean(rest)
-                if not cleaned:
+                processed = clean(rest) if clean_text else rest.strip()
+                if not processed:
                     continue
-                if seg_id is None and parsed and parsed[-1].seg_id is not None and not raw_lines[0].startswith("#"):
+                if seg_id is None and parsed and parsed[-1].seg_id is not None:
                     # Wrapped continuation line without a new [id]: append to previous sentence
-                    parsed[-1].text = f"{parsed[-1].text} {cleaned}"
+                    parsed[-1].text = f"{parsed[-1].text} {processed}"
                 else:
-                    parsed.append(ScriptLine(seg_id, cleaned, extra))
+                    parsed.append(ScriptLine(seg_id, processed, extra))
             if parsed:
                 blocks.append(ScriptBlock("para", parsed))
         else:
-            text = clean(" ".join(stripped))
+            joined_raw = " ".join(stripped)
+            text = clean(joined_raw) if clean_text else joined_raw.strip()
             if text:
                 blocks.append(ScriptBlock("para", [ScriptLine(None, text)]))
     return blocks
@@ -293,13 +287,7 @@ _UNICODE_CLEAN_TABLE = str.maketrans({
     "\u00ad": "",   # soft hyphen
     "\u200b": "",   # zero-width space
     "\ufeff": "",   # BOM / zero-width no-break space
-    "ﬁ": "fi",
-    "ﬂ": "fl",
-    "ﬀ": "ff",
-    "ﬃ": "ffi",
-    "ﬄ": "ffl",
-    "ﬅ": "ft",
-    "ﬆ": "st",
+    **LIGATURES,
 })
 # Editorial bracketed section numbers at sentence start (e.g. "[1] According to learned Persians...")
 # and bracketed numeric footnote markers after punctuation (e.g. "Egypt.[12]"), never matching [word](/ph/).
@@ -307,19 +295,12 @@ _LEADING_SECTION_NUM_RE = re.compile(r"^\[\d{1,4}[a-z]?\]\s+(?=[A-Z“\"‘'(])"
 _INLINE_BRACKET_FOOTNOTE_RE = re.compile(r"(?<=[.!?,;”’\")])\[\d{1,4}\](?!\()")
 
 
+def _clean_plain_segment(seg: str) -> str:
+    return _INLINE_BRACKET_FOOTNOTE_RE.sub("", seg.replace("*", "").translate(_UNICODE_CLEAN_TABLE))
+
+
 def clean(text: str) -> str:
-    # Strip *emphasis*, soft hyphens/zero-width chars, typographic ligatures, and
-    # scholarly bracketed section/footnote markers outside [word](/ph/) links.
-    parts, last = [], 0
-    for m in LINK.finditer(text):
-        seg = text[last:m.start()].replace("*", "").translate(_UNICODE_CLEAN_TABLE)
-        seg = _INLINE_BRACKET_FOOTNOTE_RE.sub("", seg)
-        parts.append(seg)
-        parts.append(m.group(0))
-        last = m.end()
-    tail = text[last:].replace("*", "").translate(_UNICODE_CLEAN_TABLE)
-    tail = _INLINE_BRACKET_FOOTNOTE_RE.sub("", tail)
-    parts.append(tail)
-    text = re.sub(r"(?<=\d)\s?[–—]\s?(?=\d)", " to ", "".join(parts))  # "5–12" -> "5 to 12"
+    joined = apply_outside_links(text, _clean_plain_segment)
+    text = re.sub(r"(?<=\d)\s?[–—]\s?(?=\d)", " to ", joined)  # "5–12" -> "5 to 12"
     text = re.sub(r"\s+", " ", text).strip()
     return _LEADING_SECTION_NUM_RE.sub("", text).strip()

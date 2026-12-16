@@ -1,4 +1,4 @@
-package scanner
+package scanner_test
 
 import (
 	"bytes"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/scanner"
 )
 
 func makeTestJPEG(t *testing.T) []byte {
@@ -131,7 +132,7 @@ func TestParseMOBIAndFB2MetadataAndDRM(t *testing.T) {
 	if err := os.WriteFile(mobiPath, makeTestMOBI("Dune Messiah", "Frank Herbert", "9780441172696", 0, cover), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	meta, err := ParseEbookMetadata(mobiPath)
+	meta, err := scanner.ParseEbookMetadata(mobiPath)
 	if err != nil {
 		t.Fatalf("ParseEbookMetadata(azw3) failed: %v", err)
 	}
@@ -147,7 +148,7 @@ func TestParseMOBIAndFB2MetadataAndDRM(t *testing.T) {
 	if err := os.WriteFile(drmPath, makeTestMOBI("Locked", "Anon", "", 2, nil), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParseEbookMetadata(drmPath); !errors.Is(err, ErrDRMProtected) {
+	if _, err := scanner.ParseEbookMetadata(drmPath); !errors.Is(err, scanner.ErrDRMProtected) {
 		t.Fatalf("expected ErrDRMProtected, got %v", err)
 	}
 
@@ -173,7 +174,7 @@ func TestParseMOBIAndFB2MetadataAndDRM(t *testing.T) {
 	if err := os.WriteFile(fb2Path, []byte(fb2), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	fb2Meta, err := ParseEbookMetadata(fb2Path)
+	fb2Meta, err := scanner.ParseEbookMetadata(fb2Path)
 	if err != nil {
 		t.Fatalf("ParseEbookMetadata(fb2) failed: %v", err)
 	}
@@ -216,7 +217,7 @@ func TestExternalScannerMultiFormatDedupAndDRM(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(ebooksRoot, "Notes.txt"), []byte("readme"), 0o644)
 	_ = os.WriteFile(filepath.Join(ebooksRoot, "Manual.pdf"), []byte("%PDF-1.4"), 0o644)
 
-	svc := NewService(database, booksDir, cacheDir, nil, 0)
+	svc := scanner.NewService(database, booksDir, cacheDir, nil, 0)
 	if err := svc.SeedEnvRoots([]string{ebooksRoot}, nil, nil, false, false); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +304,7 @@ func TestFB2Windows1251InfGuardISBNAndAdversarialMOBI(t *testing.T) {
 	if err := os.WriteFile(fb2Path, fb2.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	meta, err := ParseFB2Metadata(fb2Path)
+	meta, err := scanner.ParseFB2Metadata(fb2Path)
 	if err != nil {
 		t.Fatalf("ParseFB2Metadata(windows-1251) failed: %v", err)
 	}
@@ -323,7 +324,7 @@ func TestFB2Windows1251InfGuardISBNAndAdversarialMOBI(t *testing.T) {
 	binary.BigEndian.PutUint32(bad[86:90], 0x7FFFFFFF)
 	badPath := filepath.Join(tmp, "crafted.mobi")
 	_ = os.WriteFile(badPath, bad, 0o644)
-	if m, err := ParseMOBIMetadata(badPath); err != nil || m.Title == "" {
+	if m, err := scanner.ParseMOBIMetadata(badPath); err != nil || m.Title == "" {
 		t.Fatalf("adversarial MOBI should parse safely without panic, got meta=%+v err=%v", m, err)
 	}
 
@@ -345,7 +346,7 @@ func TestFB2Windows1251InfGuardISBNAndAdversarialMOBI(t *testing.T) {
 	defer pairDB.Close()
 	pairBooksDir := filepath.Join(tmp, "pair-books")
 	pairCacheDir := filepath.Join(tmp, "pair-cache")
-	pairSvc := NewService(pairDB, pairBooksDir, pairCacheDir, nil, 0)
+	pairSvc := scanner.NewService(pairDB, pairBooksDir, pairCacheDir, nil, 0)
 	if err := pairSvc.SeedEnvRoots([]string{pairRoot}, nil, nil, false, false); err != nil {
 		t.Fatal(err)
 	}

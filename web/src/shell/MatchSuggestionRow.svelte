@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { fmtDuration, type BookSummary, type MatchSuggestionRow } from '../lib/api';
+  import type { BookSummary, MatchSuggestionRow } from '../lib/api';
+  import { fmtDuration } from '../lib/format';
+  import { handleNavLink } from '../lib/router';
   import { Button, Icon } from '../lib/ui';
 
   interface Props {
@@ -46,12 +48,6 @@
       .filter(Boolean)
       .join(' · ')
   );
-
-  function handleBookClick(e: MouseEvent, slug: string) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    onOpenBook(slug);
-  }
 </script>
 
 <div class="mr-row">
@@ -60,7 +56,7 @@
       class="mr-book-link"
       href={`#/books/${encodeURIComponent(match.epub_slug)}`}
       aria-label={`Ebook: ${epubTitle}`}
-      onclick={(e) => handleBookClick(e, match.epub_slug)}
+      onclick={(e) => handleNavLink(e, () => onOpenBook(match.epub_slug))}
     >
       {epubTitle}
     </a>
@@ -74,7 +70,7 @@
     class="mr-book-link mr-book-link-audio"
     href={`#/books/${encodeURIComponent(match.audio_slug)}`}
     aria-label={`Audiobook: ${audioTitle}`}
-    onclick={(e) => handleBookClick(e, match.audio_slug)}
+    onclick={(e) => handleNavLink(e, () => onOpenBook(match.audio_slug))}
   >
     <span class="mr-audio-icon" aria-hidden="true">
       <Icon name="headphones" size="sm" />

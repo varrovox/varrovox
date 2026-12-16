@@ -10,13 +10,11 @@
   }
 
   interface Props {
-    /** Required accessible group heading rendered as the fieldset legend. */
     legend: string;
     hideLegend?: boolean;
     hint?: string;
     options: readonly RadioOption[];
     value?: string;
-    name?: string;
     layout?: 'list' | 'inline';
     onchange?: (value: string) => void;
   }
@@ -27,14 +25,13 @@
     hint,
     options,
     value = $bindable(''),
-    name,
     layout = 'list',
     onchange,
   }: Props = $props();
 
   const uid = $props.id();
   const hintId = `${uid}-hint`;
-  let groupName = $derived(name ?? `${uid}-radio`);
+  const groupName = `${uid}-radio`;
 
   function handleSelect(next: string) {
     value = next;
@@ -43,7 +40,7 @@
 </script>
 
 <fieldset class="vv-radio-group" aria-describedby={hint ? hintId : undefined}>
-  <legend class={['vv-radio-legend', { 'vv-sr-only': hideLegend }]}>{legend}</legend>
+  <legend class={['vv-radio-legend', { 'sr-only': hideLegend }]}>{legend}</legend>
   {#if hint}
     <p id={hintId} class="vv-radio-group-hint">{hint}</p>
   {/if}
@@ -141,18 +138,6 @@
     color: var(--color-ink-tertiary);
   }
 
-  .vv-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
-  }
-
   .vv-radio-input {
     position: absolute;
     opacity: 0;
@@ -162,7 +147,6 @@
     pointer-events: none;
   }
 
-  /* List variant: hairline-divided 44px rows */
   .vv-radio-list {
     display: flex;
     flex-direction: column;
@@ -246,7 +230,6 @@
     color: var(--color-ink);
   }
 
-  /* Inline variant: quiet neutral segmented bar for 2–3 choices */
   .vv-radio-inline {
     display: grid;
     grid-auto-flow: column;

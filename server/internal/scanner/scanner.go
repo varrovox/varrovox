@@ -18,15 +18,19 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/jobs"
+	"github.com/varrovox/varrovox/server/internal/events"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 type Service struct {
 	DB           *db.DB
+	Lib          *library.Service
 	BooksDir     string
 	CacheDir     string
-	Hub          *jobs.Hub
+	Hub          *events.Hub
 	ScanInterval time.Duration
 
 	// Overridable hooks for fast, deterministic unit tests and active-job guards.
@@ -41,9 +45,10 @@ type Service struct {
 	wg       sync.WaitGroup
 }
 
-func NewService(database *db.DB, booksDir, cacheDir string, hub *jobs.Hub, interval time.Duration) *Service {
+func NewService(database *db.DB, booksDir, cacheDir string, hub *events.Hub, interval time.Duration) *Service {
 	return &Service{
 		DB:           database,
+		Lib:          &library.Service{BooksDir: booksDir, CacheDir: cacheDir, DB: database},
 		BooksDir:     booksDir,
 		CacheDir:     cacheDir,
 		Hub:          hub,
@@ -54,41 +59,11 @@ func NewService(database *db.DB, booksDir, cacheDir string, hub *jobs.Hub, inter
 	}
 }
 
-// ProbeWritable checks whether Varrovox can create a file inside dir without leaving anything behind.
-func ProbeWritable(dir string) bool {
-	st, err := os.Stat(dir)
-	if err != nil || !st.IsDir() {
-		return false
+func (s *Service) libService() *library.Service {
+	if s.Lib != nil {
+		return s.Lib
 	}
-	tmp, err := os.CreateTemp(dir, ".varrovox-write-probe-*")
-	if err != nil {
-		return false
-	}
-	name := tmp.Name()
-	_ = tmp.Close()
-	_ = os.Remove(name)
-	return true
-}
-
-func rootsOverlap(a, b string) bool {
-	ra, err1 := filepath.EvalSymlinks(a)
-	if err1 != nil {
-		ra = filepath.Clean(a)
-	}
-	rb, err2 := filepath.EvalSymlinks(b)
-	if err2 != nil {
-		rb = filepath.Clean(b)
-	}
-	if ra == rb {
-		return true
-	}
-	if rel, err := filepath.Rel(ra, rb); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-		return true
-	}
-	if rel, err := filepath.Rel(rb, ra); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-		return true
-	}
-	return false
+	return &library.Service{BooksDir: s.BooksDir, CacheDir: s.CacheDir, DB: s.DB}
 }
 
 // SeedEnvRoots reconciles declarative environment-variable roots into SQLite on startup.
@@ -113,7 +88,7 @@ func (s *Service) SeedEnvRoots(ebookDirs, audiobookDirs, mixedDirs []string, aut
 			}
 			overlaps := false
 			for _, prev := range specs {
-				if rootsOverlap(prev.path, p) {
+				if fsutil.PathsOverlap(prev.path, p) {
 					log.Printf("[scanner] skipping overlapping env library root %s (overlaps %s)", p, prev.path)
 					overlaps = true
 					break
@@ -142,7 +117,7 @@ func (s *Service) SeedEnvRoots(ebookDirs, audiobookDirs, mixedDirs []string, aut
 	}
 
 	for _, sp := range specs {
-		writable := ProbeWritable(sp.path)
+		writable := fsutil.ProbeDirWritable(sp.path)
 		cur, _ := s.DB.GetLibraryRootByPath(sp.path)
 		if cur != nil {
 			cur.Kind = sp.kind
@@ -158,7 +133,7 @@ func (s *Service) SeedEnvRoots(ebookDirs, audiobookDirs, mixedDirs []string, aut
 		}
 		overlapsExisting := false
 		for _, ex := range existing {
-			if rootsOverlap(ex.Path, sp.path) {
+			if fsutil.PathsOverlap(ex.Path, sp.path) {
 				log.Printf("[scanner] skipping overlapping env library root %s (overlaps %s)", sp.path, ex.Path)
 				overlapsExisting = true
 				break
@@ -349,7 +324,9 @@ func (s *Service) ScanRoot(ctx context.Context, rootID string) (db.ScanSummary, 
 		return sum, err
 	}
 	if ctx.Err() == nil {
-		_, _ = s.ReorganizeLibraryMetadata()
+		if _, rErr := s.ReorganizeLibraryMetadata(); rErr != nil {
+			log.Printf("[scanner] reorganize after scan root %s: %v", rootID, rErr)
+		}
 		s.DedupeExternalAgainstManaged()
 		if msum, mErr := s.MatchCrossLibrary(); mErr == nil && msum != nil {
 			sum.AutoMerged = msum.AutoMerged
@@ -388,8 +365,8 @@ func (s *Service) scanRootInternal(ctx context.Context, rootID string) (db.ScanS
 			msg = statErr.Error()
 		}
 		_ = s.DB.SetLibraryRootStatus(root.ID, "offline", msg, &w, nil)
-		s.publishEvent("library_scan_progress", map[string]any{
-			"root_id": root.ID, "status": "offline", "error": msg,
+		s.publishEvent("library_scan_progress", model.LibraryScanProgressEvent{
+			RootID: root.ID, Name: root.Name, Status: "offline", Error: msg,
 		})
 		return summary, fmt.Errorf("root %s offline: %s", root.Path, msg)
 	}
@@ -400,19 +377,19 @@ func (s *Service) scanRootInternal(ctx context.Context, rootID string) (db.ScanS
 		return summary, readErr
 	}
 	if len(topEntries) == 0 && countPresentSources(existingSources) > 0 {
-		w := ProbeWritable(root.Path)
+		w := fsutil.ProbeDirWritable(root.Path)
 		msg := "directory is empty (possible unmounted volume); keeping existing library intact"
 		_ = s.DB.SetLibraryRootStatus(root.ID, "offline", msg, &w, nil)
-		s.publishEvent("library_scan_progress", map[string]any{
-			"root_id": root.ID, "status": "offline", "error": msg,
+		s.publishEvent("library_scan_progress", model.LibraryScanProgressEvent{
+			RootID: root.ID, Name: root.Name, Status: "offline", Error: msg,
 		})
 		return summary, fmt.Errorf("%s", msg)
 	}
 
-	writable := ProbeWritable(root.Path)
+	writable := fsutil.ProbeDirWritable(root.Path)
 	_ = s.DB.SetLibraryRootStatus(root.ID, "scanning", "", &writable, nil)
-	s.publishEvent("library_scan_progress", map[string]any{
-		"root_id": root.ID, "name": root.Name, "status": "scanning",
+	s.publishEvent("library_scan_progress", model.LibraryScanProgressEvent{
+		RootID: root.ID, Name: root.Name, Status: "scanning",
 	})
 
 	byPath := make(map[string]db.BookSourceRow, len(existingSources))
@@ -420,12 +397,11 @@ func (s *Service) scanRootInternal(ctx context.Context, rootID string) (db.ScanS
 		byPath[src.SourcePath] = src
 	}
 
-	// Discover candidate EPUBs, Audiobook units, and Mixed-folder paired units.
 	discovered, walkErr := discoverRootUnits(root.Path, root.Kind, root.ExcludeGlobs, summary.SkippedByExt)
 	if walkErr != nil {
 		_ = s.DB.SetLibraryRootStatus(root.ID, "error", walkErr.Error(), &writable, nil)
-		s.publishEvent("library_scan_progress", map[string]any{
-			"root_id": root.ID, "name": root.Name, "status": "error", "error": walkErr.Error(),
+		s.publishEvent("library_scan_progress", model.LibraryScanProgressEvent{
+			RootID: root.ID, Name: root.Name, Status: "error", Error: walkErr.Error(),
 		})
 		return summary, walkErr
 	}
@@ -463,7 +439,7 @@ func (s *Service) scanRootInternal(ctx context.Context, rootID string) (db.ScanS
 	if allBooks, bErr := s.DB.ListBooks(); bErr == nil {
 		for _, b := range allBooks {
 			if (!db.HasLockedField(b.LockedFields, "title") && IsJunkAudioTitle(b.Title)) ||
-				(!db.HasLockedField(b.LockedFields, "author") && strings.TrimSpace(b.Author) != "" && isGenericAuthor(b.Author)) {
+				(!db.HasLockedField(b.LockedFields, "author") && strings.TrimSpace(b.Author) != "" && textnorm.IsGenericAuthor(b.Author)) {
 				junkMetaSlugs[b.Slug] = true
 			}
 		}
@@ -646,7 +622,6 @@ func (s *Service) scanRootInternal(ctx context.Context, rootID string) (db.ScanS
 		return db.BookSourceRow{}, false
 	}
 
-	// Pass 2: Process new/changed EPUBs
 	for _, u := range newEPUBUnits {
 		if ctx.Err() != nil {
 			break
@@ -657,7 +632,6 @@ func (s *Service) scanRootInternal(ctx context.Context, rootID string) (db.ScanS
 		}
 	}
 
-	// Pass 3: Process new/changed Audiobook units (with bounded ffprobe concurrency)
 	for _, u := range newAudioUnits {
 		if ctx.Err() != nil {
 			break
@@ -668,7 +642,6 @@ func (s *Service) scanRootInternal(ctx context.Context, rootID string) (db.ScanS
 		}
 	}
 
-	// Pass 4: Process mixed-root paired folders (EPUB + audio in same directory)
 	for _, u := range newPairedUnits {
 		if ctx.Err() != nil {
 			break
@@ -715,8 +688,9 @@ func (s *Service) scanRootInternal(ctx context.Context, rootID string) (db.ScanS
 
 	summary.DurationMS = time.Since(start).Milliseconds()
 	_ = s.DB.SetLibraryRootStatus(root.ID, "ok", "", &writable, &summary)
-	s.publishEvent("library_scan_progress", map[string]any{
-		"root_id": root.ID, "name": root.Name, "status": "ok", "summary": summary,
+	summaryCopy := summary
+	s.publishEvent("library_scan_progress", model.LibraryScanProgressEvent{
+		RootID: root.ID, Name: root.Name, Status: "ok", Summary: &summaryCopy,
 	})
 	s.publishEvent("library_updated", map[string]string{"slug": "*"})
 	return summary, nil
@@ -762,7 +736,7 @@ func sourceBookDir(src db.BookSourceRow) string {
 	if clean == "" || clean == "." {
 		return ""
 	}
-	if src.MediaKind == "audiobook" && !IsAudioExt(clean) {
+	if src.MediaKind == "audiobook" && !fsutil.IsAudioExt(clean) {
 		return clean
 	}
 	return filepath.Clean(filepath.Dir(clean))
@@ -770,10 +744,10 @@ func sourceBookDir(src db.BookSourceRow) string {
 
 func sourceFileStem(mediaKind, p string) string {
 	clean := filepath.Clean(p)
-	if mediaKind == "audiobook" && !IsAudioExt(clean) {
+	if mediaKind == "audiobook" && !fsutil.IsAudioExt(clean) {
 		return ""
 	}
-	if mediaKind == "epub" && !library.IsExternalEbookExt(clean) {
+	if mediaKind == "epub" && !fsutil.IsExternalEbookExt(clean) {
 		return ""
 	}
 	base := filepath.Base(clean)
@@ -782,6 +756,32 @@ func sourceFileStem(mediaKind, p string) string {
 }
 
 type replaceInDirFunc func(mediaKind, dir, newSrcPath string, singleBookFolder bool) (db.BookSourceRow, bool)
+
+func (s *Service) resolveExistingSource(
+	mediaKind, srcPath, fp, dir string,
+	singleBookFolder bool,
+	byPath map[string]db.BookSourceRow,
+	popRelocate func(mediaKind, fp string) (db.BookSourceRow, bool),
+	popReplaceInDir replaceInDirFunc,
+) (row db.BookSourceRow, movedOrReplaced bool, found bool) {
+	if prev, ok := byPath[srcPath]; ok {
+		return prev, false, true
+	}
+	if globalPrev, _ := s.DB.GetBookSourceByPath(srcPath); globalPrev != nil {
+		return *globalPrev, false, true
+	}
+	if popRelocate != nil && fp != "" {
+		if moved, ok := popRelocate(mediaKind, fp); ok {
+			return moved, true, true
+		}
+	}
+	if popReplaceInDir != nil {
+		if replaced, ok := popReplaceInDir(mediaKind, dir, srcPath, singleBookFolder); ok {
+			return replaced, true, true
+		}
+	}
+	return db.BookSourceRow{}, false, false
+}
 
 func (s *Service) indexEPUBUnit(
 	root *db.LibraryRootRow,
@@ -792,16 +792,15 @@ func (s *Service) indexEPUBUnit(
 	popReplaceInDir replaceInDirFunc,
 	summary *db.ScanSummary,
 ) error {
-	fp, sz, mt, err := FastFingerprintFile(u.path)
+	fp, sz, mt, err := fsutil.FastFingerprintFileStat(u.path)
 	if err != nil {
 		return err
 	}
 
-	// Relocate moved/renamed ebook cleanly in place!
 	if _, existedAtPath := byPath[u.path]; !existedAtPath {
 		if moved, ok := popRelocate("epub", fp); ok {
 			if err := s.DB.RelocateBookSource(moved.ID, root.ID, u.path, sz, mt); err == nil {
-				if library.IsEPUBExt(u.path) {
+				if fsutil.IsEPUBExt(u.path) {
 					_ = library.UpdateBookSourceEPUBPath(s.BooksDir, moved.BookSlug, u.path)
 				}
 				_ = s.DB.SetBookMissing(moved.BookSlug, false)
@@ -828,10 +827,10 @@ func (s *Service) indexEPUBUnit(
 	coverPath := CacheEbookCover(s.CacheDir, root.Path, fp, u.path, meta.CoverHref, meta.CoverBytes, sidecarDir)
 	partialMD5 := ""
 	epubSHA := ""
-	if library.IsEPUBExt(u.path) {
+	if fsutil.IsEPUBExt(u.path) {
 		partialMD5, _ = library.KOReaderPartialMD5(u.path)
 		if sz <= 256<<20 {
-			epubSHA, _ = fileSHA256Hex(u.path)
+			epubSHA, _ = fsutil.SHA256File(u.path)
 		}
 	}
 
@@ -839,21 +838,11 @@ func (s *Service) indexEPUBUnit(
 	srcID := "src-" + uuid.NewString()[:12]
 	epubDir := filepath.Clean(filepath.Dir(u.path))
 	singleBookFolder := u.singleInDir && epubDir != filepath.Clean(root.Path)
-	if prev, ok := byPath[u.path]; ok {
+	if prev, replaced, ok := s.resolveExistingSource("epub", u.path, "", epubDir, singleBookFolder, byPath, nil, popReplaceInDir); ok {
 		slug = prev.BookSlug
 		srcID = prev.ID
-	} else if globalPrev, _ := s.DB.GetBookSourceByPath(u.path); globalPrev != nil {
-		slug = globalPrev.BookSlug
-		srcID = globalPrev.ID
-	} else if popReplaceInDir != nil {
-		if replaced, ok := popReplaceInDir("epub", epubDir, u.path, singleBookFolder); ok {
-			slug = replaced.BookSlug
-			srcID = replaced.ID
-			if library.IsEPUBExt(u.path) {
-				_ = library.UpdateBookSourceEPUBPath(s.BooksDir, slug, u.path)
-			}
-		} else {
-			slug = s.allocateSlug(meta.Title, meta.Author)
+		if replaced && fsutil.IsEPUBExt(u.path) {
+			_ = library.UpdateBookSourceEPUBPath(s.BooksDir, slug, u.path)
 		}
 	} else {
 		slug = s.allocateSlug(meta.Title, meta.Author)
@@ -883,16 +872,15 @@ func (s *Service) indexEPUBUnit(
 		Genre:          meta.Genre,
 		ISBN:           meta.ISBN,
 		Description:    meta.Description,
-		Voice:          "bm_lewis",
-		Lang:           "b",
-		Speed:          1.0,
+		Voice:          model.DefaultVoice,
+		Lang:           model.DefaultLang,
+		Speed:          model.DefaultSpeed,
 		CoverPath:      coverPath,
 		EpubSHA256:     epubSHA,
 		EpubPartialMD5: partialMD5,
 		HasEPUB:        true,
 		EpubExtracted:  extracted,
 		Missing:        false,
-		Tags:           meta.Tags,
 	}
 	if existingBook != nil {
 		preserveExistingBookFields(&row, existingBook, hasBookToml)
@@ -930,7 +918,7 @@ func (s *Service) probeTracksParallel(ctx context.Context, files []string) ([]*P
 		if err != nil {
 			return nil, err
 		}
-		fp, sz, mt, err := FastFingerprintFile(files[0])
+		fp, sz, mt, err := fsutil.FastFingerprintFileStat(files[0])
 		if err == nil {
 			tr.FastFingerprint = fp
 			tr.SizeBytes = sz
@@ -973,7 +961,7 @@ func (s *Service) probeTracksParallel(ctx context.Context, files []string) ([]*P
 				}
 				tr, err := probeFn(ctx, files[idx])
 				if err == nil && tr != nil {
-					if fp, sz, mt, fErr := FastFingerprintFile(files[idx]); fErr == nil {
+					if fp, sz, mt, fErr := fsutil.FastFingerprintFileStat(files[idx]); fErr == nil {
 						tr.FastFingerprint = fp
 						tr.SizeBytes = sz
 						tr.MtimeNS = mt
@@ -1167,13 +1155,16 @@ func (s *Service) commitAudioGroup(
 		}
 	}
 
-	// Move/rename relocation check
 	if _, existedAtPath := byPath[srcPath]; !existedAtPath {
 		if moved, ok := popRelocate("audiobook", fp); ok {
 			if err := s.DB.RelocateBookSource(moved.ID, root.ID, srcPath, totalSize, maxMtime); err == nil {
 				trackRows := buildTrackRows(moved.BookSlug, tracks)
-				_ = s.DB.ReplaceBookAudioTracks(moved.BookSlug, trackRows)
-				_ = s.DB.SetBookMissing(moved.BookSlug, false)
+				if rErr := s.DB.ReplaceBookAudioTracks(moved.BookSlug, trackRows); rErr != nil {
+					log.Printf("[scanner] replace relocated audio tracks for %s: %v", moved.BookSlug, rErr)
+				}
+				if mErr := s.DB.SetBookMissing(moved.BookSlug, false); mErr != nil {
+					log.Printf("[scanner] clear missing flag for relocated %s: %v", moved.BookSlug, mErr)
+				}
 				seen[moved.ID] = true
 				summary.MovedRelocated++
 				return nil
@@ -1212,25 +1203,15 @@ func (s *Service) commitAudioGroup(
 	if u.isRootLoose || splitFromFolder {
 		audioDir = filepath.Clean(filepath.Dir(srcPath))
 	}
-	if prev, ok := byPath[srcPath]; ok {
+	if prev, _, ok := s.resolveExistingSource("audiobook", srcPath, "", audioDir, singleBookFolder, byPath, nil, popReplaceInDir); ok {
 		slug = prev.BookSlug
 		srcID = prev.ID
 		manualLink = prev.ManualLink
-	} else if globalPrev, _ := s.DB.GetBookSourceByPath(srcPath); globalPrev != nil {
-		slug = globalPrev.BookSlug
-		srcID = globalPrev.ID
-		manualLink = globalPrev.ManualLink
-	} else if popReplaceInDir != nil {
-		if replaced, ok := popReplaceInDir("audiobook", audioDir, srcPath, singleBookFolder); ok {
+	} else if popReplaceInDir != nil && singleBookFolder && filepath.Clean(filepath.Dir(srcPath)) != audioDir {
+		if replaced, ok := popReplaceInDir("audiobook", filepath.Dir(srcPath), srcPath, true); ok {
 			slug = replaced.BookSlug
 			srcID = replaced.ID
 			manualLink = replaced.ManualLink
-		} else if singleBookFolder && filepath.Clean(filepath.Dir(srcPath)) != audioDir {
-			if replaced, ok := popReplaceInDir("audiobook", filepath.Dir(srcPath), srcPath, true); ok {
-				slug = replaced.BookSlug
-				srcID = replaced.ID
-				manualLink = replaced.ManualLink
-			}
 		}
 	}
 	if slug == "" {
@@ -1357,16 +1338,14 @@ func (s *Service) indexPairedUnit(
 		audExistingSlug = gp.BookSlug
 	}
 	if epExistingSlug != "" && audExistingSlug != "" && epExistingSlug != audExistingSlug {
-		if rej, _ := s.DB.IsMatchRejected(epExistingSlug, audExistingSlug); rej || epExistingSlug != audExistingSlug {
-			if err := s.indexEPUBUnit(root, u.epub, byPath, seen, popRelocate, popReplaceInDir, summary); err != nil {
-				return err
-			}
-			return s.indexAudioUnit(ctx, root, u.audio, byPath, seen, popRelocate, popReplaceInDir, summary)
+		if err := s.indexEPUBUnit(root, u.epub, byPath, seen, popRelocate, popReplaceInDir, summary); err != nil {
+			return err
 		}
+		return s.indexAudioUnit(ctx, root, u.audio, byPath, seen, popRelocate, popReplaceInDir, summary)
 	}
 
 	// Index ebook side first, then attach audio tracks onto the exact same slug.
-	epFP, epSz, epMt, err := FastFingerprintFile(u.epub.path)
+	epFP, epSz, epMt, err := fsutil.FastFingerprintFileStat(u.epub.path)
 	if err != nil {
 		return err
 	}
@@ -1425,56 +1404,19 @@ func (s *Service) indexPairedUnit(
 	slug := ""
 	epSrcID := "src-" + uuid.NewString()[:12]
 	audSrcID := "src-" + uuid.NewString()[:12]
-	if prev, ok := byPath[u.epub.path]; ok {
+	if prev, movedOrReplaced, ok := s.resolveExistingSource("epub", u.epub.path, epFP, u.dir, true, byPath, popRelocate, popReplaceInDir); ok {
 		slug = prev.BookSlug
 		epSrcID = prev.ID
-	} else if globalPrev, _ := s.DB.GetBookSourceByPath(u.epub.path); globalPrev != nil {
-		slug = globalPrev.BookSlug
-		epSrcID = globalPrev.ID
-	} else if moved, ok := popRelocate("epub", epFP); ok {
-		slug = moved.BookSlug
-		epSrcID = moved.ID
-		if library.IsEPUBExt(u.epub.path) {
+		if movedOrReplaced && fsutil.IsEPUBExt(u.epub.path) {
 			_ = library.UpdateBookSourceEPUBPath(s.BooksDir, slug, u.epub.path)
 		}
-	} else if popReplaceInDir != nil {
-		if replaced, ok := popReplaceInDir("epub", u.dir, u.epub.path, true); ok {
-			slug = replaced.BookSlug
-			epSrcID = replaced.ID
-			if library.IsEPUBExt(u.epub.path) {
-				_ = library.UpdateBookSourceEPUBPath(s.BooksDir, slug, u.epub.path)
-			}
-		}
 	}
-	if prev, ok := byPath[audSrcPath]; ok {
+	if prev, _, ok := s.resolveExistingSource("audiobook", audSrcPath, audFP, u.dir, true, byPath, popRelocate, popReplaceInDir); ok {
 		if slug == "" {
 			slug = prev.BookSlug
 			audSrcID = prev.ID
 		} else if prev.BookSlug == slug {
 			audSrcID = prev.ID
-		}
-	} else if globalPrev, _ := s.DB.GetBookSourceByPath(audSrcPath); globalPrev != nil {
-		if slug == "" {
-			slug = globalPrev.BookSlug
-			audSrcID = globalPrev.ID
-		} else if globalPrev.BookSlug == slug {
-			audSrcID = globalPrev.ID
-		}
-	} else if moved, ok := popRelocate("audiobook", audFP); ok {
-		if slug == "" {
-			slug = moved.BookSlug
-			audSrcID = moved.ID
-		} else if moved.BookSlug == slug {
-			audSrcID = moved.ID
-		}
-	} else if popReplaceInDir != nil {
-		if replaced, ok := popReplaceInDir("audiobook", u.dir, audSrcPath, true); ok {
-			if slug == "" {
-				slug = replaced.BookSlug
-				audSrcID = replaced.ID
-			} else if replaced.BookSlug == slug {
-				audSrcID = replaced.ID
-			}
 		}
 	}
 	if slug == "" {
@@ -1496,10 +1438,10 @@ func (s *Service) indexPairedUnit(
 	}
 	partialMD5 := ""
 	epubSHA := ""
-	if library.IsEPUBExt(u.epub.path) {
+	if fsutil.IsEPUBExt(u.epub.path) {
 		partialMD5, _ = library.KOReaderPartialMD5(u.epub.path)
 		if epSz <= 256<<20 {
-			epubSHA, _ = fileSHA256Hex(u.epub.path)
+			epubSHA, _ = fsutil.SHA256File(u.epub.path)
 		}
 	}
 
@@ -1540,9 +1482,9 @@ func (s *Service) indexPairedUnit(
 		Genre:           meta.Genre,
 		ISBN:            meta.ISBN,
 		Description:     pairedDesc,
-		Voice:           "bm_lewis",
-		Lang:            "b",
-		Speed:           1.0,
+		Voice:           model.DefaultVoice,
+		Lang:            model.DefaultLang,
+		Speed:           model.DefaultSpeed,
 		CoverPath:       coverPath,
 		EpubSHA256:      epubSHA,
 		EpubPartialMD5:  partialMD5,
@@ -1551,7 +1493,6 @@ func (s *Service) indexPairedUnit(
 		HasAlignment:    false,
 		TotalDurationMS: totalDur,
 		Missing:         false,
-		Tags:            meta.Tags,
 	}
 	if existingBook != nil {
 		preserveExistingBookFields(&row, existingBook, hasBookToml)
@@ -1772,7 +1713,6 @@ func authorSurnameSlug(author string) string {
 	if author == "" {
 		return ""
 	}
-	// Handle "Last, First"
 	if i := strings.IndexByte(author, ','); i > 0 {
 		return slugify(author[:i])
 	}
@@ -1782,8 +1722,6 @@ func authorSurnameSlug(author string) string {
 	}
 	return slugify(parts[len(parts)-1])
 }
-
-// --- Directory Tree Discovery & Ignore Rules ---
 
 type epubUnit struct {
 	path        string
@@ -1897,9 +1835,9 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 			if err != nil || info.Size() == 0 {
 				continue
 			}
-			if library.IsExternalEbookExt(name) {
+			if fsutil.IsExternalEbookExt(name) {
 				if wantEPUB {
-					if ok, _ := IsPathInsideDir(rootPath, full); ok {
+					if ok, _ := fsutil.IsPathInsideDir(rootPath, full); ok {
 						directEPUBs = append(directEPUBs, epubUnit{
 							path:    full,
 							size:    info.Size(),
@@ -1911,9 +1849,9 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 				}
 				continue
 			}
-			if IsAudioExt(name) {
+			if fsutil.IsAudioExt(name) {
 				if wantAudio {
-					if ok, _ := IsPathInsideDir(rootPath, full); ok {
+					if ok, _ := fsutil.IsPathInsideDir(rootPath, full); ok {
 						directAudioFiles = append(directAudioFiles, full)
 						directAudioSize += info.Size()
 						if mt := info.ModTime().UnixNano(); mt > directAudioMtime {
@@ -1925,7 +1863,7 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 				}
 				continue
 			}
-			if ext != "" && !coverExts[ext] && ext != ".opf" {
+			if ext != "" && !fsutil.IsCoverExt(name) && ext != ".opf" {
 				skippedByExt[ext]++
 			}
 		}
@@ -1970,8 +1908,8 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 						if d.IsDir() {
 							return nil
 						}
-						if IsAudioExt(d.Name()) {
-							if ok, _ := IsPathInsideDir(rootPath, p); ok {
+						if fsutil.IsAudioExt(d.Name()) {
+							if ok, _ := fsutil.IsPathInsideDir(rootPath, p); ok {
 								if info, iErr := d.Info(); iErr == nil && info.Size() > 0 {
 									collapsedAudio = append(collapsedAudio, p)
 								}
@@ -2023,7 +1961,6 @@ func discoverRootUnits(rootPath, kind string, excludeGlobs []string, skippedByEx
 			directEPUBs = deduplicateFolderEbooks(directEPUBs, dir != rootPath && hasCalibreOPF)
 		}
 
-		// Emit units found in this directory
 		if kind == "mixed" && dir != rootPath && len(directEPUBs) == 1 && len(folderAudio) > 0 {
 			ep := directEPUBs[0]
 			ep.singleInDir = true
@@ -2103,8 +2040,8 @@ func dirContainsConfinedAudio(rootPath, dir string) bool {
 		if d.IsDir() {
 			return nil
 		}
-		if IsAudioExt(d.Name()) {
-			if ok, _ := IsPathInsideDir(rootPath, p); ok {
+		if fsutil.IsAudioExt(d.Name()) {
+			if ok, _ := fsutil.IsPathInsideDir(rootPath, p); ok {
 				found = true
 				return filepath.SkipAll
 			}
@@ -2130,7 +2067,7 @@ func deduplicateFolderEbooks(units []epubUnit, hasCalibreOPF bool) []epubUnit {
 		if da != db {
 			return !da
 		}
-		ra, rb := library.EbookFormatRank(a.path), library.EbookFormatRank(b.path)
+		ra, rb := fsutil.EbookFormatRank(a.path), fsutil.EbookFormatRank(b.path)
 		if ra != rb {
 			return ra < rb
 		}

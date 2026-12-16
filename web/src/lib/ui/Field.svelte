@@ -14,12 +14,10 @@
   type EnterKeyHint = 'enter' | 'done' | 'go' | 'next' | 'previous' | 'search' | 'send';
 
   interface Props {
-    /** Required accessible label wired to the control via for/id. */
     label: string;
     hideLabel?: boolean;
     as?: 'input' | 'select' | 'textarea';
     value?: string;
-    id?: string;
     name?: string;
     type?: InputType;
     placeholder?: string;
@@ -32,21 +30,14 @@
     disabled?: boolean;
     readonly?: boolean;
     required?: boolean;
-    /** Opt-in autofocus for the primary input inside a modal dialog. */
     autofocus?: boolean;
-    min?: string | number;
-    max?: string | number;
-    step?: string | number;
     maxlength?: number;
     inputmode?: InputMode;
     enterkeyhint?: EnterKeyHint;
-    autocomplete?: AutoFill;
-    /** Optional `<datalist>` id for input suggestions. */
     list?: string;
     oninput?: (e: Event) => void;
     onchange?: (e: Event) => void;
     onkeydown?: (e: KeyboardEvent) => void;
-    /** Optional trailing control (e.g. Browse or Add button) aligned with the input above hint/error. */
     action?: Snippet;
     children?: Snippet;
   }
@@ -56,7 +47,6 @@
     hideLabel = false,
     as = 'input',
     value = $bindable(''),
-    id,
     name,
     type = 'text',
     placeholder,
@@ -70,13 +60,9 @@
     readonly = false,
     required = false,
     autofocus = false,
-    min,
-    max,
-    step,
     maxlength,
     inputmode,
     enterkeyhint,
-    autocomplete,
     list,
     oninput,
     onchange,
@@ -87,7 +73,7 @@
 
   const uid = $props.id();
 
-  let controlId = $derived(id ?? `${uid}-control`);
+  const controlId = `${uid}-control`;
   let hintId = `${uid}-hint`;
   let errorId = `${uid}-error`;
   let describedBy = $derived(
@@ -96,7 +82,7 @@
 </script>
 
 <div class="vv-field">
-  <label class={['vv-label', { 'vv-sr-only': hideLabel }]} for={controlId}>
+  <label class={['vv-label', { 'sr-only': hideLabel }]} for={controlId}>
     {label}
   </label>
 
@@ -174,13 +160,9 @@
         {readonly}
         {required}
         autofocus={autofocus || undefined}
-        {min}
-        {max}
-        {step}
         {maxlength}
         {inputmode}
         {enterkeyhint}
-        {autocomplete}
         {list}
         aria-invalid={error ? 'true' : undefined}
         aria-describedby={describedBy}
@@ -221,18 +203,6 @@
     font-weight: var(--weight-medium);
     line-height: var(--leading-snug);
     color: var(--color-ink-secondary);
-  }
-
-  .vv-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .vv-field-row {

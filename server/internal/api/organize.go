@@ -3,107 +3,21 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/discover"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/scanner"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
-
-type SeriesSummary struct {
-	ID               string   `json:"id"`
-	Slug             string   `json:"slug"`
-	Name             string   `json:"name"`
-	SortName         string   `json:"sort_name"`
-	Description      string   `json:"description,omitempty"`
-	CoverPath        string   `json:"cover_path,omitempty"`
-	BookCount        int      `json:"book_count"`
-	ReadCount        int      `json:"read_count"`
-	InProgressCount  int      `json:"in_progress_count"`
-	TotalDurationMS  int64    `json:"total_duration_ms"`
-	Authors          []string `json:"authors"`
-	SampleCovers     []string `json:"sample_covers"`
-	SampleBookSlugs  []string `json:"sample_book_slugs"`
-	MemberBookSlugs  []string `json:"member_book_slugs"`
-	NextBookSlug     string   `json:"next_book_slug,omitempty"`
-	NextBookTitle    string   `json:"next_book_title,omitempty"`
-	NextBookSequence float64  `json:"next_book_sequence,omitempty"`
-	NextBookInProg   bool     `json:"next_book_in_progress,omitempty"`
-	LastReadAt       string   `json:"last_read_at,omitempty"`
-	LatestAddedAt    string   `json:"latest_added_at,omitempty"`
-	Tags             []string `json:"tags"`
-}
-
-type SeriesBookEntry struct {
-	Book          db.BookRow `json:"book"`
-	Sequence      float64    `json:"sequence"`
-	SequenceLabel string     `json:"sequence_label,omitempty"`
-	IsPrimary     bool       `json:"is_primary"`
-}
-
-type SeriesDetailResponse struct {
-	Series      SeriesSummary      `json:"series"`
-	Books       []SeriesBookEntry  `json:"books"`
-	Collections []db.CollectionRow `json:"collections"`
-}
-
-type CollectionSummary struct {
-	ID                string   `json:"id"`
-	Slug              string   `json:"slug"`
-	Name              string   `json:"name"`
-	SortName          string   `json:"sort_name"`
-	Description       string   `json:"description,omitempty"`
-	CoverPath         string   `json:"cover_path,omitempty"`
-	Kind              string   `json:"kind"`
-	CollapseOnShelf   bool     `json:"collapse_on_shelf"`
-	OwnerUserID       string   `json:"owner_user_id,omitempty"`
-	IsShared          bool     `json:"is_shared"`
-	CanEdit           bool     `json:"can_edit"`
-	BookCount         int      `json:"book_count"`
-	DirectBookCount   int      `json:"direct_book_count"`
-	SeriesCount       int      `json:"series_count"`
-	ReadCount         int      `json:"read_count"`
-	TotalDurationMS   int64    `json:"total_duration_ms"`
-	SampleCovers      []string `json:"sample_covers"`
-	MemberBookSlugs   []string `json:"member_book_slugs"`
-	MemberSeriesSlugs []string `json:"member_series_slugs"`
-	LastReadAt        string   `json:"last_read_at,omitempty"`
-	LatestAddedAt     string   `json:"latest_added_at,omitempty"`
-	Tags              []string `json:"tags"`
-}
-
-type CollectionDetailResponse struct {
-	Collection CollectionSummary `json:"collection"`
-	Series     []SeriesSummary   `json:"series"`
-	Books      []db.BookRow      `json:"books"`
-}
-
-type AuthorSummary struct {
-	ID              string   `json:"id"`
-	Slug            string   `json:"slug"`
-	Name            string   `json:"name"`
-	SortName        string   `json:"sort_name"`
-	Bio             string   `json:"bio,omitempty"`
-	BookCount       int      `json:"book_count"`
-	SeriesCount     int      `json:"series_count"`
-	ReadCount       int      `json:"read_count"`
-	TotalDurationMS int64    `json:"total_duration_ms"`
-	SeriesNames     []string `json:"series_names"`
-	SeriesSlugs     []string `json:"series_slugs"`
-	SampleCovers    []string `json:"sample_covers"`
-	MemberBookSlugs []string `json:"member_book_slugs"`
-}
-
-type AuthorDetailResponse struct {
-	Author          AuthorSummary   `json:"author"`
-	Series          []SeriesSummary `json:"series"`
-	StandaloneBooks []db.BookRow    `json:"standalone_books"`
-	AllBooks        []db.BookRow    `json:"all_books"`
-}
 
 type orgSnapshot struct {
 	booksBySlug      map[string]db.BookRow
@@ -111,12 +25,13 @@ type orgSnapshot struct {
 	seriesByID       map[string]db.SeriesRow
 	seriesBySlug     map[string]db.SeriesRow
 	bookSeriesLinks  []db.BookSeriesLink
-	seriesEntries    map[string][]SeriesBookEntry // seriesID -> sorted visible entries
-	seriesSummaries  map[string]SeriesSummary     // seriesID -> summary
+	seriesEntries    map[string][]model.SeriesBookEntry // seriesID -> sorted visible entries
+	seriesSummaries  map[string]model.SeriesSummary     // seriesID -> summary
 	authorsList      []db.AuthorRow
-	authorByID       map[string]db.AuthorRow
+	authorBySlug     map[string]db.AuthorRow
 	bookAuthorLinks  []db.BookAuthorLink
 	collectionsList  []db.CollectionRow
+	collectionBySlug map[string]db.CollectionRow
 	collectionItems  []db.CollectionItemRow
 }
 
@@ -129,15 +44,13 @@ func isBookInProgress(b db.BookRow) bool {
 }
 
 func (s *Server) buildOrgSnapshot(user auth.User) (*orgSnapshot, error) {
-	allBooks, err := s.DB.ListBooksForUser(user.ID)
+	visibleBooks, err := s.visibleBooksForUser(user)
 	if err != nil {
 		return nil, err
 	}
-	booksBySlug := make(map[string]db.BookRow, len(allBooks))
-	for _, b := range allBooks {
-		if user.CanAccessTags(b.Tags) {
-			booksBySlug[b.Slug] = b
-		}
+	booksBySlug := make(map[string]db.BookRow, len(visibleBooks))
+	for _, b := range visibleBooks {
+		booksBySlug[b.Slug] = b
 	}
 
 	seriesList, err := s.DB.ListSeries()
@@ -155,13 +68,13 @@ func (s *Server) buildOrgSnapshot(user auth.User) (*orgSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	seriesEntries := map[string][]SeriesBookEntry{}
+	seriesEntries := map[string][]model.SeriesBookEntry{}
 	for _, l := range bsLinks {
 		b, ok := booksBySlug[l.BookSlug]
 		if !ok {
 			continue
 		}
-		seriesEntries[l.SeriesID] = append(seriesEntries[l.SeriesID], SeriesBookEntry{
+		seriesEntries[l.SeriesID] = append(seriesEntries[l.SeriesID], model.SeriesBookEntry{
 			Book:          b,
 			Sequence:      l.Sequence,
 			SequenceLabel: l.SequenceLabel,
@@ -182,7 +95,7 @@ func (s *Server) buildOrgSnapshot(user auth.User) (*orgSnapshot, error) {
 		seriesEntries[sid] = entries
 	}
 
-	seriesSummaries := make(map[string]SeriesSummary, len(seriesList))
+	seriesSummaries := make(map[string]model.SeriesSummary, len(seriesList))
 	for _, sr := range seriesList {
 		entries := seriesEntries[sr.ID]
 		if len(entries) == 0 && !user.IsAdmin {
@@ -199,9 +112,9 @@ func (s *Server) buildOrgSnapshot(user auth.User) (*orgSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	authorByID := make(map[string]db.AuthorRow, len(authorsList))
+	authorBySlug := make(map[string]db.AuthorRow, len(authorsList))
 	for _, a := range authorsList {
-		authorByID[a.ID] = a
+		authorBySlug[a.Slug] = a
 	}
 	baLinks, err := s.DB.ListAllBookAuthors()
 	if err != nil {
@@ -212,29 +125,34 @@ func (s *Server) buildOrgSnapshot(user auth.User) (*orgSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	collectionBySlug := make(map[string]db.CollectionRow, len(colsList))
+	for _, c := range colsList {
+		collectionBySlug[c.Slug] = c
+	}
 	colItems, err := s.DB.ListAllCollectionItems()
 	if err != nil {
 		return nil, err
 	}
 
 	return &orgSnapshot{
-		booksBySlug:     booksBySlug,
-		seriesList:      seriesList,
-		seriesByID:      seriesByID,
-		seriesBySlug:    seriesBySlug,
-		bookSeriesLinks: bsLinks,
-		seriesEntries:   seriesEntries,
-		seriesSummaries: seriesSummaries,
-		authorsList:     authorsList,
-		authorByID:      authorByID,
-		bookAuthorLinks: baLinks,
-		collectionsList: colsList,
-		collectionItems: colItems,
+		booksBySlug:      booksBySlug,
+		seriesList:       seriesList,
+		seriesByID:       seriesByID,
+		seriesBySlug:     seriesBySlug,
+		bookSeriesLinks:  bsLinks,
+		seriesEntries:    seriesEntries,
+		seriesSummaries:  seriesSummaries,
+		authorsList:      authorsList,
+		authorBySlug:     authorBySlug,
+		bookAuthorLinks:  baLinks,
+		collectionsList:  colsList,
+		collectionBySlug: collectionBySlug,
+		collectionItems:  colItems,
 	}, nil
 }
 
-func buildSeriesSummary(sr db.SeriesRow, entries []SeriesBookEntry) SeriesSummary {
-	sum := SeriesSummary{
+func buildSeriesSummary(sr db.SeriesRow, entries []model.SeriesBookEntry) model.SeriesSummary {
+	sum := model.SeriesSummary{
 		ID:              sr.ID,
 		Slug:            sr.Slug,
 		Name:            sr.Name,
@@ -251,8 +169,8 @@ func buildSeriesSummary(sr db.SeriesRow, entries []SeriesBookEntry) SeriesSummar
 	authorSeen := map[string]bool{}
 	tagSeen := map[string]bool{}
 	var latestInProgAt string
-	var inProgEntry *SeriesBookEntry
-	var firstUnreadEntry *SeriesBookEntry
+	var inProgEntry *model.SeriesBookEntry
+	var firstUnreadEntry *model.SeriesBookEntry
 
 	for i := range entries {
 		e := &entries[i]
@@ -314,9 +232,9 @@ func buildSeriesSummary(sr db.SeriesRow, entries []SeriesBookEntry) SeriesSummar
 	return sum
 }
 
-func (snap *orgSnapshot) buildCollectionSummary(c db.CollectionRow, user auth.User) (CollectionSummary, []SeriesSummary, []db.BookRow, bool) {
+func (snap *orgSnapshot) buildCollectionSummary(c db.CollectionRow, user auth.User) (model.CollectionSummary, []model.SeriesSummary, []db.BookRow, bool) {
 	canEdit := (c.OwnerUserID == "" && user.IsAdmin) || (c.OwnerUserID != "" && c.OwnerUserID == user.ID)
-	cs := CollectionSummary{
+	cs := model.CollectionSummary{
 		ID:                c.ID,
 		Slug:              c.Slug,
 		Name:              c.Name,
@@ -334,7 +252,7 @@ func (snap *orgSnapshot) buildCollectionSummary(c db.CollectionRow, user auth.Us
 		Tags:              []string{},
 	}
 
-	var memberSeries []SeriesSummary
+	var memberSeries []model.SeriesSummary
 	var directBooks []db.BookRow
 	seriesCoveredBooks := map[string]bool{}
 	seenBooks := map[string]bool{}
@@ -391,7 +309,7 @@ func (snap *orgSnapshot) buildCollectionSummary(c db.CollectionRow, user auth.Us
 	return cs, memberSeries, standaloneBooks, visible
 }
 
-func addBookToCollectionStats(cs *CollectionSummary, b db.BookRow, tagSeen map[string]bool) {
+func addBookToCollectionStats(cs *model.CollectionSummary, b db.BookRow, tagSeen map[string]bool) {
 	cs.MemberBookSlugs = append(cs.MemberBookSlugs, b.Slug)
 	if b.CoverPath != "" && len(cs.SampleCovers) < 4 {
 		cs.SampleCovers = append(cs.SampleCovers, b.Slug)
@@ -418,8 +336,8 @@ func addBookToCollectionStats(cs *CollectionSummary, b db.BookRow, tagSeen map[s
 	}
 }
 
-func (snap *orgSnapshot) buildAuthorSummary(a db.AuthorRow) (AuthorSummary, []SeriesSummary, []db.BookRow, []db.BookRow) {
-	as := AuthorSummary{
+func (snap *orgSnapshot) buildAuthorSummary(a db.AuthorRow) (model.AuthorSummary, []model.SeriesSummary, []db.BookRow, []db.BookRow) {
+	as := model.AuthorSummary{
 		ID:              a.ID,
 		Slug:            a.Slug,
 		Name:            a.Name,
@@ -449,7 +367,7 @@ func (snap *orgSnapshot) buildAuthorSummary(a db.AuthorRow) (AuthorSummary, []Se
 	})
 
 	seriesByIDSeen := map[string]bool{}
-	var authorSeries []SeriesSummary
+	var authorSeries []model.SeriesSummary
 	var standalone []db.BookRow
 	bookPrimarySeries := map[string]string{}
 	for _, l := range snap.bookSeriesLinks {
@@ -500,7 +418,6 @@ func (s *Server) enrichBookDetailOrganization(user auth.User, detail *library.Bo
 	}
 	slug := detail.Summary.Slug
 
-	// 1. Primary series navigation (prev/next visible book in sequence order).
 	var primarySeriesID string
 	for _, l := range detail.SeriesLinks {
 		if l.IsPrimary {
@@ -513,7 +430,7 @@ func (s *Server) enrichBookDetailOrganization(user auth.User, detail *library.Bo
 		sr := snap.seriesByID[primarySeriesID]
 		for i, e := range entries {
 			if e.Book.Slug == slug {
-				nav := &library.SeriesNavSummary{
+				nav := &model.SeriesNavSummary{
 					SeriesSlug: sr.Slug,
 					SeriesName: sr.Name,
 					Position:   i + 1,
@@ -533,7 +450,6 @@ func (s *Server) enrichBookDetailOrganization(user auth.User, detail *library.Bo
 		}
 	}
 
-	// 2. Visible collections containing this book directly or via any of its series.
 	bookSeriesSet := map[string]bool{}
 	for _, l := range detail.SeriesLinks {
 		bookSeriesSet[l.SeriesID] = true
@@ -553,8 +469,6 @@ func (s *Server) enrichBookDetailOrganization(user auth.User, detail *library.Bo
 	detail.Collections = memberCols
 }
 
-// --- Series HTTP Handlers ---
-
 func (s *Server) handleListSeries(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
 	snap, err := s.buildOrgSnapshot(user)
@@ -562,7 +476,7 @@ func (s *Server) handleListSeries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	out := make([]SeriesSummary, 0, len(snap.seriesSummaries))
+	out := make([]model.SeriesSummary, 0, len(snap.seriesSummaries))
 	for _, sr := range snap.seriesList {
 		if sum, ok := snap.seriesSummaries[sr.ID]; ok {
 			out = append(out, sum)
@@ -602,7 +516,7 @@ func (s *Server) handleGetSeries(w http.ResponseWriter, r *http.Request) {
 			cols = append(cols, c)
 		}
 	}
-	writeJSONCompressed(w, r, http.StatusOK, SeriesDetailResponse{
+	writeJSONCompressed(w, r, http.StatusOK, model.SeriesDetailResponse{
 		Series:      sum,
 		Books:       entries,
 		Collections: cols,
@@ -733,9 +647,9 @@ func (s *Server) handleSyncSeriesOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entries := snap.seriesEntries[sr.ID]
-	inputs := make([]discover.SeriesOrderBookInput, 0, len(entries))
+	inputs := make([]model.SeriesOrderBookInput, 0, len(entries))
 	for _, e := range entries {
-		inputs = append(inputs, discover.SeriesOrderBookInput{
+		inputs = append(inputs, model.SeriesOrderBookInput{
 			BookSlug:        e.Book.Slug,
 			Title:           e.Book.Title,
 			Author:          e.Book.Author,
@@ -794,7 +708,7 @@ func (s *Server) handleSetBookSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -813,8 +727,6 @@ func (s *Server) handleSetBookSeries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// --- Collections HTTP Handlers ---
-
 func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
 	snap, err := s.buildOrgSnapshot(user)
@@ -822,7 +734,7 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	out := make([]CollectionSummary, 0, len(snap.collectionsList))
+	out := make([]model.CollectionSummary, 0, len(snap.collectionsList))
 	for _, c := range snap.collectionsList {
 		cs, _, _, visible := snap.buildCollectionSummary(c, user)
 		if visible {
@@ -840,29 +752,23 @@ func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	var found *db.CollectionRow
-	for i := range snap.collectionsList {
-		if snap.collectionsList[i].Slug == slug {
-			found = &snap.collectionsList[i]
-			break
-		}
-	}
-	if found == nil {
+	found, exists := snap.collectionBySlug[slug]
+	if !exists {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("collection %q not found", slug))
 		return
 	}
-	cs, memberSeries, standaloneBooks, visible := snap.buildCollectionSummary(*found, user)
+	cs, memberSeries, standaloneBooks, visible := snap.buildCollectionSummary(found, user)
 	if !visible {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("collection %q not found", slug))
 		return
 	}
 	if memberSeries == nil {
-		memberSeries = []SeriesSummary{}
+		memberSeries = []model.SeriesSummary{}
 	}
 	if standaloneBooks == nil {
 		standaloneBooks = []db.BookRow{}
 	}
-	writeJSONCompressed(w, r, http.StatusOK, CollectionDetailResponse{
+	writeJSONCompressed(w, r, http.StatusOK, model.CollectionDetailResponse{
 		Collection: cs,
 		Series:     memberSeries,
 		Books:      standaloneBooks,
@@ -916,7 +822,10 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if len(validBooks) > 0 || len(seriesIDs) > 0 {
-		_ = s.DB.AddCollectionItems(col.ID, validBooks, seriesIDs)
+		if err := s.DB.AddCollectionItems(col.ID, validBooks, seriesIDs); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
 	}
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusCreated, col)
@@ -940,12 +849,27 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 		Kind            *string `json:"kind"`
 		CoverPath       *string `json:"cover_path"`
 		CollapseOnShelf *bool   `json:"collapse_on_shelf"`
+		Shared          *bool   `json:"shared"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	updated, err := s.DB.UpdateCollection(slug, req.Name, req.Description, req.Kind, req.CoverPath, req.CollapseOnShelf)
+	var ownerUserID *string
+	if req.Shared != nil {
+		if *req.Shared {
+			if !user.IsAdmin {
+				writeErr(w, http.StatusForbidden, fmt.Errorf("only admins can share collections"))
+				return
+			}
+			empty := ""
+			ownerUserID = &empty
+		} else {
+			uid := user.ID
+			ownerUserID = &uid
+		}
+	}
+	updated, err := s.DB.UpdateCollection(slug, req.Name, req.Description, req.Kind, req.CoverPath, req.CollapseOnShelf, ownerUserID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1028,7 +952,10 @@ func (s *Server) handleModifyCollectionItems(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		if len(req.RemoveBooks) > 0 {
-			_ = s.DB.RemoveCollectionItems(cur.ID, req.RemoveBooks, nil)
+			if err := s.DB.RemoveCollectionItems(cur.ID, req.RemoveBooks, nil); err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
 		}
 	}
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
@@ -1046,14 +973,8 @@ func (s *Server) handleBulkTagCollection(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	var found *db.CollectionRow
-	for i := range snap.collectionsList {
-		if snap.collectionsList[i].Slug == slug {
-			found = &snap.collectionsList[i]
-			break
-		}
-	}
-	if found == nil {
+	found, exists := snap.collectionBySlug[slug]
+	if !exists {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("collection %q not found", slug))
 		return
 	}
@@ -1065,7 +986,7 @@ func (s *Server) handleBulkTagCollection(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	cs, _, _, _ := snap.buildCollectionSummary(*found, user)
+	cs, _, _, _ := snap.buildCollectionSummary(found, user)
 	n, err := s.DB.BulkAddRemoveBookTags(cs.MemberBookSlugs, req.AddTags, req.RemoveTags)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -1075,8 +996,6 @@ func (s *Server) handleBulkTagCollection(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": n})
 }
 
-// --- Authors HTTP Handlers ---
-
 func (s *Server) handleListAuthors(w http.ResponseWriter, r *http.Request) {
 	user := auth.FromContext(r.Context())
 	snap, err := s.buildOrgSnapshot(user)
@@ -1084,7 +1003,7 @@ func (s *Server) handleListAuthors(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	out := make([]AuthorSummary, 0, len(snap.authorsList))
+	out := make([]model.AuthorSummary, 0, len(snap.authorsList))
 	for _, a := range snap.authorsList {
 		as, _, _, _ := snap.buildAuthorSummary(a)
 		if as.BookCount > 0 {
@@ -1102,24 +1021,18 @@ func (s *Server) handleGetAuthor(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	var found *db.AuthorRow
-	for i := range snap.authorsList {
-		if snap.authorsList[i].Slug == slug {
-			found = &snap.authorsList[i]
-			break
-		}
-	}
-	if found == nil {
+	found, exists := snap.authorBySlug[slug]
+	if !exists {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("author %q not found", slug))
 		return
 	}
-	as, authorSeries, standalone, allBooks := snap.buildAuthorSummary(*found)
+	as, authorSeries, standalone, allBooks := snap.buildAuthorSummary(found)
 	if as.BookCount == 0 && !user.IsAdmin {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("author %q not found", slug))
 		return
 	}
 	if authorSeries == nil {
-		authorSeries = []SeriesSummary{}
+		authorSeries = []model.SeriesSummary{}
 	}
 	if standalone == nil {
 		standalone = []db.BookRow{}
@@ -1127,7 +1040,7 @@ func (s *Server) handleGetAuthor(w http.ResponseWriter, r *http.Request) {
 	if allBooks == nil {
 		allBooks = []db.BookRow{}
 	}
-	writeJSONCompressed(w, r, http.StatusOK, AuthorDetailResponse{
+	writeJSONCompressed(w, r, http.StatusOK, model.AuthorDetailResponse{
 		Author:          as,
 		Series:          authorSeries,
 		StandaloneBooks: standalone,
@@ -1203,22 +1116,31 @@ func (s *Server) handleSwapAuthorToNarrator(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": n})
 }
 
-// --- Bulk Organize & Cleanup Handlers ---
+func (s *Server) applyBulkBookMetadataPatch(slug string, patch library.BookConfigPatch, fallbackDB db.BookMetadataUpdate) error {
+	if s.Lib != nil {
+		if dir, err := s.Lib.BookDir(slug); err == nil {
+			if _, stErr := os.Stat(filepath.Join(dir, "book.toml")); stErr == nil {
+				if _, err := s.Lib.UpdateBookConfig(slug, patch); err != nil {
+					return err
+				}
+				s.markPublishedM4BStale(slug)
+				return nil
+			}
+		}
+	}
+	if err := s.DB.UpdateBookMetadataInDB(slug, fallbackDB); err != nil {
+		return err
+	}
+	s.markPublishedM4BStale(slug)
+	return nil
+}
 
 func (s *Server) applyBulkBookGenreUpdate(slug, nextGenre string) error {
-	if s.Lib != nil {
-		if _, err := s.Lib.UpdateBookConfig(slug, library.BookConfigPatch{Genre: &nextGenre}); err != nil {
-			return err
-		}
-		if pub, _ := s.DB.GetPublishedExport(slug, "m4b"); pub != nil && s.Lib.IsPathInsidePublishDir(pub.DestPath) {
-			if s.Jobs != nil {
-				s.Jobs.BumpPublishGen(slug)
-			}
-			_ = s.DB.MarkPublishedExportStale(slug, "m4b", true)
-		}
-		return nil
-	}
-	return s.DB.UpdateBookMetadataInDB(slug, db.BookMetadataUpdate{Genre: &nextGenre})
+	return s.applyBulkBookMetadataPatch(
+		slug,
+		library.BookConfigPatch{Genre: &nextGenre},
+		db.BookMetadataUpdate{Genre: &nextGenre},
+	)
 }
 
 func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request) {
@@ -1248,7 +1170,7 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	for _, sl := range req.Slugs {
-		if err := library.ValidateSlug(sl); err != nil {
+		if err := fsutil.ValidateSlug(sl); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -1281,7 +1203,7 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 			var idx float64
 			if req.AutoNumber {
 				if b, _ := s.DB.GetBook(sl); b != nil {
-					if b.SeriesIndex > 0 && db.NormalizeSeriesKey(b.Series) == sr.NormKey {
+					if b.SeriesIndex > 0 && textnorm.NormalizeSeriesKey(b.Series) == sr.NormKey {
 						idx = b.SeriesIndex
 					} else if _, _, pn, ok := scanner.ParseSeriesFromTitle(b.Title); ok && pn > 0 {
 						idx = pn
@@ -1300,11 +1222,32 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
+		for _, e := range entries {
+			if s.Lib != nil {
+				if dir, dErr := s.Lib.BookDir(e.BookSlug); dErr == nil {
+					if _, stErr := os.Stat(filepath.Join(dir, "book.toml")); stErr == nil {
+						seriesName := sr.Name
+						seq := e.Sequence
+						if _, uErr := s.Lib.UpdateBookConfig(e.BookSlug, library.BookConfigPatch{
+							Series:      &seriesName,
+							SeriesIndex: &seq,
+						}); uErr != nil {
+							log.Printf("[organize] sync book.toml series for %s: %v", e.BookSlug, uErr)
+						}
+					}
+				}
+			}
+			s.markPublishedM4BStale(e.BookSlug)
+		}
 		updated = len(entries)
 
 	case "clear_series":
 		for _, sl := range req.Slugs {
-			if err := s.DB.UpdateBookMetadataInDB(sl, db.BookMetadataUpdate{ClearSeries: true}); err == nil {
+			if err := s.applyBulkBookMetadataPatch(
+				sl,
+				library.BookConfigPatch{ClearSeries: true},
+				db.BookMetadataUpdate{ClearSeries: true},
+			); err == nil {
 				updated++
 			}
 		}
@@ -1345,18 +1288,21 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 		narrStr := strings.TrimSpace(req.Narrator)
 		for _, sl := range req.Slugs {
 			upd := db.BookMetadataUpdate{}
+			patch := library.BookConfigPatch{}
 			if authStr != "" {
 				a := authStr
 				upd.Author = &a
+				patch.Author = &a
 			}
 			if narrStr != "" {
 				n := narrStr
 				upd.Narrator = &n
+				patch.Narrator = &n
 			}
 			if upd.Author == nil && upd.Narrator == nil {
 				continue
 			}
-			if err := s.DB.UpdateBookMetadataInDB(sl, upd); err == nil {
+			if err := s.applyBulkBookMetadataPatch(sl, patch, upd); err == nil {
 				updated++
 			}
 		}
@@ -1372,10 +1318,11 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 				newAuth = b.Narrator
 			}
 			newNarr := b.Author
-			if err := s.DB.UpdateBookMetadataInDB(sl, db.BookMetadataUpdate{
-				Author:   &newAuth,
-				Narrator: &newNarr,
-			}); err == nil {
+			if err := s.applyBulkBookMetadataPatch(
+				sl,
+				library.BookConfigPatch{Author: &newAuth, Narrator: &newNarr},
+				db.BookMetadataUpdate{Author: &newAuth, Narrator: &newNarr},
+			); err == nil {
 				updated++
 			}
 		}
@@ -1385,7 +1332,7 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 		if strings.TrimSpace(req.Genre) != "" {
 			rawGenres = append(rawGenres, req.Genre)
 		}
-		cleanGenre := db.FormatGenres(rawGenres)
+		cleanGenre := textnorm.FormatGenres(rawGenres)
 		if cleanGenre == "" {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("genre is required"))
 			return
@@ -1401,7 +1348,7 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 		if strings.TrimSpace(req.Genre) != "" {
 			rawGenres = append(rawGenres, req.Genre)
 		}
-		addList := db.ParseGenres(strings.Join(rawGenres, ", "))
+		addList := textnorm.ParseGenres(strings.Join(rawGenres, ", "))
 		if len(addList) == 0 {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("at least one valid genre is required"))
 			return
@@ -1411,7 +1358,7 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 			if b == nil {
 				continue
 			}
-			nextGenre := db.MergeBookGenres(b.Genre, addList, nil)
+			nextGenre := textnorm.MergeBookGenres(b.Genre, addList, nil)
 			if err := s.applyBulkBookGenreUpdate(sl, nextGenre); err == nil {
 				updated++
 			}
@@ -1424,7 +1371,7 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 		}
 		var remList []string
 		for _, rg := range rawGenres {
-			if parsed := db.ParseGenres(rg); len(parsed) > 0 {
+			if parsed := textnorm.ParseGenres(rg); len(parsed) > 0 {
 				remList = append(remList, parsed...)
 			} else if t := strings.TrimSpace(rg); t != "" {
 				remList = append(remList, t)
@@ -1439,7 +1386,7 @@ func (s *Server) handleBulkBooksOrganize(w http.ResponseWriter, r *http.Request)
 			if b == nil {
 				continue
 			}
-			nextGenre := db.MergeBookGenres(b.Genre, nil, remList)
+			nextGenre := textnorm.MergeBookGenres(b.Genre, nil, remList)
 			if err := s.applyBulkBookGenreUpdate(sl, nextGenre); err == nil {
 				updated++
 			}
@@ -1486,17 +1433,7 @@ func (s *Server) handleCleanupSuggestions(w http.ResponseWriter, r *http.Request
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	if s.Scanner == nil {
-		sc := scanner.NewService(s.DB, s.Cfg.BooksDir, s.Cfg.CacheDir, s.Hub, 0)
-		suggs, err := sc.DetectCleanupSuggestions()
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"suggestions": suggs})
-		return
-	}
-	suggs, err := s.Scanner.DetectCleanupSuggestions()
+	suggs, err := scanner.DetectCleanupSuggestions(s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -1508,14 +1445,13 @@ func (s *Server) handleReorganizeLibraries(w http.ResponseWriter, r *http.Reques
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	sc := s.Scanner
-	if sc == nil {
-		sc = scanner.NewService(s.DB, s.Cfg.BooksDir, s.Cfg.CacheDir, s.Hub, 0)
-	}
-	sum, err := sc.ReorganizeLibraryMetadata()
+	sum, err := scanner.ReorganizeLibraryMetadata(s.DB)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if s.Hub != nil && (sum.BooksUpdated > 0 || sum.CollectionsCreated > 0) {
+		s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "summary": sum})
 }

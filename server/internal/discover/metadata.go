@@ -2,13 +2,9 @@ package discover
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"html"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -19,77 +15,10 @@ import (
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/model"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
-// CandidateSeriesRef represents a single series + sequence entry returned by a catalog provider.
-type CandidateSeriesRef struct {
-	Name     string  `json:"name"`
-	Sequence float64 `json:"sequence,omitempty"`
-}
-
-// MetadataCandidate represents a book/audiobook metadata match from an external catalog provider.
-type MetadataCandidate struct {
-	ID                string               `json:"id"`
-	Source            string               `json:"source"`       // "audible" | "apple" | "openlibrary"
-	SourceLabel       string               `json:"source_label"` // "Audible" | "Apple Books" | "Open Library"
-	Title             string               `json:"title"`
-	Subtitle          string               `json:"subtitle,omitempty"`
-	Author            string               `json:"author,omitempty"`
-	Narrator          string               `json:"narrator,omitempty"`
-	Series            string               `json:"series,omitempty"`
-	SeriesIndex       float64              `json:"series_index,omitempty"`
-	SeriesEntries     []CandidateSeriesRef `json:"series_entries,omitempty"`
-	Year              int                  `json:"year,omitempty"`
-	Genre             string               `json:"genre,omitempty"`
-	ISBN              string               `json:"isbn,omitempty"`
-	ASIN              string               `json:"asin,omitempty"`
-	OLWorkID          string               `json:"ol_work_id,omitempty"`
-	Description       string               `json:"description,omitempty"`
-	CoverURL          string               `json:"cover_url,omitempty"`
-	PreviewURL        string               `json:"preview_url,omitempty"`
-	DurationMin       int                  `json:"duration_min,omitempty"`
-	Score             float64              `json:"score,omitempty"`
-	AuthorWasNarrator bool                 `json:"author_was_narrator,omitempty"`
-}
-
-// SeriesOrderBookInput describes one book inside a series when previewing canonical online order.
-type SeriesOrderBookInput struct {
-	BookSlug        string
-	Title           string
-	Author          string
-	CurrentSequence float64
-	CurrentYear     int
-}
-
-// SeriesOrderSuggestion represents the online lookup result for a single book in a series.
-type SeriesOrderSuggestion struct {
-	BookSlug          string  `json:"book_slug"`
-	Title             string  `json:"title"`
-	Author            string  `json:"author"`
-	CurrentSequence   float64 `json:"current_sequence"`
-	SuggestedSequence float64 `json:"suggested_sequence,omitempty"`
-	CurrentYear       int     `json:"current_year,omitempty"`
-	SuggestedYear     int     `json:"suggested_year,omitempty"`
-	MatchedTitle      string  `json:"matched_title,omitempty"`
-	MatchedSeries     string  `json:"matched_series,omitempty"`
-	Source            string  `json:"source,omitempty"`
-	Confidence        float64 `json:"confidence,omitempty"`
-	Status            string  `json:"status"` // "matched" | "unchanged" | "series_mismatch" | "year_only" | "unmatched"
-	Note              string  `json:"note,omitempty"`
-}
-
-// SeriesOrderPreview summarizes proposed online series numbers and original publication years.
-type SeriesOrderPreview struct {
-	SeriesName       string                  `json:"series_name"`
-	Items            []SeriesOrderSuggestion `json:"items"`
-	MatchedCount     int                     `json:"matched_count"`
-	ChangedSeqCount  int                     `json:"changed_seq_count"`
-	ChangedYearCount int                     `json:"changed_year_count"`
-	MismatchCount    int                     `json:"mismatch_count"`
-	UnmatchedCount   int                     `json:"unmatched_count"`
-}
-
-// MetadataSearchRequest configures an interactive or automated external metadata lookup.
 type MetadataSearchRequest struct {
 	Query       string
 	Title       string
@@ -104,8 +33,6 @@ type MetadataSearchRequest struct {
 
 var (
 	asinRe               = regexp.MustCompile(`^(?i)B0[A-Z0-9]{8}$`)
-	htmlTagRe            = regexp.MustCompile(`<[^>]+>`)
-	htmlBreakRe          = regexp.MustCompile(`(?i)</?(?:p|br|div|li)\b[^>]*>`)
 	leadingNumPrefixRe   = regexp.MustCompile(`^\s*\d{1,3}\s*[-._)]\s+`)
 	trailingBracketRe    = regexp.MustCompile(`(?i)\s*[\[(]\s*(?:unabridged|abridged|audiobook|mp3|m4b|epub|retail|v\d+|book\s+\d+[^)\]]*|complete[^)\]]*)\s*[\])]\s*$`)
 	dateLikeTitleRe      = regexp.MustCompile(`\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})\b`)
@@ -115,29 +42,10 @@ var (
 	appleArtworkSizeRe   = regexp.MustCompile(`/\d+x\d+bb\.(jpg|jpeg|png|webp)$`)
 	trailingBookNumRe    = regexp.MustCompile(`(?i)\s*(?:[:,–—-]\s*)?(?:book|vol(?:ume)?\.?|part|#)\s*\d+(?:\.\d+)?\s*$`)
 	trailingBareDigitRe  = regexp.MustCompile(`\s+\d{1,2}\s*$`)
-	multiNewlineRe       = regexp.MustCompile(`\n{3,}`)
-	inlineSpacesRe       = regexp.MustCompile(`[ \t]{2,}`)
 	seriesParenSuffixRe  = regexp.MustCompile(`\s*\([^)]*\)\s*$`)
 	seriesGenericTailRe  = regexp.MustCompile(`(?i)\s+(?:series|books?|novels?|trilogy|saga|chronicles?)\s*$`)
 	olParenSeriesSeqRe   = regexp.MustCompile(`(?i)\(([^()]{2,60}?)\s*(?:,?\s*(?:book|vol\.?|#)\s*)#?\s*(\d{1,3}(?:\.\d{1,2})?)\s*\)`)
 )
-
-var junkAuthorSet = map[string]bool{
-	"":                true,
-	"artist":          true,
-	"author":          true,
-	"unknown":         true,
-	"unknown author":  true,
-	"unknown artist":  true,
-	"various":         true,
-	"various authors": true,
-	"various artists": true,
-	"track":           true,
-	"none":            true,
-	"anonymous":       true,
-	"audiobook":       true,
-	"audiobooks":      true,
-}
 
 var titleStopwords = map[string]bool{
 	"a": true, "an": true, "the": true, "of": true, "in": true, "on": true,
@@ -146,70 +54,13 @@ var titleStopwords = map[string]bool{
 	"over": true, "about": true, "through": true, "upon": true,
 }
 
-// IsJunkAuthor reports whether author is empty or a generic/placeholder ID3 tag
-// (like "Artist", "Unknown", "Unknown artist", "Track", "Various") that should be
-// treated as missing and safely overwritten during metadata enrichment.
 func IsJunkAuthor(author string) bool {
-	return junkAuthorSet[strings.ToLower(strings.TrimSpace(author))]
+	return textnorm.GenericAuthors[strings.ToLower(strings.TrimSpace(author))]
 }
 
-// IsTeachingCompanyAuthor reports whether the author field represents The Teaching Company / The Great Courses.
 func IsTeachingCompanyAuthor(author string) bool {
 	l := strings.ToLower(strings.TrimSpace(author))
 	return strings.Contains(l, "teaching company") || strings.Contains(l, "great courses")
-}
-
-func newPublicImageHTTPClient() *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ipAddr := range ips {
-				if !isPublicIP(ipAddr.IP) {
-					return nil, fmt.Errorf("blocked non-public image IP %s for %s", ipAddr.IP, host)
-				}
-			}
-			for _, ipAddr := range ips {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				err = dialErr
-			}
-			if err == nil {
-				err = fmt.Errorf("no routable public IP found for %s", host)
-			}
-			return nil, err
-		},
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 20 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
-		MaxIdleConns:          8,
-		MaxIdleConnsPerHost:   4,
-	}
-	return &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
-				return fmt.Errorf("blocked redirect to unsupported scheme %q", req.URL.Scheme)
-			}
-			return nil
-		},
-	}
 }
 
 func (s *Service) imageHTTPClient(allowAnyPublicHost bool) *http.Client {
@@ -220,33 +71,9 @@ func (s *Service) imageHTTPClient(allowAnyPublicHost bool) *http.Client {
 		if s.publicImageClient != nil {
 			return s.publicImageClient
 		}
-		return newPublicImageHTTPClient()
+		return newSSRFHTTPClient(true, 8, 4)
 	}
 	return s.httpClient()
-}
-
-func stripHTMLDescription(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	s := htmlBreakRe.ReplaceAllString(raw, "\n")
-	s = htmlTagRe.ReplaceAllString(s, "")
-	s = html.UnescapeString(s)
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	s = strings.ReplaceAll(s, "\u00a0", " ")
-	lines := strings.Split(s, "\n")
-	var clean []string
-	for _, line := range lines {
-		line = inlineSpacesRe.ReplaceAllString(strings.TrimSpace(line), " ")
-		if line != "" {
-			clean = append(clean, line)
-		}
-	}
-	out := strings.Join(clean, "\n\n")
-	out = multiNewlineRe.ReplaceAllString(out, "\n\n")
-	return db.TruncateRunes(strings.TrimSpace(out), 4000)
 }
 
 func parseSeqFloat(raw string) float64 {
@@ -267,7 +94,7 @@ func makePreviewCoverURL(rawCoverURL string) string {
 		return ""
 	}
 	u, err := url.Parse(rawCoverURL)
-	if err != nil || u.Scheme != "https" || !IsAllowedMetadataCoverHost(u.Hostname()) {
+	if err != nil || u.Scheme != "https" || !IsAllowedUpstreamHost(u.Hostname()) {
 		return ""
 	}
 	return "/api/metadata/preview-cover?url=" + url.QueryEscape(rawCoverURL)
@@ -278,38 +105,7 @@ func normalizeAuthorQueryForSearch(author string) string {
 	if IsJunkAuthor(a) {
 		return ""
 	}
-	return cleanLookupAuthor(a)
-}
-
-func stripSeriesPrefixFromTitle(title, series string) string {
-	t := strings.TrimSpace(title)
-	s := strings.TrimSpace(series)
-	if t == "" || len(s) < 3 {
-		return t
-	}
-	lowT := strings.ToLower(t)
-	lowS := strings.ToLower(s)
-	if !strings.HasPrefix(lowT, lowS) {
-		return t
-	}
-	rest := strings.TrimSpace(t[len(s):])
-	if rest == "" {
-		return t
-	}
-	// Strip optional delimiter, "Book", "#", and sequence number after the series name:
-	// e.g. "Magic Tree House 25 Stage Fright on a Summer Night" -> "Stage Fright on a Summer Night"
-	//      "Magic Tree House #25 - Stage Fright..." -> "Stage Fright..."
-	re := regexp.MustCompile(`(?i)^(?:[-–—:]\s*)?(?:(?:book|vol(?:ume)?\.?|part)\s*)?#?\d{1,3}(?:\.\d{1,2})?\s*(?:[-–—:.]\s*|\s+)(.+)$`)
-	if m := re.FindStringSubmatch(rest); len(m) == 2 && len(strings.TrimSpace(m[1])) >= 3 {
-		return strings.TrimSpace(m[1])
-	}
-	if strings.HasPrefix(rest, "-") || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "–") || strings.HasPrefix(rest, "—") {
-		trimmed := strings.TrimSpace(strings.TrimLeft(rest, "-–—: "))
-		if len(trimmed) >= 3 {
-			return trimmed
-		}
-	}
-	return t
+	return formatSingleGutenbergAuthor(a)
 }
 
 // cleanMetadataQuery strips common messy filename/tag noise, known series-number prefixes,
@@ -320,7 +116,7 @@ func cleanMetadataQuery(title, author, series string) (cleanTitle, cleanAuthor s
 
 	t = leadingNumPrefixRe.ReplaceAllString(t, "")
 	if series != "" {
-		t = stripSeriesPrefixFromTitle(t, series)
+		t = textnorm.StripSeriesPrefixFromTitle(t, series)
 	}
 	for {
 		next := trailingBracketRe.ReplaceAllString(t, "")
@@ -369,8 +165,6 @@ func LooksLikeNonBookMedia(title, author string) bool {
 	}
 	return false
 }
-
-// --- Provider 1: Audible Catalog Search + Audnexus ---
 
 type audibleSearchResp struct {
 	Products []audibleProduct `json:"products"`
@@ -463,39 +257,23 @@ func pickAudibleGenre(ladders []audibleCategoryLadder) string {
 	return ""
 }
 
-func (s *Service) FetchAudnexus(ctx context.Context, asin string) (*MetadataCandidate, error) {
+func (s *Service) FetchAudnexus(ctx context.Context, asin string) (*model.MetadataCandidate, error) {
 	asin = strings.ToUpper(strings.TrimSpace(asin))
 	if !asinRe.MatchString(asin) {
 		return nil, fmt.Errorf("invalid ASIN %q", asin)
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 	endpoint := fmt.Sprintf("%s/books/%s", defaultAudnexusBaseURL, url.PathEscape(asin))
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", s.userAgent())
-	req.Header.Set("Accept", "application/json")
-	resp, err := s.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("audnexus HTTP %d", resp.StatusCode)
-	}
 	var b audnexusBook
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&b); err != nil {
+	if err := s.fetchJSON(ctx, 8*time.Second, endpoint, 1<<20, "audnexus", &b); err != nil {
 		return nil, err
 	}
-	desc := stripHTMLDescription(b.Summary)
+	desc := textnorm.StripHTMLDescription(b.Summary)
 	if desc == "" {
-		desc = stripHTMLDescription(b.Description)
+		desc = textnorm.StripHTMLDescription(b.Description)
 	}
 	year := b.Copyright
 	if year < 1000 || year > 2100 {
-		year = parseYearFromDate(b.ReleaseDate)
+		year = textnorm.ExtractYear4(b.ReleaseDate)
 	}
 	genre := ""
 	for _, g := range b.Genres {
@@ -514,7 +292,7 @@ func (s *Service) FetchAudnexus(ctx context.Context, asin string) (*MetadataCand
 		seriesIdx = parseSeqFloat(b.SeriesPrimary.Position)
 	}
 	coverURL := strings.TrimSpace(b.Image)
-	return &MetadataCandidate{
+	return &model.MetadataCandidate{
 		ID:          "audible:" + asin,
 		Source:      "audible",
 		SourceLabel: "Audible",
@@ -526,7 +304,7 @@ func (s *Service) FetchAudnexus(ctx context.Context, asin string) (*MetadataCand
 		SeriesIndex: seriesIdx,
 		Year:        year,
 		Genre:       genre,
-		ISBN:        db.NormalizeISBN(b.ISBN),
+		ISBN:        textnorm.NormalizeISBN(b.ISBN),
 		ASIN:        asin,
 		Description: desc,
 		CoverURL:    coverURL,
@@ -535,7 +313,7 @@ func (s *Service) FetchAudnexus(ctx context.Context, asin string) (*MetadataCand
 	}, nil
 }
 
-func (s *Service) searchAudible(ctx context.Context, keywords string, limit int) ([]MetadataCandidate, error) {
+func (s *Service) searchAudible(ctx context.Context, keywords string, limit int) ([]model.MetadataCandidate, error) {
 	keywords = strings.TrimSpace(keywords)
 	if keywords == "" {
 		return nil, nil
@@ -545,38 +323,22 @@ func (s *Service) searchAudible(ctx context.Context, keywords string, limit int)
 		if err != nil {
 			return nil, err
 		}
-		return []MetadataCandidate{*c}, nil
+		return []model.MetadataCandidate{*c}, nil
 	}
 	if limit <= 0 || limit > 12 {
 		limit = 8
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	endpoint := fmt.Sprintf(
 		"%s/1.0/catalog/products?keywords=%s&num_results=%d&response_groups=contributors,media,product_desc,product_attrs,series,category_ladders&image_sizes=500,1000",
 		defaultAudibleBaseURL,
 		url.QueryEscape(keywords),
 		limit,
 	)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", s.userAgent())
-	req.Header.Set("Accept", "application/json")
-	resp, err := s.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("audible search HTTP %d", resp.StatusCode)
-	}
 	var parsed audibleSearchResp
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
+	if err := s.fetchJSON(ctx, 10*time.Second, endpoint, 2<<20, "audible search", &parsed); err != nil {
 		return nil, err
 	}
-	out := make([]MetadataCandidate, 0, len(parsed.Products))
+	out := make([]model.MetadataCandidate, 0, len(parsed.Products))
 	for _, p := range parsed.Products {
 		title := strings.TrimSpace(p.Title)
 		if title == "" {
@@ -588,28 +350,28 @@ func (s *Service) searchAudible(ctx context.Context, keywords string, limit int)
 		}
 		var seriesName string
 		var seriesIdx float64
-		var seriesEntries []CandidateSeriesRef
+		var seriesEntries []model.CandidateSeriesRef
 		for _, se := range p.Series {
 			sn := strings.TrimSpace(se.Title)
 			si := parseSeqFloat(se.Sequence)
 			if sn == "" {
 				continue
 			}
-			seriesEntries = append(seriesEntries, CandidateSeriesRef{Name: sn, Sequence: si})
+			seriesEntries = append(seriesEntries, model.CandidateSeriesRef{Name: sn, Sequence: si})
 			if seriesName == "" {
 				seriesName = sn
 				seriesIdx = si
 			}
 		}
-		desc := stripHTMLDescription(p.PublisherSummary)
+		desc := textnorm.StripHTMLDescription(p.PublisherSummary)
 		if desc == "" {
-			desc = stripHTMLDescription(p.MerchandisingSummary)
+			desc = textnorm.StripHTMLDescription(p.MerchandisingSummary)
 		}
-		year := parseYearFromDate(p.IssueDate)
+		year := textnorm.ExtractYear4(p.IssueDate)
 		if year == 0 {
-			year = parseYearFromDate(p.ReleaseDate)
+			year = textnorm.ExtractYear4(p.ReleaseDate)
 		}
-		out = append(out, MetadataCandidate{
+		out = append(out, model.MetadataCandidate{
 			ID:            "audible:" + strings.TrimSpace(p.ASIN),
 			Source:        "audible",
 			SourceLabel:   "Audible",
@@ -622,7 +384,7 @@ func (s *Service) searchAudible(ctx context.Context, keywords string, limit int)
 			SeriesEntries: seriesEntries,
 			Year:          year,
 			Genre:         pickAudibleGenre(p.CategoryLadders),
-			ISBN:          db.NormalizeISBN(p.ISBN),
+			ISBN:          textnorm.NormalizeISBN(p.ISBN),
 			ASIN:          strings.TrimSpace(p.ASIN),
 			Description:   desc,
 			CoverURL:      coverURL,
@@ -632,8 +394,6 @@ func (s *Service) searchAudible(ctx context.Context, keywords string, limit int)
 	}
 	return out, nil
 }
-
-// --- Provider 2: Apple Books (iTunes Search API) ---
 
 type appleSearchResp struct {
 	Results []appleSearchItem `json:"results"`
@@ -665,17 +425,17 @@ func upgradeAppleArtworkURL(raw string) string {
 }
 
 func pickAppleGenre(primary string, genres []string) string {
-	skip := func(g string) bool {
-		l := strings.ToLower(strings.TrimSpace(g))
-		return l == "" || l == "books" || l == "audiobooks" || l == "fiction & literature"
-	}
+	candidates := make([]string, 0, len(genres)+1)
 	for _, g := range genres {
-		if !skip(g) {
-			return strings.TrimSpace(g)
+		if !strings.EqualFold(strings.TrimSpace(g), "fiction & literature") {
+			candidates = append(candidates, g)
 		}
 	}
-	if !skip(primary) {
-		return strings.TrimSpace(primary)
+	if !strings.EqualFold(strings.TrimSpace(primary), "fiction & literature") {
+		candidates = append(candidates, primary)
+	}
+	if picked := textnorm.PickCleanGenre(candidates); picked != "" {
+		return picked
 	}
 	if len(genres) > 0 {
 		return strings.TrimSpace(genres[0])
@@ -683,7 +443,7 @@ func pickAppleGenre(primary string, genres []string) string {
 	return strings.TrimSpace(primary)
 }
 
-func (s *Service) searchAppleBooks(ctx context.Context, term string, media string, limit int) ([]MetadataCandidate, error) {
+func (s *Service) searchAppleBooks(ctx context.Context, term string, media string, limit int) ([]model.MetadataCandidate, error) {
 	term = strings.TrimSpace(term)
 	if term == "" {
 		return nil, nil
@@ -694,8 +454,6 @@ func (s *Service) searchAppleBooks(ctx context.Context, term string, media strin
 	if limit <= 0 || limit > 12 {
 		limit = 8
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	endpoint := fmt.Sprintf(
 		"%s/search?term=%s&media=%s&limit=%d",
 		defaultAppleBaseURL,
@@ -703,25 +461,11 @@ func (s *Service) searchAppleBooks(ctx context.Context, term string, media strin
 		url.QueryEscape(media),
 		limit,
 	)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", s.userAgent())
-	req.Header.Set("Accept", "application/json")
-	resp, err := s.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("apple books HTTP %d", resp.StatusCode)
-	}
 	var parsed appleSearchResp
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
+	if err := s.fetchJSON(ctx, 10*time.Second, endpoint, 2<<20, "apple books", &parsed); err != nil {
 		return nil, err
 	}
-	out := make([]MetadataCandidate, 0, len(parsed.Results))
+	out := make([]model.MetadataCandidate, 0, len(parsed.Results))
 	for _, it := range parsed.Results {
 		title := strings.TrimSpace(it.TrackName)
 		if title == "" {
@@ -737,15 +481,15 @@ func (s *Service) searchAppleBooks(ctx context.Context, term string, media strin
 		coverURL := upgradeAppleArtworkURL(it.ArtworkURL100)
 		// Strip trailing "(Unabridged)" Apple appends to audiobook titles.
 		title = trailingBracketRe.ReplaceAllString(title, "")
-		out = append(out, MetadataCandidate{
+		out = append(out, model.MetadataCandidate{
 			ID:          fmt.Sprintf("apple:%d", idNum),
 			Source:      "apple",
 			SourceLabel: "Apple Books",
 			Title:       strings.TrimSpace(title),
 			Author:      strings.TrimSpace(it.ArtistName),
-			Year:        parseYearFromDate(it.ReleaseDate),
+			Year:        textnorm.ExtractYear4(it.ReleaseDate),
 			Genre:       pickAppleGenre(it.PrimaryGenre, it.Genres),
-			Description: stripHTMLDescription(it.Description),
+			Description: textnorm.StripHTMLDescription(it.Description),
 			CoverURL:    coverURL,
 			PreviewURL:  makePreviewCoverURL(coverURL),
 		})
@@ -753,9 +497,7 @@ func (s *Service) searchAppleBooks(ctx context.Context, term string, media strin
 	return out, nil
 }
 
-// --- Provider 3: Open Library ---
-
-func (s *Service) searchOpenLibraryMetadata(ctx context.Context, query string, limit int) ([]MetadataCandidate, error) {
+func (s *Service) searchOpenLibraryMetadata(ctx context.Context, query string, limit int) ([]model.MetadataCandidate, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
@@ -768,13 +510,13 @@ func (s *Service) searchOpenLibraryMetadata(ctx context.Context, query string, l
 		return nil, err
 	}
 	docs = canonicalizeOpenLibraryDocs(docs, queryIsLatinScript(query))
-	out := make([]MetadataCandidate, 0, len(docs))
+	out := make([]model.MetadataCandidate, 0, len(docs))
 	for _, d := range docs {
 		title := strings.TrimSpace(d.Title)
 		if title == "" {
 			continue
 		}
-		wid := db.ParseOLWorkID(d.Key)
+		wid := textnorm.ParseOLWorkID(d.Key)
 		var authors []string
 		for _, a := range d.AuthorName {
 			if a = strings.TrimSpace(a); a != "" {
@@ -784,7 +526,7 @@ func (s *Service) searchOpenLibraryMetadata(ctx context.Context, query string, l
 		author := strings.Join(authors, ", ")
 		var isbn string
 		for _, raw := range d.ISBN {
-			if n := db.NormalizeISBN(raw); n != "" {
+			if n := textnorm.NormalizeISBN(raw); n != "" {
 				isbn = n
 				if len(n) == 13 {
 					break
@@ -795,19 +537,12 @@ func (s *Service) searchOpenLibraryMetadata(ctx context.Context, query string, l
 		if d.CoverI > 0 {
 			coverURL = fmt.Sprintf("%s/b/id/%d-L.jpg", defaultOLCoversBaseURL, d.CoverI)
 		}
-		genre := ""
-		for _, subj := range d.Subject {
-			subj = strings.TrimSpace(subj)
-			if len(subj) >= 3 && len(subj) <= 36 && !strings.Contains(subj, ":") && !strings.Contains(subj, "--") {
-				genre = subj
-				break
-			}
-		}
+		genre := textnorm.PickCleanGenre(d.Subject)
 		id := "ol:" + wid
 		if wid == "" {
-			id = "ol:" + db.OrgSlug(title)
+			id = "ol:" + textnorm.OrgSlug(title)
 		}
-		out = append(out, MetadataCandidate{
+		out = append(out, model.MetadataCandidate{
 			ID:          id,
 			Source:      "openlibrary",
 			SourceLabel: "Open Library",
@@ -826,7 +561,7 @@ func (s *Service) searchOpenLibraryMetadata(ctx context.Context, query string, l
 
 // EnrichMetadataCandidate fetches additional detail fields (full Audnexus summary/copyright/ISBN
 // or Open Library work description) for a single selected candidate.
-func (s *Service) EnrichMetadataCandidate(ctx context.Context, cand MetadataCandidate) MetadataCandidate {
+func (s *Service) EnrichMetadataCandidate(ctx context.Context, cand model.MetadataCandidate) model.MetadataCandidate {
 	if cand.Source == "audible" && cand.ASIN != "" {
 		if full, err := s.FetchAudnexus(ctx, cand.ASIN); err == nil && full != nil {
 			if full.Description != "" && (cand.Description == "" || len(full.Description) > len(cand.Description)) {
@@ -856,18 +591,16 @@ func (s *Service) EnrichMetadataCandidate(ctx context.Context, cand MetadataCand
 	} else if cand.Source == "openlibrary" && cand.OLWorkID != "" && cand.Description == "" {
 		if work, err := s.fetchOLWork(ctx, cand.OLWorkID); err == nil && work != nil {
 			if desc := extractOLDescription(work.DescriptionRaw); desc != "" {
-				cand.Description = db.TruncateRunes(desc, 4000)
+				cand.Description = textnorm.TruncateRunes(desc, 4000)
 			}
 		}
 	}
 	return cand
 }
 
-// --- Scoring & Orchestration ---
-
 func tokenSet(s string) map[string]bool {
 	m := map[string]bool{}
-	for _, tok := range strings.Fields(db.NormalizeTitle(s)) {
+	for _, tok := range strings.Fields(textnorm.NormalizeTitle(s)) {
 		if len(tok) > 1 {
 			m[tok] = true
 		}
@@ -896,51 +629,12 @@ func tokenJaccard(a, b string) float64 {
 
 func contentTokenSet(s string) map[string]bool {
 	m := map[string]bool{}
-	for _, tok := range strings.Fields(db.NormalizeTitle(s)) {
+	for _, tok := range strings.Fields(textnorm.NormalizeTitle(s)) {
 		if len(tok) > 1 && !titleStopwords[tok] {
 			m[tok] = true
 		}
 	}
 	return m
-}
-
-// editDistLe1 reports whether a and b are identical or within Levenshtein edit distance 1
-// (restricted to tokens >= 5 bytes to avoid matching unrelated short words like "book"/"look").
-func editDistLe1(a, b string) bool {
-	if a == b {
-		return true
-	}
-	la, lb := len(a), len(b)
-	if la < 5 || lb < 5 {
-		return false
-	}
-	if la-lb > 1 || lb-la > 1 {
-		return false
-	}
-	i, j, diffs := 0, 0, 0
-	for i < la && j < lb {
-		if a[i] == b[j] {
-			i++
-			j++
-			continue
-		}
-		diffs++
-		if diffs > 1 {
-			return false
-		}
-		if la > lb {
-			i++
-		} else if lb > la {
-			j++
-		} else {
-			i++
-			j++
-		}
-	}
-	if i < la || j < lb {
-		diffs++
-	}
-	return diffs <= 1
 }
 
 func fuzzySetJaccard(sa, sb map[string]bool) float64 {
@@ -949,7 +643,6 @@ func fuzzySetJaccard(sa, sb map[string]bool) float64 {
 	}
 	matchedB := map[string]bool{}
 	inter := 0
-	// Exact matches first
 	for k := range sa {
 		if sb[k] {
 			inter++
@@ -965,7 +658,7 @@ func fuzzySetJaccard(sa, sb map[string]bool) float64 {
 			if matchedB[kb] {
 				continue
 			}
-			if editDistLe1(k, kb) {
+			if len(k) >= 5 && len(kb) >= 5 && textnorm.EditDistanceBounded(k, kb, 1) <= 1 {
 				inter++
 				matchedB[kb] = true
 				break
@@ -990,8 +683,8 @@ func authorsOverlap(a, b string) bool {
 	if IsTeachingCompanyAuthor(a) && IsTeachingCompanyAuthor(b) {
 		return true
 	}
-	pa := db.ParseAuthorList(a)
-	pb := db.ParseAuthorList(b)
+	pa := textnorm.ParseAuthorList(a)
+	pb := textnorm.ParseAuthorList(b)
 	if len(pa) == 0 || len(pb) == 0 {
 		return sameOrTypoAuthor(a, b)
 	}
@@ -1005,7 +698,7 @@ func authorsOverlap(a, b string) bool {
 	return false
 }
 
-func scoreCandidate(cand *MetadataCandidate, req MetadataSearchRequest) float64 {
+func scoreCandidate(cand *model.MetadataCandidate, req MetadataSearchRequest) float64 {
 	reqTitle := strings.TrimSpace(req.Title)
 	if reqTitle == "" {
 		reqTitle = strings.TrimSpace(req.Query)
@@ -1018,9 +711,8 @@ func scoreCandidate(cand *MetadataCandidate, req MetadataSearchRequest) float64 
 	if reqAuthor == "" {
 		reqAuthor = inferredAuthor
 	}
-	reqISBN := db.NormalizeISBN(req.ISBN)
+	reqISBN := textnorm.NormalizeISBN(req.ISBN)
 
-	// 1. Exact ISBN / ASIN match
 	if reqISBN != "" && cand.ISBN != "" && reqISBN == cand.ISBN {
 		return 0.99
 	}
@@ -1029,16 +721,16 @@ func scoreCandidate(cand *MetadataCandidate, req MetadataSearchRequest) float64 
 	}
 
 	// 2. Title similarity (checking full title, base title before ':', AND suffix after ':' for Audible "Series: Title" format)
-	tFullReq := db.NormalizeTitle(cleanReqTitle)
-	tBaseReq := db.NormalizeBaseTitle(trailingBookNumRe.ReplaceAllString(cleanReqTitle, ""))
+	tFullReq := textnorm.NormalizeTitle(cleanReqTitle)
+	tBaseReq := textnorm.NormalizeBaseTitle(trailingBookNumRe.ReplaceAllString(cleanReqTitle, ""))
 	candTitleClean := trailingBookNumRe.ReplaceAllString(cand.Title, "")
-	tFullCand := db.NormalizeTitle(cand.Title)
-	tBaseCand := db.NormalizeBaseTitle(candTitleClean)
+	tFullCand := textnorm.NormalizeTitle(cand.Title)
+	tBaseCand := textnorm.NormalizeBaseTitle(candTitleClean)
 	tColonSuffixCand := ""
 	candColonSuffixRaw := ""
 	if colon := strings.IndexByte(candTitleClean, ':'); colon >= 0 {
 		candColonSuffixRaw = strings.TrimSpace(candTitleClean[colon+1:])
-		tColonSuffixCand = db.NormalizeTitle(candColonSuffixRaw)
+		tColonSuffixCand = textnorm.NormalizeTitle(candColonSuffixRaw)
 	}
 
 	titleScore := 0.0
@@ -1078,7 +770,6 @@ func scoreCandidate(cand *MetadataCandidate, req MetadataSearchRequest) float64 
 		return 0
 	}
 
-	// 3. Author / Narrator-in-Author check
 	authorScore := 0.0
 	authorPenalty := 0.0
 	if reqAuthor != "" {
@@ -1091,15 +782,13 @@ func scoreCandidate(cand *MetadataCandidate, req MetadataSearchRequest) float64 
 		} else if inferredAuthor != "" && cand.Author != "" && authorsOverlap(inferredAuthor, cand.Author) {
 			authorScore = 0.95
 		} else if cand.Author != "" {
-			// Author actively disagrees
 			authorPenalty = 0.35
 		}
 	}
 
-	// 4. Series boost
 	seriesBoost := 0.0
 	if strings.TrimSpace(req.Series) != "" && strings.TrimSpace(cand.Series) != "" {
-		if db.NormalizeSeriesKey(req.Series) == db.NormalizeSeriesKey(cand.Series) {
+		if textnorm.NormalizeSeriesKey(req.Series) == textnorm.NormalizeSeriesKey(cand.Series) {
 			seriesBoost = 0.10
 		}
 	} else if strings.TrimSpace(req.Series) != "" && strings.Contains(strings.ToLower(cand.Subtitle+" "+cand.Title), strings.ToLower(strings.TrimSpace(req.Series))) {
@@ -1124,7 +813,6 @@ func scoreCandidate(cand *MetadataCandidate, req MetadataSearchRequest) float64 
 		}
 	}
 
-	// Small quality & media preference tie-breakers
 	if cand.CoverURL != "" {
 		score += 0.02
 	}
@@ -1149,7 +837,7 @@ func scoreCandidate(cand *MetadataCandidate, req MetadataSearchRequest) float64 
 
 // SearchMetadata queries Audible, Apple Books, and/or Open Library in parallel and returns
 // ranked metadata candidates ready for interactive selection or automated matching.
-func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest) ([]MetadataCandidate, error) {
+func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest) ([]model.MetadataCandidate, error) {
 	provider := strings.ToLower(strings.TrimSpace(req.Provider))
 	if provider == "" || provider == "auto" {
 		provider = "all"
@@ -1163,7 +851,7 @@ func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest)
 	if q == "" {
 		cleanTitle, cleanAuthor := cleanMetadataQuery(req.Title, req.Author, req.Series)
 		if req.ISBN != "" {
-			q = db.NormalizeISBN(req.ISBN)
+			q = textnorm.NormalizeISBN(req.ISBN)
 		} else {
 			q = cleanTitle
 			searchAuthor := cleanAuthor
@@ -1176,12 +864,7 @@ func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest)
 		}
 	}
 	if q == "" {
-		return []MetadataCandidate{}, nil
-	}
-
-	type providerResult struct {
-		items []MetadataCandidate
-		err   error
+		return []model.MetadataCandidate{}, nil
 	}
 
 	wantAudible := provider == "all" || provider == "audible"
@@ -1197,12 +880,12 @@ func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest)
 	var (
 		wg      sync.WaitGroup
 		mu      sync.Mutex
-		all     []MetadataCandidate
+		all     []model.MetadataCandidate
 		lastErr error
 		anyOK   bool
 	)
 
-	run := func(fn func() ([]MetadataCandidate, error)) {
+	run := func(fn func() ([]model.MetadataCandidate, error)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1219,7 +902,7 @@ func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest)
 	}
 
 	if wantAudible {
-		run(func() ([]MetadataCandidate, error) {
+		run(func() ([]model.MetadataCandidate, error) {
 			return s.searchAudible(ctx, q, limit)
 		})
 	}
@@ -1228,12 +911,12 @@ func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest)
 		if req.IsAudiobook && provider == "apple" {
 			media = "audiobook"
 		}
-		run(func() ([]MetadataCandidate, error) {
+		run(func() ([]model.MetadataCandidate, error) {
 			return s.searchAppleBooks(ctx, q, media, limit)
 		})
 	}
 	if wantOL {
-		run(func() ([]MetadataCandidate, error) {
+		run(func() ([]model.MetadataCandidate, error) {
 			return s.searchOpenLibraryMetadata(ctx, q, limit)
 		})
 	}
@@ -1243,13 +926,12 @@ func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest)
 		return nil, lastErr
 	}
 
-	// Score & deduplicate by (source, normalized title, normalized author)
 	seen := map[string]bool{}
-	deduped := make([]MetadataCandidate, 0, len(all))
+	deduped := make([]model.MetadataCandidate, 0, len(all))
 	for i := range all {
 		c := all[i]
 		c.Score = scoreCandidate(&c, req)
-		key := c.Source + "|" + db.NormalizeTitle(c.Title) + "|" + db.NormalizeAuthorKey(c.Author)
+		key := c.Source + "|" + textnorm.NormalizeTitle(c.Title) + "|" + textnorm.NormalizeAuthorKey(c.Author)
 		if seen[key] {
 			continue
 		}
@@ -1303,7 +985,7 @@ func (s *Service) SearchMetadata(ctx context.Context, req MetadataSearchRequest)
 
 // BestMetadataMatch finds a single high-confidence match for automated bulk enrichment.
 // Returns (nil, nil) if no candidate meets the strict confidence floor.
-func (s *Service) BestMetadataMatch(ctx context.Context, book db.BookRow, provider string) (*MetadataCandidate, error) {
+func (s *Service) BestMetadataMatch(ctx context.Context, book db.BookRow, provider string) (*model.MetadataCandidate, error) {
 	if LooksLikeNonBookMedia(book.Title, book.Author) {
 		return nil, nil
 	}
@@ -1328,7 +1010,7 @@ func (s *Service) BestMetadataMatch(ctx context.Context, book db.BookRow, provid
 		Limit:       6,
 	}
 
-	trySearch := func(q, prov string) (*MetadataCandidate, error) {
+	trySearch := func(q, prov string) (*model.MetadataCandidate, error) {
 		r := baseReq
 		r.Query = q
 		r.Provider = prov
@@ -1437,10 +1119,10 @@ func candidateComparableTitles(raw string) []string {
 		}
 		out = append(out, v)
 	}
-	add(db.NormalizeTitle(cleaned))
-	add(db.NormalizeBaseTitle(cleaned))
+	add(textnorm.NormalizeTitle(cleaned))
+	add(textnorm.NormalizeBaseTitle(cleaned))
 	if colon := strings.IndexByte(cleaned, ':'); colon >= 0 {
-		add(db.NormalizeTitle(cleaned[colon+1:]))
+		add(textnorm.NormalizeTitle(cleaned[colon+1:]))
 	}
 	return out
 }
@@ -1463,7 +1145,7 @@ func titlesMatchForYear(titleA, titleB string) bool {
 	return false
 }
 
-func sameBookForYear(a, b MetadataCandidate) bool {
+func sameBookForYear(a, b model.MetadataCandidate) bool {
 	if !titlesMatchForYear(a.Title, b.Title) {
 		return false
 	}
@@ -1475,8 +1157,8 @@ func sameBookForYear(a, b MetadataCandidate) bool {
 
 // refineCandidateYearsFromOpenLibrary cross-pollinates Open Library's original first_publish_year
 // onto matching Apple/Audible candidates so reissue edition dates don't replace original years.
-func refineCandidateYearsFromOpenLibrary(cands []MetadataCandidate) {
-	var olHits []MetadataCandidate
+func refineCandidateYearsFromOpenLibrary(cands []model.MetadataCandidate) {
+	var olHits []model.MetadataCandidate
 	for _, c := range cands {
 		if c.Source == "openlibrary" && isSensiblePublishYear(c.Year) {
 			olHits = append(olHits, c)
@@ -1552,7 +1234,7 @@ func canonicalSeriesMatchKey(name string) string {
 	s := strings.TrimSpace(name)
 	s = seriesParenSuffixRe.ReplaceAllString(s, "")
 	s = seriesGenericTailRe.ReplaceAllString(strings.TrimSpace(s), "")
-	return db.NormalizeSeriesKey(s)
+	return textnorm.NormalizeSeriesKey(s)
 }
 
 // seriesNamesMatch checks whether two series labels refer to the same series, tolerating
@@ -1587,7 +1269,7 @@ func extractOLSeriesFromTitle(title string) (string, float64) {
 	return "", 0
 }
 
-func pickMatchingSeriesEntry(c MetadataCandidate, targetSeries string) (string, float64, bool) {
+func pickMatchingSeriesEntry(c model.MetadataCandidate, targetSeries string) (string, float64, bool) {
 	for _, se := range c.SeriesEntries {
 		if se.Sequence > 0 && seriesNamesMatch(targetSeries, se.Name) {
 			return se.Name, se.Sequence, true
@@ -1601,10 +1283,10 @@ func pickMatchingSeriesEntry(c MetadataCandidate, targetSeries string) (string, 
 
 // LookupSeriesOrder fetches canonical online series numbering (Audible, with Open Library fallback)
 // and original first-publish years (Open Library) for all books in a series without modifying the DB.
-func (s *Service) LookupSeriesOrder(ctx context.Context, seriesName string, books []SeriesOrderBookInput) (*SeriesOrderPreview, error) {
-	preview := &SeriesOrderPreview{
+func (s *Service) LookupSeriesOrder(ctx context.Context, seriesName string, books []model.SeriesOrderBookInput) (*model.SeriesOrderPreview, error) {
+	preview := &model.SeriesOrderPreview{
 		SeriesName: seriesName,
-		Items:      make([]SeriesOrderSuggestion, len(books)),
+		Items:      make([]model.SeriesOrderSuggestion, len(books)),
 	}
 	if len(books) == 0 {
 		return preview, nil
@@ -1621,7 +1303,7 @@ func (s *Service) LookupSeriesOrder(ctx context.Context, seriesName string, book
 
 	for idx, b := range books {
 		wg.Add(1)
-		go func(i int, item SeriesOrderBookInput) {
+		go func(i int, item model.SeriesOrderBookInput) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -1692,8 +1374,8 @@ func (s *Service) LookupSeriesOrder(ctx context.Context, seriesName string, book
 	return preview, nil
 }
 
-func (s *Service) lookupSingleBookSeriesOrder(ctx context.Context, cleanSeriesName string, item SeriesOrderBookInput) SeriesOrderSuggestion {
-	res := SeriesOrderSuggestion{
+func (s *Service) lookupSingleBookSeriesOrder(ctx context.Context, cleanSeriesName string, item model.SeriesOrderBookInput) model.SeriesOrderSuggestion {
+	res := model.SeriesOrderSuggestion{
 		BookSlug:        item.BookSlug,
 		Title:           item.Title,
 		Author:          item.Author,
@@ -1731,10 +1413,9 @@ func (s *Service) lookupSingleBookSeriesOrder(ctx context.Context, cleanSeriesNa
 		IsAudiobook: false,
 	}
 
-	// Query Audible and Open Library concurrently for this book.
 	var (
-		audCands []MetadataCandidate
-		olCands  []MetadataCandidate
+		audCands []model.MetadataCandidate
+		olCands  []model.MetadataCandidate
 		wg       sync.WaitGroup
 	)
 	wg.Add(2)
@@ -1786,7 +1467,7 @@ func (s *Service) lookupSingleBookSeriesOrder(ctx context.Context, cleanSeriesNa
 		}
 	}
 
-	pickBestAudible := func(list []MetadataCandidate) (bestMatch *MetadataCandidate, matchSeries string, matchSeq float64, mismatch *MetadataCandidate) {
+	pickBestAudible := func(list []model.MetadataCandidate) (bestMatch *model.MetadataCandidate, matchSeries string, matchSeq float64, mismatch *model.MetadataCandidate) {
 		bestMatchScore := 0.0
 		bestOtherScore := 0.0
 		for i := range list {
@@ -1915,7 +1596,7 @@ func (s *Service) DownloadCoverImage(ctx context.Context, rawURL string, allowAn
 		if u.Scheme != "https" {
 			return nil, "", "", fmt.Errorf("cover URL must use https")
 		}
-		if !IsAllowedMetadataCoverHost(u.Hostname()) {
+		if !IsAllowedUpstreamHost(u.Hostname()) {
 			return nil, "", "", fmt.Errorf("disallowed cover host %q", u.Hostname())
 		}
 	}

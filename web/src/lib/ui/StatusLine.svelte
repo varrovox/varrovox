@@ -4,9 +4,7 @@
 
   interface Props {
     icon: IconName;
-    /** Full status label (used in comfortable and >=640px tiles). */
     text: string;
-    /** Optional shorter status label when compact is true. */
     compactText?: string;
     compact?: boolean;
   }

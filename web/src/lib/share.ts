@@ -1,3 +1,5 @@
+import { normalizeNavPath } from './router.ts';
+
 const SHARE_APP_TITLE = 'Varrovox';
 
 export interface SharePayload {
@@ -28,41 +30,19 @@ export interface ShareResult {
   error?: string;
 }
 
-function normalizeShareHashPath(raw: string): string {
-  const stripped = (raw || '').replace(/^#/, '').trim();
-  if (!stripped || stripped === '/') return '/';
-  const qIdx = stripped.indexOf('?');
-  const rawPath = qIdx >= 0 ? stripped.slice(0, qIdx) : stripped;
-  const rawQuery = qIdx >= 0 ? stripped.slice(qIdx + 1) : '';
-  let normPath = '/';
-  if (rawPath && rawPath !== '/') {
-    const withSlash = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-    normPath = withSlash.length > 1 ? withSlash.replace(/\/+$/, '') || '/' : '/';
-  }
-  return rawQuery ? `${normPath}?${rawQuery}` : normPath;
-}
-
-/**
- * Build an absolute shareable URL for a Varrovox hash route (e.g. `/books/unsouled`
- * or `/?q=dune&format=synced`), omitting unrelated document query strings.
- */
 function buildShareUrl(hashPath: string, loc?: ShareLocation): string {
   const base =
     loc ??
     (typeof window !== 'undefined' && window.location
       ? { origin: window.location.origin, pathname: window.location.pathname }
       : { origin: '', pathname: '/' });
-  const norm = normalizeShareHashPath(hashPath);
+  const norm = normalizeNavPath(hashPath);
   const pathname = base.pathname || '/';
   return `${base.origin}${pathname}#${norm}`;
 }
 
-/**
- * Strip device-local `offline=1` from a Library share path when other search/filter
- * parameters are present, while preserving it if `offline=1` is the sole filter.
- */
 function sanitizeShareShelfPath(hashPath: string): { path: string; strippedOffline: boolean } {
-  const norm = normalizeShareHashPath(hashPath);
+  const norm = normalizeNavPath(hashPath);
   const qIdx = norm.indexOf('?');
   if (qIdx < 0) return { path: norm, strippedOffline: false };
   const pathOnly = norm.slice(0, qIdx) || '/';
@@ -209,13 +189,23 @@ function legacyExecCopy(text: string): boolean {
   }
 }
 
-/**
- * Share or copy a link:
- * - On touch devices with Web Share API, opens the native share sheet (`cancelled` on AbortError,
- *   falling back to clipboard on unexpected errors).
- * - On desktop or when Web Share API is unavailable, copies directly to clipboard (with a
- *   legacy textarea fallback for non-HTTPS LAN origins).
- */
+export async function copyTextToClipboard(
+  text: string,
+  env?: Pick<ShareEnv, 'navigator' | 'execCopy'>
+): Promise<boolean> {
+  const nav = env?.navigator ?? (typeof navigator !== 'undefined' ? navigator : undefined);
+  if (nav?.clipboard && typeof nav.clipboard.writeText === 'function') {
+    try {
+      await nav.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy textarea fallback for non-HTTPS LAN origins.
+    }
+  }
+  const execCopy = env?.execCopy ?? legacyExecCopy;
+  return execCopy(text);
+}
+
 export async function shareLink(
   payload: SharePayload,
   opts?: { preferNative?: boolean; env?: ShareEnv }
@@ -235,17 +225,7 @@ export async function shareLink(
     }
   }
 
-  if (nav?.clipboard && typeof nav.clipboard.writeText === 'function') {
-    try {
-      await nav.clipboard.writeText(payload.url);
-      return { outcome: 'copied' };
-    } catch {
-      // Try legacy fallback below.
-    }
-  }
-
-  const execCopy = opts?.env?.execCopy ?? legacyExecCopy;
-  if (execCopy(payload.url)) {
+  if (await copyTextToClipboard(payload.url, opts?.env)) {
     return { outcome: 'copied' };
   }
 

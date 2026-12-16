@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { api, type UserRow } from '../lib/api';
-  import { pushBackLayer } from '../lib/backStack';
+  import { isIMEComposing } from '../lib/format';
   import { buildPersonUpsertPayload } from '../lib/personForm';
   import {
     Button,
@@ -12,7 +12,7 @@
     focusFirstInvalidField,
     type RadioOption,
   } from '../lib/ui';
-  import ShelfPicker from './ShelfPicker.svelte';
+  import ShelfPicker from '../components/ShelfPicker.svelte';
 
   interface Props {
     open?: boolean;
@@ -50,9 +50,6 @@
   let discoverTouched = $state(false);
   let formEl = $state<HTMLDivElement | null>(null);
   let saving = $state(false);
-  let backTick = $state(0);
-  let emailWrapEl = $state<HTMLDivElement | null>(null);
-  let shelfPickerRef = $state<ShelfPicker | null>(null);
   let wasOpen = false;
 
   type PersonAddDraft = {
@@ -173,18 +170,6 @@
     wasOpen = open;
   });
 
-  $effect(() => {
-    void backTick;
-    if (!open) return;
-    return pushBackLayer(() => {
-      if (saving) {
-        backTick++;
-        return;
-      }
-      open = false;
-    });
-  });
-
   function setTags(next: string[]) {
     selectedTags = next;
     if (next.length > 0 && shelvesError) {
@@ -266,33 +251,31 @@
   }
 
   function handleFieldKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !saving) {
+    if (e.key === 'Enter' && !isIMEComposing(e) && !saving) {
       e.preventDefault();
       void handleSubmit();
     }
   }
 </script>
 
-<Dialog bind:open title={dialogTitle} dismissible={!saving}>
+<Dialog bind:open title={dialogTitle} busy={saving}>
   <div class="pf-form" bind:this={formEl}>
     {#if isEdit && user}
       <p class="pf-id">{user.id}</p>
     {:else}
-      <div class="pf-field-wrap" bind:this={emailWrapEl}>
-        <Field
-          label="Sign-in email"
-          type="email"
-          placeholder="kid@example.com"
-          bind:value={email}
-          error={emailError}
-          readonly={saving}
-          autofocus
-          oninput={() => {
-            if (emailError) emailError = '';
-          }}
-          onkeydown={handleFieldKeydown}
-        />
-      </div>
+      <Field
+        label="Sign-in email"
+        type="email"
+        placeholder="kid@example.com"
+        bind:value={email}
+        error={emailError}
+        readonly={saving}
+        autofocus
+        oninput={() => {
+          if (emailError) emailError = '';
+        }}
+        onkeydown={handleFieldKeydown}
+      />
     {/if}
 
     <Field
@@ -332,7 +315,6 @@
       {#if shelfScope === 'selected'}
         <div class="pf-shelves" data-invalid={shelvesError ? 'true' : undefined}>
           <ShelfPicker
-            bind:this={shelfPickerRef}
             {selectedTags}
             {allTags}
             bind:customTag
@@ -392,10 +374,6 @@
 
   .pf-shelves {
     padding-top: var(--space-1);
-  }
-
-  .pf-field-wrap {
-    display: contents;
   }
 
   .pf-discover {

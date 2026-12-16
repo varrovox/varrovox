@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"strings"
@@ -11,7 +12,9 @@ import (
 
 	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/events"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 type syncConfigResponse struct {
@@ -125,36 +128,12 @@ func (s *Server) handlePutBookKobo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"on_kobo": req.OnKobo})
 }
 
-// authBySyncToken resolves a per-user sync token into an auth.User.
 func (s *Server) authBySyncToken(token string) (auth.User, bool) {
 	row, err := s.DB.GetUserBySyncToken(token)
 	if err != nil || row == nil {
 		return auth.User{}, false
 	}
-	return auth.User{
-		ID:          row.ID,
-		DisplayName: row.DisplayName,
-		Role:        row.Role,
-		IsAdmin:     row.Role == "admin",
-		AllowedTags: row.AllowedTags,
-	}, true
-}
-
-func (s *Server) visibleBooksForUser(u auth.User) ([]db.BookRow, error) {
-	books, err := s.DB.ListBooksForUser(u.ID)
-	if err != nil {
-		return nil, err
-	}
-	if u.IsAdmin || len(u.AllowedTags) == 0 {
-		return books, nil
-	}
-	filtered := make([]db.BookRow, 0, len(books))
-	for _, b := range books {
-		if u.CanAccessTags(b.Tags) {
-			filtered = append(filtered, b)
-		}
-	}
-	return filtered, nil
+	return s.Auth.UserFromRow(row), true
 }
 
 func (s *Server) serveOriginalEPUB(w http.ResponseWriter, r *http.Request, slug string) {
@@ -164,7 +143,7 @@ func (s *Server) serveOriginalEPUB(w http.ResponseWriter, r *http.Request, slug 
 		// queue without ever holding s.importMu across worker RPCs or letting a client disconnect
 		// SIGKILL the warm Python worker.
 		srcPath, srcErr := s.Lib.ResolveSourceEbook(slug)
-		if srcErr == nil && srcPath != "" && library.IsConvertibleEbookExt(srcPath) && s.Jobs != nil {
+		if srcErr == nil && srcPath != "" && fsutil.IsConvertibleEbookExt(srcPath) && s.Jobs != nil {
 			user := auth.FromContext(r.Context())
 			var jobID string
 
@@ -186,7 +165,7 @@ func (s *Server) serveOriginalEPUB(w http.ResponseWriter, r *http.Request, slug 
 					if row, rErr := s.DB.GetBook(slug); rErr == nil && row != nil && row.Title != "" {
 						srcTitle = row.Title
 					}
-					job, jErr := s.Jobs.EnqueueWithPriority(slug, "extract", map[string]any{
+					job, jErr := s.Jobs.EnqueueWithPriority(slug, model.JobKindExtract, map[string]any{
 						"epub":         srcPath,
 						"slug":         slug,
 						"force":        false,
@@ -208,8 +187,13 @@ func (s *Server) serveOriginalEPUB(w http.ResponseWriter, r *http.Request, slug 
 			if jobID != "" && (err != nil || epubPath == "") {
 				waitDeadline := time.NewTimer(2 * time.Minute)
 				defer waitDeadline.Stop()
-				ticker := time.NewTicker(100 * time.Millisecond)
-				defer ticker.Stop()
+				fallback := time.NewTicker(1 * time.Second)
+				defer fallback.Stop()
+				var sub chan events.Event
+				if s.Hub != nil {
+					sub = s.Hub.Subscribe()
+					defer s.Hub.Unsubscribe(sub)
+				}
 				for {
 					jb, gErr := s.DB.GetJob(jobID)
 					if gErr == nil && jb != nil {
@@ -230,7 +214,17 @@ func (s *Server) serveOriginalEPUB(w http.ResponseWriter, r *http.Request, slug 
 						w.Header().Set("Retry-After", "30")
 						writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("book %q is still converting to EPUB; retry shortly", slug))
 						return
-					case <-ticker.C:
+					case ev, ok := <-sub:
+						if !ok {
+							sub = nil
+							continue
+						}
+						if ev.Type == "job_updated" {
+							if j, ok := ev.Data.(db.JobRow); ok && j.ID != jobID {
+								continue
+							}
+						}
+					case <-fallback.C:
 					}
 				}
 			}
@@ -246,7 +240,7 @@ ready:
 		return
 	}
 	w.Header().Set("Content-Type", "application/epub+zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.epub"`, slug))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": slug + ".epub"}))
 	http.ServeFile(w, r, epubPath)
 }
 

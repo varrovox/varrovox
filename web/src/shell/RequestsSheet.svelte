@@ -2,14 +2,14 @@
   import { tick } from 'svelte';
   import {
     api,
-    fmtRelativeTime,
-    fmtRelativeTimeInline,
     formatImportLabel,
     type ActiveImportState,
     type BookRequestRow,
     type JobRow,
   } from '../lib/api';
-  import { ACCEPTED_EBOOK_EXTENSIONS, isSupportedEbookFilename } from '../lib/importFiles';
+  import { covers } from '../lib/covers.svelte';
+  import { fmtRelativeTime, fmtRelativeTimeInline } from '../lib/format';
+  import { ACCEPTED_EBOOK_EXTENSIONS, isSupportedEbookFilename } from '../lib/importFormats';
   import {
     Button,
     Cover,
@@ -56,7 +56,6 @@
   let loadError = $state('');
   let busyAction = $state<BusyAction | null>(null);
   let historyOpen = $state(false);
-  let failedCovers = $state<Set<string>>(new Set());
   let uploadInput = $state<HTMLInputElement | null>(null);
   let uploadTarget = $state<BookRequestRow | null>(null);
   let sheetScopeEl = $state<HTMLDivElement | null>(null);
@@ -106,7 +105,7 @@
     if (open && !wasOpen) {
       requests = [];
       loadError = '';
-      failedCovers = new Set();
+      covers.clearExternalFailed();
       historyOpen = false;
       historyInitializedForOpen = false;
       void reload();
@@ -129,32 +128,15 @@
 
   async function importGutenberg(r: BookRequestRow) {
     if (!r.gutenberg_id || busyAction || requestImportState(r)) return;
-    if (onImportGutenberg) {
-      busyAction = { id: r.id, kind: 'gutenberg' };
-      try {
-        await onImportGutenberg({
-          gutenberg_id: r.gutenberg_id,
-          title: r.title,
-          author: r.author,
-          request_id: r.id,
-        });
-      } finally {
-        busyAction = null;
-      }
-      return;
-    }
+    if (!onImportGutenberg) return;
     busyAction = { id: r.id, kind: 'gutenberg' };
     try {
-      const job = await api.discoverImport({
+      await onImportGutenberg({
         gutenberg_id: r.gutenberg_id,
         title: r.title,
         author: r.author,
         request_id: r.id,
       });
-      onJobCreated?.(job);
-      onNotify(`Importing “${r.title}” from Project Gutenberg…`);
-    } catch (e: unknown) {
-      onNotify(e instanceof Error && e.message ? e.message : 'Import failed', true);
     } finally {
       busyAction = null;
     }
@@ -242,13 +224,6 @@
     }
     return { lead: text.slice(0, splitAt + 1), tail: text.slice(splitAt + 1) };
   }
-
-  function markCoverFailed(id: string) {
-    if (failedCovers.has(id)) return;
-    const next = new Set(failedCovers);
-    next.add(id);
-    failedCovers = next;
-  }
 </script>
 
 <input
@@ -260,10 +235,16 @@
 />
 
 <div class="req-sheet-scope" bind:this={sheetScopeEl}>
-  <Dialog bind:open title={isAdmin ? 'Book requests' : 'My requests'} {subtitle} placement="end">
+  <Dialog
+    bind:open
+    title={isAdmin ? 'Book requests' : 'My requests'}
+    {subtitle}
+    placement="end"
+    width="wide"
+  >
     {#if loading && requests.length === 0}
       <div class="req-loading" role="status">
-        <span class="req-sr-only">Loading requests</span>
+        <span class="sr-only">Loading requests</span>
         <div class="req-sk-row">
           <Skeleton variant="line" width="title" size="md" />
           <Skeleton variant="line" width="short" size="sm" />
@@ -309,10 +290,10 @@
                 <div class="req-top">
                   <Cover
                     size="thumb"
-                    src={r.cover_url && !failedCovers.has(r.id) ? r.cover_url : null}
+                    src={covers.forExternalUrl(`req:${r.id}`, r.cover_url)}
                     title={r.title}
                     decorative
-                    onerror={() => markCoverFailed(r.id)}
+                    onerror={() => covers.markExternalFailed(`req:${r.id}`, r.cover_url)}
                   />
                   <div class="req-info">
                     <p class="req-title">{r.title}</p>
@@ -390,7 +371,7 @@
                         >
                           <span>{lk.label}</span>
                           <Icon name="external" size="sm" />
-                          <span class="req-sr-only">{' (opens in a new tab)'}</span>
+                          <span class="sr-only">{' (opens in a new tab)'}</span>
                         </a>
                       {/each}
                     </div>
@@ -482,23 +463,10 @@
 <style>
   .req-sheet-scope {
     display: contents;
-    --dialog-side-w: var(--dialog-side-w-wide);
   }
 
   .req-focus-slot {
     display: contents;
-  }
-
-  .req-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .req-loading {

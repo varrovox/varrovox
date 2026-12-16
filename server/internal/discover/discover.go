@@ -3,25 +3,23 @@ package discover
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 const (
@@ -45,10 +43,7 @@ const (
 	maxWorkCacheSize    = 200
 )
 
-var (
-	validNumericID = regexp.MustCompile(`^[0-9]{1,12}$`)
-	yearInStrRe    = regexp.MustCompile(`\b(1[0-9]{3}|20[0-9]{2})\b`)
-)
+var validNumericID = regexp.MustCompile(`^[0-9]{1,12}$`)
 
 type SearchItem struct {
 	ID              string   `json:"id"`
@@ -103,21 +98,6 @@ type DetailQuery struct {
 	Pages       int
 }
 
-type olSearchCacheEntry struct {
-	docs      []olDoc
-	expiresAt time.Time
-}
-
-type olWorkCacheEntry struct {
-	work      olWorkDetail
-	expiresAt time.Time
-}
-
-type gtSummaryCacheEntry struct {
-	summary   string
-	expiresAt time.Time
-}
-
 type coverFlight struct {
 	done chan struct{}
 	path string
@@ -135,10 +115,9 @@ type Service struct {
 
 	syncMu sync.Mutex
 
-	cacheMu        sync.RWMutex
-	searchCache    map[string]olSearchCacheEntry
-	workCache      map[string]olWorkCacheEntry
-	gtSummaryCache map[int]gtSummaryCacheEntry
+	searchCache    ttlCache[string, []olDoc]
+	workCache      ttlCache[string, olWorkDetail]
+	gtSummaryCache ttlCache[int, string]
 
 	coverMu       sync.Mutex
 	coverFlights  map[string]*coverFlight
@@ -151,102 +130,6 @@ type Service struct {
 	lifeWg     sync.WaitGroup
 	bgStarted  bool
 	closed     bool
-}
-
-func isAllowedUpstreamHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	for _, domain := range []string{
-		"openlibrary.org",
-		"archive.org",
-		"gutenberg.org",
-		"audible.com",
-		"audnex.us",
-		"itunes.apple.com",
-		"mzstatic.com",
-		"m.media-amazon.com",
-		"ssl-images-amazon.com",
-	} {
-		if h == domain || strings.HasSuffix(h, "."+domain) {
-			return true
-		}
-	}
-	return false
-}
-
-// IsAllowedMetadataCoverHost reports whether host is an allowlisted book-cover CDN
-// that may be proxied through /api/metadata/preview-cover.
-func IsAllowedMetadataCoverHost(host string) bool {
-	return isAllowedUpstreamHost(host)
-}
-
-func isPublicIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return false
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return false
-	}
-	return addr.IsGlobalUnicast()
-}
-
-func newHardenedHTTPClient() *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ipAddr := range ips {
-				if !isPublicIP(ipAddr.IP) {
-					return nil, fmt.Errorf("blocked non-public upstream IP %s for %s", ipAddr.IP, host)
-				}
-			}
-			for _, ipAddr := range ips {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				err = dialErr
-			}
-			if err == nil {
-				err = fmt.Errorf("no routable public IP found for %s", host)
-			}
-			return nil, err
-		},
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 20 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   6,
-	}
-	return &http.Client{
-		// No global Timeout here so per-operation context.WithTimeout governs long downloads/syncs.
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			if req.URL.Scheme != "https" {
-				return fmt.Errorf("blocked redirect to non-HTTPS scheme %q", req.URL.Scheme)
-			}
-			if !isAllowedUpstreamHost(req.URL.Hostname()) {
-				return fmt.Errorf("blocked redirect to disallowed host %q", req.URL.Hostname())
-			}
-			return nil
-		},
-	}
 }
 
 func New(cfg config.Config, database *db.DB) *Service {
@@ -264,15 +147,15 @@ func New(cfg config.Config, database *db.DB) *Service {
 		Cfg:               cfg,
 		DB:                database,
 		Catalog:           store,
-		defaultClient:     newHardenedHTTPClient(),
-		publicImageClient: newPublicImageHTTPClient(),
-		searchCache:       map[string]olSearchCacheEntry{},
-		workCache:        map[string]olWorkCacheEntry{},
-		gtSummaryCache:   map[int]gtSummaryCacheEntry{},
-		coverFlights:     map[string]*coverFlight{},
-		coverSem:         make(chan struct{}, maxCoverConcurrency),
-		lifeCtx:          ctx,
-		lifeCancel:       cancel,
+		defaultClient:     newSSRFHTTPClient(false, 16, 6),
+		publicImageClient: newSSRFHTTPClient(true, 8, 4),
+		searchCache:       newTTLCache[string, []olDoc](maxSearchCacheSize, searchCacheTTL),
+		workCache:         newTTLCache[string, olWorkDetail](maxWorkCacheSize, workCacheTTL),
+		gtSummaryCache:    newTTLCache[int, string](maxWorkCacheSize, workCacheTTL),
+		coverFlights:      map[string]*coverFlight{},
+		coverSem:          make(chan struct{}, maxCoverConcurrency),
+		lifeCtx:           ctx,
+		lifeCancel:        cancel,
 	}
 }
 
@@ -283,7 +166,7 @@ func (s *Service) httpClient() *http.Client {
 	if s.defaultClient != nil {
 		return s.defaultClient
 	}
-	return newHardenedHTTPClient()
+	return newSSRFHTTPClient(false, 16, 6)
 }
 
 func (s *Service) userAgent() string {
@@ -420,8 +303,6 @@ func (s *Service) maybeSyncGutenberg(ctx context.Context) {
 	log.Printf("[discover] indexed %d Project Gutenberg text(s)", n)
 }
 
-// Open Library JSON payloads
-
 type olSearchPayload struct {
 	Docs []olDoc `json:"docs"`
 }
@@ -486,7 +367,7 @@ func cleanDescription(s string) string {
 func pickBestISBN(isbns []string) string {
 	var isbn10 string
 	for _, raw := range isbns {
-		n := db.NormalizeISBN(raw)
+		n := textnorm.NormalizeISBN(raw)
 		if len(n) == 13 {
 			return n
 		}
@@ -500,16 +381,9 @@ func pickBestISBN(isbns []string) string {
 func (s *Service) queryOpenLibrary(ctx context.Context, query string, limit int) ([]olDoc, error) {
 	normQ := strings.ToLower(strings.TrimSpace(query))
 	cacheKey := fmt.Sprintf("%s|%d", normQ, limit)
-
-	s.cacheMu.RLock()
-	if ce, ok := s.searchCache[cacheKey]; ok && time.Now().Before(ce.expiresAt) {
-		s.cacheMu.RUnlock()
-		return ce.docs, nil
+	if docs, ok := s.searchCache.get(cacheKey); ok {
+		return docs, nil
 	}
-	s.cacheMu.RUnlock()
-
-	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
 
 	u := fmt.Sprintf(
 		"%s/search.json?q=%s&limit=%d&fields=key,title,author_name,first_publish_year,cover_i,isbn,subject,number_of_pages_median,edition_count,language",
@@ -517,45 +391,12 @@ func (s *Service) queryOpenLibrary(ctx context.Context, query string, limit int)
 		url.QueryEscape(strings.TrimSpace(query)),
 		limit,
 	)
-	req, err := http.NewRequestWithContext(qCtx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", s.userAgent())
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := s.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("openlibrary search HTTP %d", resp.StatusCode)
-	}
 	var payload olSearchPayload
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
+	if err := s.fetchJSON(ctx, 6*time.Second, u, 4<<20, "openlibrary search", &payload); err != nil {
 		return nil, err
 	}
 
-	s.cacheMu.Lock()
-	if len(s.searchCache) >= maxSearchCacheSize {
-		now := time.Now()
-		for k, v := range s.searchCache {
-			if now.After(v.expiresAt) {
-				delete(s.searchCache, k)
-			}
-		}
-		if len(s.searchCache) >= maxSearchCacheSize {
-			s.searchCache = map[string]olSearchCacheEntry{}
-		}
-	}
-	s.searchCache[cacheKey] = olSearchCacheEntry{
-		docs:      payload.Docs,
-		expiresAt: time.Now().Add(searchCacheTTL),
-	}
-	s.cacheMu.Unlock()
-
+	s.searchCache.put(cacheKey, payload.Docs)
 	return payload.Docs, nil
 }
 
@@ -564,71 +405,32 @@ func (s *Service) fetchOLWork(ctx context.Context, workID string) (*olWorkDetail
 }
 
 func (s *Service) fetchOLWorkHop(ctx context.Context, workID string, depth int) (*olWorkDetail, error) {
-	workID = db.ParseOLWorkID(workID)
+	workID = textnorm.ParseOLWorkID(workID)
 	if workID == "" {
 		return nil, fmt.Errorf("invalid Open Library work ID")
 	}
 
-	s.cacheMu.RLock()
-	if ce, ok := s.workCache[workID]; ok && time.Now().Before(ce.expiresAt) {
-		w := ce.work
-		s.cacheMu.RUnlock()
+	if cached, ok := s.workCache.get(workID); ok {
+		w := cached
 		return &w, nil
 	}
-	s.cacheMu.RUnlock()
-
-	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
 
 	u := fmt.Sprintf("%s/works/%s.json", defaultOLBaseURL, workID)
-	req, err := http.NewRequestWithContext(qCtx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", s.userAgent())
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := s.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("openlibrary work HTTP %d", resp.StatusCode)
-	}
 	var work olWorkDetail
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&work); err != nil {
+	if err := s.fetchJSON(ctx, 6*time.Second, u, 2<<20, "openlibrary work", &work); err != nil {
 		return nil, err
 	}
 
-	// Open Library sometimes returns HTTP 200 with {"type":{"key":"/type/redirect"},"location":"/works/OL...W"}
+	// Open Library sometimes returns HTTP 200 with {"type":{"key":"/type/redirect"},"location":"/works/OL...W"}.
 	if depth == 0 && work.Type != nil && work.Type.Key == "/type/redirect" && work.Location != "" {
-		if targetID := db.ParseOLWorkID(work.Location); targetID != "" && targetID != workID {
+		if targetID := textnorm.ParseOLWorkID(work.Location); targetID != "" && targetID != workID {
 			if target, err := s.fetchOLWorkHop(ctx, targetID, 1); err == nil && target != nil {
 				work = *target
 			}
 		}
 	}
 
-	s.cacheMu.Lock()
-	if len(s.workCache) >= maxWorkCacheSize {
-		now := time.Now()
-		for k, v := range s.workCache {
-			if now.After(v.expiresAt) {
-				delete(s.workCache, k)
-			}
-		}
-		if len(s.workCache) >= maxWorkCacheSize {
-			s.workCache = map[string]olWorkCacheEntry{}
-		}
-	}
-	s.workCache[workID] = olWorkCacheEntry{
-		work:      work,
-		expiresAt: time.Now().Add(workCacheTTL),
-	}
-	s.cacheMu.Unlock()
-
+	s.workCache.put(workID, work)
 	return &work, nil
 }
 
@@ -645,14 +447,14 @@ func buildLibraryIndex(books []db.BookRow) libraryIndex {
 		byNormTitle: map[string]string{},
 	}
 	for _, b := range books {
-		if nk := db.NormalizeBookMatchKey(b.Title, b.Author); nk != "" {
+		if nk := textnorm.NormalizeBookMatchKey(b.Title, b.Author); nk != "" {
 			idx.byNormKey[nk] = b.Slug
 		}
-		if isbn := db.NormalizeISBN(b.ISBN); isbn != "" {
+		if isbn := textnorm.NormalizeISBN(b.ISBN); isbn != "" {
 			idx.byISBN[isbn] = b.Slug
 		}
 		if b.Author == "" {
-			if nt := db.NormalizeTitle(b.Title); len(nt) >= 6 {
+			if nt := textnorm.NormalizeTitle(b.Title); len(nt) >= 6 {
 				idx.byNormTitle[nt] = b.Slug
 			}
 		}
@@ -661,17 +463,17 @@ func buildLibraryIndex(books []db.BookRow) libraryIndex {
 }
 
 func (li libraryIndex) matchSlug(title, author, isbn string) string {
-	if normISBN := db.NormalizeISBN(isbn); normISBN != "" {
+	if normISBN := textnorm.NormalizeISBN(isbn); normISBN != "" {
 		if slug, ok := li.byISBN[normISBN]; ok {
 			return slug
 		}
 	}
-	if nk := db.NormalizeBookMatchKey(title, author); nk != "" {
+	if nk := textnorm.NormalizeBookMatchKey(title, author); nk != "" {
 		if slug, ok := li.byNormKey[nk]; ok {
 			return slug
 		}
 	}
-	if nt := db.NormalizeTitle(title); len(nt) >= 6 {
+	if nt := textnorm.NormalizeTitle(title); len(nt) >= 6 {
 		if slug, ok := li.byNormTitle[nt]; ok {
 			return slug
 		}
@@ -780,61 +582,9 @@ func isOpenLibraryNoiseDoc(d olDoc) bool {
 	return false
 }
 
-// levenshteinBounded computes Levenshtein edit distance between short ASCII surnames,
-// returning maxDist+1 early if the distance exceeds maxDist.
-func levenshteinBounded(a, b string, maxDist int) int {
-	if a == b {
-		return 0
-	}
-	la, lb := len(a), len(b)
-	if la == 0 {
-		return lb
-	}
-	if lb == 0 {
-		return la
-	}
-	if la-lb > maxDist || lb-la > maxDist {
-		return maxDist + 1
-	}
-	prev := make([]int, lb+1)
-	curr := make([]int, lb+1)
-	for j := 0; j <= lb; j++ {
-		prev[j] = j
-	}
-	for i := 1; i <= la; i++ {
-		curr[0] = i
-		rowMin := curr[0]
-		for j := 1; j <= lb; j++ {
-			cost := 0
-			if a[i-1] != b[j-1] {
-				cost = 1
-			}
-			del := prev[j] + 1
-			ins := curr[j-1] + 1
-			sub := prev[j-1] + cost
-			v := del
-			if ins < v {
-				v = ins
-			}
-			if sub < v {
-				v = sub
-			}
-			curr[j] = v
-			if v < rowMin {
-				rowMin = v
-			}
-		}
-		if rowMin > maxDist {
-			return maxDist + 1
-		}
-		prev, curr = curr, prev
-	}
-	return prev[lb]
-}
-
 func sameOrTypoAuthor(a, b string) bool {
-	sa := db.NormalizeAuthorSurname(a)
-	sb := db.NormalizeAuthorSurname(b)
+	sa := textnorm.NormalizeAuthorSurname(a)
+	sb := textnorm.NormalizeAuthorSurname(b)
 	if sa == "" || sb == "" {
 		return true
 	}
@@ -846,7 +596,7 @@ func sameOrTypoAuthor(a, b string) bool {
 	if len(sa) >= 7 && len(sb) >= 7 {
 		maxD = 2
 	}
-	return levenshteinBounded(sa, sb, maxD) <= maxD
+	return textnorm.EditDistanceBounded(sa, sb, maxD) <= maxD
 }
 
 type seenTitleInfo struct {
@@ -868,7 +618,7 @@ func isCommentaryVariantOf(normTitle string, editionCount int, seenTitles map[st
 			if strings.HasSuffix(normTitle, suffix) {
 				prefix := strings.TrimSpace(strings.TrimSuffix(normTitle, suffix))
 				if prefix != "" && len(strings.Fields(prefix)) <= 4 {
-					surname := db.NormalizeAuthorSurname(info.author)
+					surname := textnorm.NormalizeAuthorSurname(info.author)
 					if surname != "" && strings.Contains(prefix, surname) {
 						return true
 					}
@@ -888,7 +638,7 @@ func canonicalizeOpenLibraryDocs(docs []olDoc, latinQuery bool) []olDoc {
 		if strings.TrimSpace(d.Title) == "" {
 			continue
 		}
-		if db.ParseOLWorkID(d.Key) == "" {
+		if textnorm.ParseOLWorkID(d.Key) == "" {
 			continue
 		}
 		if isOpenLibraryNoiseDoc(d) || isLikelyNonEnglishDoc(d, latinQuery) {
@@ -912,7 +662,7 @@ func canonicalizeOpenLibraryDocs(docs []olDoc, latinQuery bool) []olDoc {
 			primaryAuthor = d.AuthorName[0]
 		}
 		cleanTitle := stripTrailingAuthorFromTitle(d.Title, primaryAuthor)
-		nt := db.NormalizeTitle(cleanTitle)
+		nt := textnorm.NormalizeTitle(cleanTitle)
 		first := i
 		if prev, ok := bestIdx[nt]; ok {
 			first = prev
@@ -996,13 +746,12 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 
 	olDocs = canonicalizeOpenLibraryDocs(olDocs, queryIsLatinScript(q))
 
-	// Build Gutenberg lookup maps preferring canonical (English, lowest ID) editions
 	gtByFull := map[string]db.GutenbergEntry{}
 	gtByBase := map[string]db.GutenbergEntry{}
 	addGT := func(g db.GutenbergEntry) {
 		nk := g.NormKey
 		if nk == "" {
-			nk = db.NormalizeBookMatchKey(g.Title, g.Author)
+			nk = textnorm.NormalizeBookMatchKey(g.Title, g.Author)
 		}
 		if nk != "" {
 			if prev, ok := gtByFull[nk]; ok {
@@ -1013,7 +762,7 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 		}
 		bnk := g.BaseNormKey
 		if bnk == "" {
-			bnk = db.NormalizeBaseBookMatchKey(g.Title, g.Author)
+			bnk = textnorm.NormalizeBaseBookMatchKey(g.Title, g.Author)
 		}
 		if bnk != "" {
 			if prev, ok := gtByBase[bnk]; ok {
@@ -1027,7 +776,6 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 		addGT(g)
 	}
 
-	// Look up exact full & subtitle-base matches across the entire Gutenberg store for Open Library docs
 	if s.Catalog != nil && len(olDocs) > 0 {
 		fullKeys := make([]string, 0, len(olDocs))
 		baseKeys := make([]string, 0, len(olDocs))
@@ -1037,14 +785,11 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 				author = d.AuthorName[0]
 			}
 			cleanTitle := stripTrailingAuthorFromTitle(d.Title, author)
-			nk := db.NormalizeBookMatchKey(cleanTitle, author)
+			nk := textnorm.NormalizeBookMatchKey(cleanTitle, author)
 			if nk != "" {
 				fullKeys = append(fullKeys, nk)
 			}
-			bnk := db.NormalizeBaseBookMatchKey(cleanTitle, author)
-			if bnk != "" && bnk == nk {
-				baseKeys = append(baseKeys, bnk)
-			} else if (d.FirstPublishYear == 0 || d.FirstPublishYear <= 1935) && bnk != "" {
+			if bnk := textnorm.NormalizeBaseBookMatchKey(cleanTitle, author); bnk != "" && (bnk == nk || d.FirstPublishYear == 0 || d.FirstPublishYear <= 1935) {
 				baseKeys = append(baseKeys, bnk)
 			}
 		}
@@ -1072,7 +817,7 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 	//    deduplicated non-Gutenberg works go into moreItems.
 	for _, d := range olDocs {
 		title := strings.TrimSpace(d.Title)
-		workID := db.ParseOLWorkID(d.Key)
+		workID := textnorm.ParseOLWorkID(d.Key)
 		if title == "" || workID == "" || seenWorkID[workID] {
 			continue
 		}
@@ -1093,9 +838,9 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 		isbn := pickBestISBN(d.ISBN)
 
 		cleanTitle := stripTrailingAuthorFromTitle(title, primaryAuthor)
-		nt := db.NormalizeTitle(cleanTitle)
-		nk := db.NormalizeBookMatchKey(cleanTitle, primaryAuthor)
-		bnk := db.NormalizeBaseBookMatchKey(cleanTitle, primaryAuthor)
+		nt := textnorm.NormalizeTitle(cleanTitle)
+		nk := textnorm.NormalizeBookMatchKey(cleanTitle, primaryAuthor)
+		bnk := textnorm.NormalizeBaseBookMatchKey(cleanTitle, primaryAuthor)
 
 		if libIdx.matchSlug(cleanTitle, primaryAuthor, isbn) != "" {
 			if g, ok := gtByFull[nk]; ok {
@@ -1210,11 +955,11 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 		}
 		nk := g.NormKey
 		if nk == "" {
-			nk = db.NormalizeBookMatchKey(g.Title, g.Author)
+			nk = textnorm.NormalizeBookMatchKey(g.Title, g.Author)
 		}
 		bnk := g.BaseNormKey
 		if bnk == "" {
-			bnk = db.NormalizeBaseBookMatchKey(g.Title, g.Author)
+			bnk = textnorm.NormalizeBaseBookMatchKey(g.Title, g.Author)
 		}
 		if (nk != "" && seenNorm[nk]) || (bnk != "" && seenGTBase[bnk]) {
 			continue
@@ -1241,10 +986,10 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 	if len(freeItems) > 0 && len(moreItems) > 0 {
 		freeTitleAuthor := map[string]string{}
 		for _, f := range freeItems {
-			if nt := db.NormalizeTitle(f.Title); nt != "" {
+			if nt := textnorm.NormalizeTitle(f.Title); nt != "" {
 				freeTitleAuthor[nt] = f.Author
 			}
-			if bt := db.NormalizeBaseTitle(f.Title); bt != "" {
+			if bt := textnorm.NormalizeBaseTitle(f.Title); bt != "" {
 				if _, ok := freeTitleAuthor[bt]; !ok {
 					freeTitleAuthor[bt] = f.Author
 				}
@@ -1252,7 +997,7 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 		}
 		filteredMore := moreItems[:0]
 		for _, m := range moreItems {
-			nt := db.NormalizeTitle(m.Title)
+			nt := textnorm.NormalizeTitle(m.Title)
 			if fa, ok := freeTitleAuthor[nt]; ok && sameOrTypoAuthor(fa, m.Author) {
 				continue
 			}
@@ -1265,7 +1010,6 @@ func (s *Service) SearchWithSource(ctx context.Context, query, source string, li
 	items = append(items, freeItems...)
 	items = append(items, moreItems...)
 
-	// 3. Annotate pending request state
 	s.annotateRequestState(items, userID, isAdmin)
 
 	res.Items = items
@@ -1283,7 +1027,7 @@ func (s *Service) annotateRequestState(items []SearchItem, userID string, isAdmi
 	normUID := strings.ToLower(strings.TrimSpace(userID))
 	for i := range items {
 		it := &items[i]
-		nk := db.NormalizeBookMatchKey(it.Title, it.Author)
+		nk := textnorm.NormalizeBookMatchKey(it.Title, it.Author)
 		count := 0
 		for _, r := range pending {
 			matched := (it.OLWorkID != "" && r.OLWorkID == it.OLWorkID) ||
@@ -1306,7 +1050,7 @@ func (s *Service) annotateRequestState(items []SearchItem, userID string, isAdmi
 
 // Detail lazy-loads full preview metadata (synopsis, subjects, high-res cover, outbound links).
 func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.BookRow, userID string, isAdmin bool) (*BookPreview, error) {
-	workID := db.ParseOLWorkID(dq.OLWorkID)
+	workID := textnorm.ParseOLWorkID(dq.OLWorkID)
 	gtID := dq.GutenbergID
 	if gtID < 0 || gtID >= 10_000_000 {
 		gtID = 0
@@ -1323,8 +1067,8 @@ func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.
 	if pages < 0 || pages > 50000 {
 		pages = 0
 	}
-	title := db.TruncateRunes(strings.TrimSpace(dq.Title), 200)
-	author := db.TruncateRunes(strings.TrimSpace(dq.Author), 150)
+	title := textnorm.TruncateRunes(strings.TrimSpace(dq.Title), 200)
+	author := textnorm.TruncateRunes(strings.TrimSpace(dq.Author), 150)
 
 	if workID == "" && gtID == 0 && title == "" {
 		return nil, fmt.Errorf("ol_work_id, gutenberg_id, or title is required")
@@ -1335,7 +1079,7 @@ func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.
 			Title:       title,
 			Author:      author,
 			Year:        year,
-			ISBN:        db.NormalizeISBN(dq.ISBN),
+			ISBN:        textnorm.NormalizeISBN(dq.ISBN),
 			OLWorkID:    workID,
 			CoverID:     coverID,
 			GutenbergID: gtID,
@@ -1344,7 +1088,6 @@ func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.
 		},
 	}
 
-	// Enrich from local Gutenberg catalog if gutenberg_id is present
 	if gtID > 0 && s.Catalog != nil {
 		if g, err := s.Catalog.GetByID(gtID); err == nil && g != nil {
 			if preview.Title == "" {
@@ -1367,18 +1110,18 @@ func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.
 		if preview.Author != "" {
 			q += " " + preview.Author
 		}
-		if docs, err := s.queryOpenLibrary(ctx, db.TruncateRunes(q, 180), 5); err == nil {
-			targetFull := db.NormalizeBookMatchKey(preview.Title, preview.Author)
-			targetBase := db.NormalizeBaseBookMatchKey(preview.Title, preview.Author)
+		if docs, err := s.queryOpenLibrary(ctx, textnorm.TruncateRunes(q, 180), 5); err == nil {
+			targetFull := textnorm.NormalizeBookMatchKey(preview.Title, preview.Author)
+			targetBase := textnorm.NormalizeBaseBookMatchKey(preview.Title, preview.Author)
 			for _, d := range docs {
 				primaryAuthor := ""
 				if len(d.AuthorName) > 0 {
 					primaryAuthor = d.AuthorName[0]
 				}
-				docFull := db.NormalizeBookMatchKey(d.Title, primaryAuthor)
-				docBase := db.NormalizeBaseBookMatchKey(d.Title, primaryAuthor)
+				docFull := textnorm.NormalizeBookMatchKey(d.Title, primaryAuthor)
+				docBase := textnorm.NormalizeBaseBookMatchKey(d.Title, primaryAuthor)
 				if (targetFull != "" && docFull == targetFull) || (targetBase != "" && docBase == targetBase) {
-					if wid := db.ParseOLWorkID(d.Key); wid != "" {
+					if wid := textnorm.ParseOLWorkID(d.Key); wid != "" {
 						workID = wid
 						preview.OLWorkID = wid
 					}
@@ -1402,11 +1145,11 @@ func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.
 
 	// If no Gutenberg ID yet, check local catalog by full (and for classics, base) norm_key
 	if preview.GutenbergID == 0 && preview.Title != "" && s.Catalog != nil {
-		nk := db.NormalizeBookMatchKey(preview.Title, preview.Author)
+		nk := textnorm.NormalizeBookMatchKey(preview.Title, preview.Author)
 		var baseKeys []string
 		bnk := ""
 		if preview.Year == 0 || preview.Year <= 1935 {
-			bnk = db.NormalizeBaseBookMatchKey(preview.Title, preview.Author)
+			bnk = textnorm.NormalizeBaseBookMatchKey(preview.Title, preview.Author)
 			if bnk != "" {
 				baseKeys = []string{bnk}
 			}
@@ -1430,7 +1173,6 @@ func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.
 		}
 	}
 
-	// Fetch Open Library work details and Project Gutenberg RDF summary in parallel
 	var (
 		olWork *olWorkDetail
 		gtDesc string
@@ -1473,7 +1215,7 @@ func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.
 			}
 		}
 		if preview.Year == 0 && olWork.FirstPublishDate != "" {
-			preview.Year = parseYearFromDate(olWork.FirstPublishDate)
+			preview.Year = textnorm.ExtractYear4(olWork.FirstPublishDate)
 		}
 	}
 	// Use Gutenberg's clean marc520 summary whenever Open Library has no description
@@ -1482,7 +1224,6 @@ func (s *Service) Detail(ctx context.Context, dq DetailQuery, libraryBooks []db.
 		preview.Description = gtDesc
 	}
 
-	// Set canonical ID & cover URLs
 	if preview.OLWorkID != "" {
 		preview.ID = "ol:" + preview.OLWorkID
 	} else if preview.GutenbergID > 0 {
@@ -1517,24 +1258,19 @@ func cleanLookupTitle(raw string) string {
 		s = strings.TrimSpace(s[:idx])
 	}
 	s = editionNoiseRe.ReplaceAllString(s, "")
-	return strings.TrimSpace(wsCollapseRe.ReplaceAllString(s, " "))
-}
-
-func cleanLookupAuthor(raw string) string {
-	return formatSingleGutenbergAuthor(raw)
+	return textnorm.CleanWhitespace(s)
 }
 
 // LookupSummary finds the best available summary for a library book by checking
 // Project Gutenberg's local catalog (+ pg<id>.rdf marc520) and Open Library.
 func (s *Service) LookupSummary(ctx context.Context, title, author, isbn string) (summary string, source string, err error) {
 	cleanTitle := cleanLookupTitle(title)
-	cleanAuthor := cleanLookupAuthor(author)
-	normISBN := db.NormalizeISBN(isbn)
+	cleanAuthor := formatSingleGutenbergAuthor(author)
+	normISBN := textnorm.NormalizeISBN(isbn)
 
-	// 1. Check local Project Gutenberg catalog by exact/base normalized key first (instant)
 	if s.Catalog != nil && cleanTitle != "" {
-		nk := db.NormalizeBookMatchKey(cleanTitle, cleanAuthor)
-		bnk := db.NormalizeBaseBookMatchKey(cleanTitle, cleanAuthor)
+		nk := textnorm.NormalizeBookMatchKey(cleanTitle, cleanAuthor)
+		bnk := textnorm.NormalizeBaseBookMatchKey(cleanTitle, cleanAuthor)
 		if byFull, byBase, findErr := s.Catalog.FindByNormKeys([]string{nk}, []string{bnk}); findErr == nil {
 			var match *db.GutenbergEntry
 			if g, ok := byFull[nk]; ok {
@@ -1550,7 +1286,6 @@ func (s *Service) LookupSummary(ctx context.Context, title, author, isbn string)
 		}
 	}
 
-	// 2. Query Open Library (by ISBN first if available, then by clean title + author)
 	tryOLQuery := func(q string) string {
 		if strings.TrimSpace(q) == "" {
 			return ""
@@ -1560,11 +1295,11 @@ func (s *Service) LookupSummary(ctx context.Context, title, author, isbn string)
 			return ""
 		}
 		docs = canonicalizeOpenLibraryDocs(docs, queryIsLatinScript(q))
-		targetFull := db.NormalizeTitle(cleanTitle)
-		targetBase := db.NormalizeBaseTitle(cleanTitle)
+		targetFull := textnorm.NormalizeTitle(cleanTitle)
+		targetBase := textnorm.NormalizeBaseTitle(cleanTitle)
 		tried := 0
 		for _, d := range docs {
-			wid := db.ParseOLWorkID(d.Key)
+			wid := textnorm.ParseOLWorkID(d.Key)
 			if wid == "" {
 				continue
 			}
@@ -1577,8 +1312,8 @@ func (s *Service) LookupSummary(ctx context.Context, title, author, isbn string)
 				continue
 			}
 			docTitle := stripTrailingAuthorFromTitle(d.Title, primaryAuthor)
-			dtFull := db.NormalizeTitle(docTitle)
-			dtBase := db.NormalizeBaseTitle(docTitle)
+			dtFull := textnorm.NormalizeTitle(docTitle)
+			dtBase := textnorm.NormalizeBaseTitle(docTitle)
 			titleMatch := q == normISBN ||
 				(targetFull != "" && (dtFull == targetFull || dtBase == targetFull)) ||
 				(targetBase != "" && (dtFull == targetBase || dtBase == targetBase))
@@ -1622,7 +1357,7 @@ func (s *Service) LookupSummary(ctx context.Context, title, author, isbn string)
 	// 3. Final Gutenberg FTS fallback (catches classics with alternate titles like "The Histories" -> "The History of Herodotus")
 	if s.Catalog != nil && cleanTitle != "" {
 		q := cleanTitle
-		if sn := db.NormalizeAuthorSurname(cleanAuthor); sn != "" {
+		if sn := textnorm.NormalizeAuthorSurname(cleanAuthor); sn != "" {
 			q += " " + sn
 		}
 		if hits, sErr := s.Catalog.Search(ctx, q, 6); sErr == nil {
@@ -1640,7 +1375,6 @@ func (s *Service) LookupSummary(ctx context.Context, title, author, isbn string)
 	return "", "", nil
 }
 
-// BuildLinks creates clean outbound links ("Where to get it") for any discovered book or request.
 func (s *Service) BuildLinks(title, author string, year int, isbn, olWorkID string, gutenbergID int) []ExternalLink {
 	query := strings.TrimSpace(title)
 	if a := strings.TrimSpace(author); a != "" {
@@ -1650,7 +1384,7 @@ func (s *Service) BuildLinks(title, author string, year int, isbn, olWorkID stri
 			query = a
 		}
 	}
-	storeQuery := db.NormalizeISBN(isbn)
+	storeQuery := textnorm.NormalizeISBN(isbn)
 	if storeQuery == "" {
 		storeQuery = query
 	}
@@ -1712,7 +1446,7 @@ func (s *Service) BuildLinks(title, author string, year int, isbn, olWorkID stri
 			},
 		)
 	}
-	if wid := db.ParseOLWorkID(olWorkID); wid != "" {
+	if wid := textnorm.ParseOLWorkID(olWorkID); wid != "" {
 		links = append(links, ExternalLink{
 			ID:    "openlibrary",
 			Label: "Open Library",
@@ -1752,7 +1486,6 @@ func (s *Service) FetchCover(ctx context.Context, source, id, size string) (stri
 		return "", "", os.ErrNotExist
 	}
 
-	// Singleflight deduplication across concurrent requests for the same cover
 	s.coverMu.Lock()
 	if fl, ok := s.coverFlights[baseName]; ok {
 		s.coverMu.Unlock()
@@ -1774,7 +1507,6 @@ func (s *Service) FetchCover(ctx context.Context, source, id, size string) (stri
 		close(fl.done)
 	}()
 
-	// Bound concurrent upstream fetches
 	select {
 	case s.coverSem <- struct{}{}:
 		defer func() { <-s.coverSem }()
@@ -1852,25 +1584,7 @@ func (s *Service) FetchCover(ctx context.Context, source, id, size string) (stri
 		return "", "", os.ErrNotExist
 	}
 
-	tmpFile, err := os.CreateTemp(dir, baseName+".tmp-*")
-	if err != nil {
-		fl.err = err
-		return "", "", err
-	}
-	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		fl.err = err
-		return "", "", err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		fl.err = err
-		return "", "", err
-	}
-	if err := os.Rename(tmpPath, imgPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := fsutil.AtomicWriteFile(imgPath, data); err != nil {
 		fl.err = err
 		return "", "", err
 	}
@@ -1976,13 +1690,4 @@ func splitAndTrimList(raw string, max int) []string {
 	}
 	parts := strings.Split(raw, ";")
 	return trimSubjects(parts, max)
-}
-
-func parseYearFromDate(raw string) int {
-	m := yearInStrRe.FindString(raw)
-	if m == "" {
-		return 0
-	}
-	y, _ := strconv.Atoi(m)
-	return y
 }

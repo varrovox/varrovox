@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte';
-  import { api, bookCoverUrl, fmtDuration, type BookDetail, type BookSummary, type JobRow } from '../../lib/api';
-  import { pushBackLayer } from '../../lib/backStack';
+  import { api, bookCoverUrl, type BookDetail, type BookSummary, type JobRow } from '../../lib/api';
+  import { fmtDuration } from '../../lib/format';
   import { filterLinkCandidates } from '../../lib/manageAudio';
   import { Button, Cover, Dialog, Field, Skeleton } from '../../lib/ui';
-  import { focusIsLost } from '../../lib/ui/focus';
+  import { focusIsLost } from '../../lib/focus';
 
   interface LinkResult {
     ok: boolean;
@@ -42,7 +42,6 @@
   let destroyed = false;
   let loadSeq = 0;
   let wasOpen = false;
-  let backTick = $state(0);
 
   onDestroy(() => {
     destroyed = true;
@@ -118,18 +117,6 @@
     }
   });
 
-  $effect(() => {
-    void backTick;
-    if (!open) return;
-    return pushBackLayer(() => {
-      if (linkingSlug) {
-        backTick++;
-        return;
-      }
-      open = false;
-    });
-  });
-
   async function handleLink(cand: BookSummary) {
     if (linkingSlug) return;
     const reqSlug = slug;
@@ -155,20 +142,16 @@
       }
     }
   }
-
-  function handleSearchKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) return;
-  }
 </script>
 
-<div class="lb-sheet-scope">
-  <Dialog
-    bind:open
-    title={dialogTitle}
-    subtitle={bookTitle}
-    placement="end"
-    dismissible={!linkingSlug}
-  >
+<Dialog
+  bind:open
+  title={dialogTitle}
+  subtitle={bookTitle}
+  placement="end"
+  width="wide"
+  busy={Boolean(linkingSlug)}
+>
   <div class="lb-body" bind:this={bodyEl}>
     <Field
       type="text"
@@ -180,7 +163,6 @@
       readonly={Boolean(linkingSlug)}
       autofocus
       bind:value={query}
-      onkeydown={handleSearchKeydown}
     />
 
     {#if linkError}
@@ -189,7 +171,7 @@
 
     {#if loading && allBooks.length === 0 && !loadError}
       <div class="lb-loading" role="status" aria-busy="true">
-        <span class="lb-sr-only">Loading library books</span>
+        <span class="sr-only">Loading library books</span>
         {#each [1, 2, 3, 4] as n (n)}
           <div class="lb-sk-row">
             <div class="lb-sk-thumb"><Skeleton variant="cover" /></div>
@@ -261,30 +243,13 @@
       </div>
     {/if}
   </div>
-  </Dialog>
-</div>
+</Dialog>
 
 <style>
-  .lb-sheet-scope {
-    --dialog-side-w: var(--dialog-side-w-wide);
-  }
-
   .lb-body {
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
-  }
-
-  .lb-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .lb-loading {

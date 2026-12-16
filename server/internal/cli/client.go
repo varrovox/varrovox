@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 const uploadChunkSizeBytes = 32 << 20 // 32 MiB (safely under Cloudflare's 100 MiB cap)
@@ -205,11 +205,13 @@ func (c *Client) UploadMultipartFile(ctx context.Context, relPath, fieldName, fi
 	if err != nil {
 		return &CLIError{Code: ExitUsage, Message: fmt.Sprintf("open %s: %v", filePath, err)}
 	}
-	defer f.Close()
 
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		defer f.Close()
 		defer pw.Close()
 		for k, v := range extraFields {
 			if err := mw.WriteField(k, v); err != nil {
@@ -227,6 +229,10 @@ func (c *Client) UploadMultipartFile(ctx context.Context, relPath, fieldName, fi
 			return
 		}
 		_ = mw.Close()
+	}()
+	defer func() {
+		_ = pr.Close()
+		<-done
 	}()
 
 	data, _, _, err := c.DoRaw(ctx, http.MethodPost, relPath, pr, mw.FormDataContentType(), nil)
@@ -335,15 +341,6 @@ func (c *Client) UploadChunkedSession(ctx context.Context, paths []string) (stri
 	return initRes.UploadID, nil
 }
 
-func isTerminalJobStatus(status string) bool {
-	switch status {
-	case "done", "failed", "cancelled":
-		return true
-	default:
-		return false
-	}
-}
-
 func (c *Client) logProgress(msg string) {
 	if !c.Quiet && c.Stderr != nil && strings.TrimSpace(msg) != "" {
 		fmt.Fprintln(c.Stderr, msg)
@@ -379,7 +376,7 @@ type sseEvent struct {
 
 // readSSEEvents streams SSE events using bufio.Reader.ReadBytes('\n') with no 64 KiB cap
 // so large JobRow payloads (e.g. scan.json embedded in ResultJSON) never fail.
-func readSSEEvents(r io.Reader, out chan<- sseEvent) {
+func readSSEEvents(ctx context.Context, r io.Reader, out chan<- sseEvent) {
 	defer close(out)
 	br := bufio.NewReaderSize(r, 64*1024)
 	var curEvent string
@@ -391,8 +388,13 @@ func readSSEEvents(r io.Reader, out chan<- sseEvent) {
 			switch {
 			case s == "":
 				if dataBuf.Len() > 0 {
-					out <- sseEvent{Event: curEvent, Data: append([]byte(nil), dataBuf.Bytes()...)}
+					ev := sseEvent{Event: curEvent, Data: append([]byte(nil), dataBuf.Bytes()...)}
 					dataBuf.Reset()
+					select {
+					case out <- ev:
+					case <-ctx.Done():
+						return
+					}
 				}
 				curEvent = ""
 			case strings.HasPrefix(s, ":"):
@@ -415,7 +417,7 @@ func readSSEEvents(r io.Reader, out chan<- sseEvent) {
 // WaitForJob waits cleanly for a job to reach a terminal status ("done", "failed", "cancelled").
 // Opens /api/events FIRST before checking GET /api/jobs/{id} to avoid missing fast completions,
 // and polls GET /api/jobs/{id} periodically as a safety net against dropped SSE events.
-func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, error) {
+func (c *Client) WaitForJob(ctx context.Context, jobID string) (*model.JobRow, error) {
 	sseCtx, cancelSSE := context.WithCancel(ctx)
 	defer cancelSSE()
 
@@ -424,11 +426,11 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, erro
 	if sseErr == nil {
 		defer resp.Body.Close()
 		eventsCh = make(chan sseEvent, 32)
-		go readSSEEvents(resp.Body, eventsCh)
+		go readSSEEvents(sseCtx, resp.Body, eventsCh)
 	}
 
-	checkOnce := func() (*db.JobRow, error) {
-		var j db.JobRow
+	checkOnce := func() (*model.JobRow, error) {
+		var j model.JobRow
 		if err := c.DoJSON(ctx, http.MethodGet, "/api/jobs/"+url.PathEscape(jobID), nil, &j); err != nil {
 			return nil, err
 		}
@@ -436,7 +438,7 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, erro
 	}
 
 	lastLog := ""
-	logJob := func(j *db.JobRow) {
+	logJob := func(j *model.JobRow) {
 		msg := fmt.Sprintf("[%s] %s (%d%%) %s", j.Kind, j.Status, j.ProgressPct, j.ProgressMsg)
 		if msg != lastLog {
 			lastLog = msg
@@ -444,9 +446,9 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, erro
 		}
 	}
 
-	finish := func(j *db.JobRow) (*db.JobRow, error) {
+	finish := func(j *model.JobRow) (*model.JobRow, error) {
 		logJob(j)
-		if j.Status == "done" {
+		if j.Status == model.JobStatusDone {
 			return j, nil
 		}
 		errMsg := j.Error
@@ -458,7 +460,7 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, erro
 
 	// Check current state AFTER SSE subscription is established.
 	if cur, err := checkOnce(); err == nil {
-		if isTerminalJobStatus(cur.Status) {
+		if model.IsTerminalJobStatus(cur.Status) {
 			return finish(cur)
 		}
 		logJob(cur)
@@ -482,7 +484,7 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, erro
 				// SSE stream closed; switch to faster polling fallback.
 				eventsCh = nil
 				ticker.Reset(2 * time.Second)
-				if cur, err := checkOnce(); err == nil && isTerminalJobStatus(cur.Status) {
+				if cur, err := checkOnce(); err == nil && model.IsTerminalJobStatus(cur.Status) {
 					return finish(cur)
 				}
 				continue
@@ -490,11 +492,11 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, erro
 			if ev.Event != "job_updated" {
 				continue
 			}
-			var j db.JobRow
+			var j model.JobRow
 			if err := json.Unmarshal(ev.Data, &j); err != nil || j.ID != jobID {
 				continue
 			}
-			if isTerminalJobStatus(j.Status) {
+			if model.IsTerminalJobStatus(j.Status) {
 				return finish(&j)
 			}
 			logJob(&j)
@@ -503,7 +505,7 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, erro
 			if err != nil {
 				return nil, err
 			}
-			if isTerminalJobStatus(cur.Status) {
+			if model.IsTerminalJobStatus(cur.Status) {
 				return finish(cur)
 			}
 			logJob(cur)
@@ -511,7 +513,6 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string) (*db.JobRow, erro
 	}
 }
 
-// WaitForLibraryScan waits until external library roots stop reporting status == "scanning".
 func (c *Client) WaitForLibraryScan(ctx context.Context, rootID string) (map[string]any, error) {
 	sseCtx, cancelSSE := context.WithCancel(ctx)
 	defer cancelSSE()
@@ -520,27 +521,26 @@ func (c *Client) WaitForLibraryScan(ctx context.Context, rootID string) (map[str
 	if resp, err := c.openSSE(sseCtx); err == nil {
 		defer resp.Body.Close()
 		eventsCh = make(chan sseEvent, 32)
-		go readSSEEvents(resp.Body, eventsCh)
+		go readSSEEvents(sseCtx, resp.Body, eventsCh)
 	}
 
 	checkDone := func() (map[string]any, bool, error) {
-		var res map[string]any
-		if err := c.DoJSON(ctx, http.MethodGet, "/api/libraries", nil, &res); err != nil {
+		var rawRes map[string]any
+		if err := c.DoJSON(ctx, http.MethodGet, "/api/libraries", nil, &rawRes); err != nil {
 			return nil, false, err
 		}
-		roots, _ := res["roots"].([]any)
-		for _, item := range roots {
-			m, _ := item.(map[string]any)
-			id, _ := m["id"].(string)
-			status, _ := m["last_scan_status"].(string)
-			if rootID != "" && id != rootID {
+		rawBytes, _ := json.Marshal(rawRes["roots"])
+		var roots []model.LibraryRootRow
+		_ = json.Unmarshal(rawBytes, &roots)
+		for _, r := range roots {
+			if rootID != "" && r.ID != rootID {
 				continue
 			}
-			if status == "scanning" {
-				return res, false, nil
+			if r.Status == "scanning" {
+				return rawRes, false, nil
 			}
 		}
-		return res, true, nil
+		return rawRes, true, nil
 	}
 
 	ticker := time.NewTicker(2 * time.Second)
@@ -556,12 +556,21 @@ func (c *Client) WaitForLibraryScan(ctx context.Context, rootID string) (map[str
 				continue
 			}
 			if ev.Event == "library_scan_progress" {
-				var p map[string]any
+				var p model.LibraryScanProgressEvent
 				if json.Unmarshal(ev.Data, &p) == nil {
-					if phase, _ := p["phase"].(string); phase != "" {
-						c.logProgress(fmt.Sprintf("[scan] %s", phase))
+					if rootID != "" && p.RootID != "" && p.RootID != rootID {
+						continue
 					}
-					if done, _ := p["done"].(bool); done {
+					label := p.Name
+					if label == "" {
+						label = p.RootID
+					}
+					if p.Error != "" {
+						c.logProgress(fmt.Sprintf("[scan] %s: %s (%s)", label, p.Status, p.Error))
+					} else if p.Status != "" {
+						c.logProgress(fmt.Sprintf("[scan] %s: %s", label, p.Status))
+					}
+					if p.Status != "" && p.Status != "scanning" {
 						res, isDone, err := checkDone()
 						if err == nil && isDone {
 							return res, nil

@@ -1,22 +1,11 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import Icon from './Icon.svelte';
-  import ProgressBar from './ProgressBar.svelte';
 
   interface Props {
-    /** Primary row label. */
     title: string;
     subtitle?: string;
     meta?: string;
     metaMono?: boolean;
-    /** Marks the narrator's active position row (the only place amber is permitted). */
-    current?: boolean;
-    /** Optional 0–100 progress along the bottom hairline when current is true. */
-    progress?: number;
-    /** Steps title down to secondary ink (e.g. completed earlier chapters). */
-    muted?: boolean;
-    /** Force single-line title truncation with right-pinned meta instead of dropping meta to a second line. */
-    truncateTitle?: boolean;
     href?: string;
     target?: string;
     rel?: string;
@@ -31,10 +20,6 @@
     subtitle,
     meta,
     metaMono = false,
-    current = false,
-    progress,
-    muted = false,
-    truncateTitle = false,
     href,
     target,
     rel,
@@ -44,26 +29,24 @@
     trailing,
   }: Props = $props();
 
-  let hasLeading = $derived(Boolean(leading) || current);
-  let hasRightCol = $derived(Boolean(trailing) || (truncateTitle && Boolean(meta)));
+  let hasLeading = $derived(Boolean(leading));
+  let hasRightCol = $derived(Boolean(trailing));
 </script>
 
 {#snippet rowContent()}
   {#if hasLeading}
-    <span class={['vv-row-leading', { 'vv-row-leading-current': current }]}>
+    <span class="vv-row-leading">
       {#if leading}
         {@render leading()}
-      {:else if current}
-        <Icon name="narrator" size="md" label="Current position" />
       {/if}
     </span>
   {/if}
 
   {#if hasRightCol}
     <span class="vv-row-body">
-      <span class={['vv-row-title', { 'vv-row-title-truncate': truncateTitle }]}>{title}</span>
+      <span class="vv-row-title">{title}</span>
       {#if subtitle}
-        <span class={['vv-row-sub', { 'vv-row-sub-current': current }]}>{subtitle}</span>
+        <span class="vv-row-sub">{subtitle}</span>
       {/if}
     </span>
 
@@ -71,27 +54,19 @@
       <span class="vv-row-trailing">
         {@render trailing()}
       </span>
-    {:else if meta}
-      <span class={['vv-row-meta', { 'vv-row-meta-mono': metaMono }]}>{meta}</span>
     {/if}
   {:else}
     <span class="vv-row-main">
       <span class="vv-row-body">
         <span class="vv-row-title">{title}</span>
         {#if subtitle}
-          <span class={['vv-row-sub', { 'vv-row-sub-current': current }]}>{subtitle}</span>
+          <span class="vv-row-sub">{subtitle}</span>
         {/if}
       </span>
 
       {#if meta}
         <span class={['vv-row-meta', { 'vv-row-meta-mono': metaMono }]}>{meta}</span>
       {/if}
-    </span>
-  {/if}
-
-  {#if current && typeof progress === 'number'}
-    <span class="vv-row-progress">
-      <ProgressBar value={progress} label={`Progress in ${title}`} variant="hairline" />
     </span>
   {/if}
 {/snippet}
@@ -104,14 +79,11 @@
       {
         'vv-row-with-leading': hasLeading,
         'vv-row-with-right': hasRightCol,
-        'vv-row-current': current,
-        'vv-row-muted': muted && !current,
       },
     ]}
     {href}
     {target}
     {rel}
-    aria-current={current ? 'true' : undefined}
     {onclick}
   >
     {@render rowContent()}
@@ -125,12 +97,9 @@
       {
         'vv-row-with-leading': hasLeading,
         'vv-row-with-right': hasRightCol,
-        'vv-row-current': current,
-        'vv-row-muted': muted && !current,
       },
     ]}
     {disabled}
-    aria-current={current ? 'true' : undefined}
     {onclick}
   >
     {@render rowContent()}
@@ -142,11 +111,8 @@
       {
         'vv-row-with-leading': hasLeading,
         'vv-row-with-right': hasRightCol,
-        'vv-row-current': current,
-        'vv-row-muted': muted && !current,
       },
     ]}
-    aria-current={current ? 'true' : undefined}
   >
     {@render rowContent()}
   </div>
@@ -218,10 +184,6 @@
     font-size: var(--text-xs);
   }
 
-  .vv-row-leading-current {
-    color: var(--color-narrator);
-  }
-
   .vv-row-main {
     min-width: 0;
     display: flex;
@@ -251,34 +213,12 @@
     word-break: normal;
   }
 
-  .vv-row-title-truncate {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .vv-row-muted .vv-row-title {
-    color: var(--color-ink-secondary);
-  }
-
-  .vv-row-current .vv-row-title {
-    font-weight: var(--weight-semibold);
-    color: var(--color-ink);
-  }
-
   .vv-row-sub {
     display: block;
     margin-top: var(--space-1);
     font-size: var(--text-xs);
     line-height: var(--leading-snug);
     color: var(--color-ink-secondary);
-  }
-
-  .vv-row-sub-current {
-    font-weight: var(--weight-medium);
-    line-height: var(--leading-tight);
-    color: var(--color-narrator);
-    font-variant-numeric: tabular-nums;
   }
 
   .vv-row-meta {
@@ -296,27 +236,11 @@
     font-family: var(--font-mono);
   }
 
-  .vv-row-current .vv-row-meta {
-    color: var(--color-ink-secondary);
-  }
-
   .vv-row-trailing {
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
     flex-shrink: 0;
-  }
-
-  .vv-row-progress {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: calc(var(--border-hairline) * -1);
-    pointer-events: none;
-  }
-
-  .vv-row:last-child .vv-row-progress {
-    bottom: 0;
   }
 
   @media (hover: hover) and (pointer: fine) {

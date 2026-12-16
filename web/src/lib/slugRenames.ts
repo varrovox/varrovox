@@ -1,14 +1,8 @@
+import { safeDecodeURIComponent } from './router.ts';
+
 export type RenamableKind = 'series' | 'authors' | 'collections';
 
 const ROUTE = /^\/(series|authors|collections)\/([^/?]+)(\/.*|\?.*)?$/;
-
-function decode(part: string): string {
-  try {
-    return decodeURIComponent(part);
-  } catch {
-    return part;
-  }
-}
 
 /**
  * Remembers slugs that changed in this session when a series, author or collection was
@@ -36,7 +30,7 @@ export class SlugRenames {
     const m = ROUTE.exec(path);
     if (!m) return null;
     const kind = m[1] as RenamableKind;
-    let slug = decode(m[2]);
+    let slug = safeDecodeURIComponent(m[2]);
     let changed = false;
     for (let hops = 0; hops < 8; hops++) {
       const next = this.moved.get(`${kind}/${slug}`);

@@ -203,30 +203,21 @@ func TestImportedBookProtectsAgainstTTSAndSyncsMetadata(t *testing.T) {
 	if pkgPaired.Code != http.StatusAccepted {
 		t.Fatalf("POST paired-book package = %d: %s", pkgPaired.Code, pkgPaired.Body.String())
 	}
+	var pkgPairedJob db.JobRow
+	_ = json.Unmarshal(pkgPaired.Body.Bytes(), &pkgPairedJob)
 
 	pkgAO := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(pkgAO, httptest.NewRequest(http.MethodPost, "/api/books/audio-only-book/package", strings.NewReader(`{"m4b":true}`)))
 	if pkgAO.Code != http.StatusAccepted {
 		t.Fatalf("POST audio-only-book package = %d: %s", pkgAO.Code, pkgAO.Body.String())
 	}
+	var pkgAOJob db.JobRow
+	_ = json.Unmarshal(pkgAO.Body.Bytes(), &pkgAOJob)
 
 	// Wait for the package job on paired-book to finish before testing in-place realign
 	// (align rejects concurrent work on the same slug to avoid mutating alignment.json mid-package).
-	pkgWaitDeadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(pkgWaitDeadline) {
-		jobs, _ := srv.DB.ListJobs(20)
-		busy := false
-		for _, j := range jobs {
-			if j.BookSlug == "paired-book" && (j.Status == "queued" || j.Status == "running") {
-				busy = true
-				break
-			}
-		}
-		if !busy {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForJobStatus(t, srv.DB, pkgPairedJob.ID, "done")
+	waitForJobStatus(t, srv.DB, pkgAOJob.ID, "done")
 
 	// 8. In-place Re-align without upload_id succeeds on already-imported paired book
 	realignRec := httptest.NewRecorder()
@@ -234,7 +225,9 @@ func TestImportedBookProtectsAgainstTTSAndSyncsMetadata(t *testing.T) {
 	if realignRec.Code != http.StatusAccepted {
 		t.Fatalf("POST in-place realign = %d: %s", realignRec.Code, realignRec.Body.String())
 	}
-	time.Sleep(150 * time.Millisecond)
+	var realignJob db.JobRow
+	_ = json.Unmarshal(realignRec.Body.Bytes(), &realignJob)
+	waitForJobStatus(t, srv.DB, realignJob.ID, "done")
 }
 
 func TestChunkedUploadAndImportAudioAndAlign(t *testing.T) {
@@ -317,6 +310,7 @@ func TestChunkedUploadAndImportAudioAndAlign(t *testing.T) {
 		t.Fatalf("POST /api/books/demo-book/align = %d: %s", rAlign.Code, rAlign.Body.String())
 	}
 	var alignJob struct {
+		ID   string `json:"id"`
 		Kind string `json:"kind"`
 	}
 	_ = json.Unmarshal(rAlign.Body.Bytes(), &alignJob)
@@ -324,8 +318,8 @@ func TestChunkedUploadAndImportAudioAndAlign(t *testing.T) {
 		t.Fatalf("expected kind=align, got %q", alignJob.Kind)
 	}
 
-	// Give async job runner a moment to complete against fakeWorker cleanly before TempDir teardown
-	time.Sleep(150 * time.Millisecond)
+	waitForJobStatus(t, srv.DB, job.ID, "done")
+	waitForJobStatus(t, srv.DB, alignJob.ID, "done")
 }
 
 func TestRevertImportedBookToTTS(t *testing.T) {
@@ -404,7 +398,9 @@ func TestRevertImportedBookToTTS(t *testing.T) {
 	if rRender.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 rendering reverted book, got %d: %s", rRender.Code, rRender.Body.String())
 	}
-	time.Sleep(100 * time.Millisecond)
+	var renderJob db.JobRow
+	_ = json.Unmarshal(rRender.Body.Bytes(), &renderJob)
+	waitForJobStatus(t, srv.DB, renderJob.ID, "done")
 }
 
 func TestBulkAlignAndCancelQueuedAPI(t *testing.T) {
@@ -536,6 +532,16 @@ func TestBulkAlignAndCancelQueuedAPI(t *testing.T) {
 	if allResp.Queued < 1 {
 		t.Fatalf("expected at least 1 queued job for all_ready, got %+v", allResp)
 	}
+	foundReadyTwo := false
+	for _, j := range allResp.Jobs {
+		if j.BookSlug == "ready-two" {
+			foundReadyTwo = true
+			break
+		}
+	}
+	if !foundReadyTwo {
+		t.Fatalf("expected ready-two queued in all_ready response, got %+v", allResp.Jobs)
+	}
 
 	// Seed a queued job directly in DB and verify POST /api/jobs/cancel-queued cancels it.
 	if err := srv.DB.CreateJob(db.JobRow{
@@ -566,5 +572,5 @@ func TestBulkAlignAndCancelQueuedAPI(t *testing.T) {
 	if got == nil || got.Status != "cancelled" {
 		t.Fatalf("expected queued-cancel-me to be cancelled, got %+v", got)
 	}
-	time.Sleep(100 * time.Millisecond)
+	waitForAllJobsIdle(t, srv.DB)
 }

@@ -5,7 +5,6 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest import mock
 
 from varrovox import book as book_mod
 from varrovox import epub as epub_mod
@@ -70,7 +69,7 @@ class TestExternalEPUBExtract(unittest.TestCase):
             books_dir = root / "books"
             bdir = books_dir / "pre-edited"
             bdir.mkdir(parents=True)
-            # Simulate Go UpdateBookConfig writing book.toml before extraction (with [pauses] and no [[chapters]]).
+            # Simulate Go UpdateBookConfig writing book.toml before extraction (with [pauses] in seconds and no [[chapters]]).
             (bdir / "book.toml").write_text(
                 'title = "User Custom Title"\n'
                 'author = "User Custom Author"\n'
@@ -78,20 +77,22 @@ class TestExternalEPUBExtract(unittest.TestCase):
                 'tags = ["favorites", "fantasy"]\n'
                 "\n"
                 "[pauses]\n"
-                "paragraph_ms = 550\n",
+                "paragraph = 0.55\n",
                 encoding="utf-8",
             )
 
-            with mock.patch.object(epub_mod, "BOOKS", books_dir), mock.patch.object(book_mod, "BOOKS", books_dir):
-                epub_mod.extract(ext_epub, slug="pre-edited", force=False, copy_epub=False)
-                self.assertFalse((bdir / "original.epub").exists())
-                loaded = book_mod.Book.load(str(bdir))
-                self.assertEqual(loaded.meta["title"], "User Custom Title")
-                self.assertEqual(loaded.meta["author"], "User Custom Author")
-                self.assertEqual(loaded.meta["voice"], "bf_emma")
-                self.assertEqual(loaded.original_epub.resolve(), ext_epub.resolve())
-                self.assertGreaterEqual(len(loaded.chapters), 1)
-                self.assertEqual(loaded.meta["pauses"]["paragraph_ms"], 550)
+            epub_mod.extract(ext_epub, slug="pre-edited", force=False, copy_epub=False, books_dir=books_dir)
+            self.assertFalse((bdir / "original.epub").exists())
+            loaded = book_mod.Book.load(bdir)
+            self.assertEqual(loaded.meta["title"], "User Custom Title")
+            self.assertEqual(loaded.meta["author"], "User Custom Author")
+            self.assertEqual(loaded.meta["voice"], "bf_emma")
+            self.assertEqual(loaded.meta["tags"], ["favorites", "fantasy"])
+            self.assertEqual(loaded.original_epub.resolve(), ext_epub.resolve())
+            self.assertGreaterEqual(len(loaded.chapters), 1)
+            self.assertEqual(loaded.meta["pauses"]["paragraph"], 0.55)
+            self.assertAlmostEqual(loaded.pause("paragraph"), 0.55)
+            self.assertAlmostEqual(loaded.pause("heading"), 1.0)
 
 
 if __name__ == "__main__":

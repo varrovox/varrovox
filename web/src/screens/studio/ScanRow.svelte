@@ -9,10 +9,8 @@
     phonemes?: string;
     context?: string;
     listenKey: string;
-    listenLabel?: string;
     preview: AudioPreviewController;
     actionLabel?: string;
-    actionVariant?: 'secondary' | 'ghost';
     onListen?: () => void;
     onAction?: () => void;
   }
@@ -24,10 +22,8 @@
     phonemes = '',
     context = '',
     listenKey,
-    listenLabel = 'Listen',
     preview,
     actionLabel = '',
-    actionVariant = 'secondary',
     onListen,
     onAction,
   }: Props = $props();
@@ -82,14 +78,14 @@
         <Button
           variant="ghost"
           busy={isLoading}
-          ariaLabel={isPlaying ? `Stop ${spokenTarget}` : `${listenLabel} to ${spokenTarget}`}
+          ariaLabel={isPlaying ? `Stop ${spokenTarget}` : `Listen to ${spokenTarget}`}
           onclick={handleListenClick}
         >
-          {isLoading ? 'Preparing…' : isPlaying ? 'Stop' : listenLabel}
+          {isLoading ? 'Preparing…' : isPlaying ? 'Stop' : 'Listen'}
         </Button>
       {/if}
       {#if actionLabel && onAction}
-        <Button variant={actionVariant} onclick={onAction}>
+        <Button variant="secondary" onclick={onAction}>
           {actionLabel}
         </Button>
       {/if}

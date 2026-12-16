@@ -190,7 +190,7 @@
   }
 </script>
 
-<Dialog bind:open title="Notes" {subtitle} placement="end">
+<Dialog bind:open title="Notes" {subtitle} placement="end" manageBackLayer={false}>
   <div class="ann-tabs-wrap">
     <Tabs
       items={tabItems}

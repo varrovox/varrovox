@@ -1,4 +1,5 @@
 import type { UserRow } from './api';
+import { normalizeTags } from './format.ts';
 
 export interface PersonFormInput {
   mode: 'add' | 'edit';
@@ -24,26 +25,6 @@ export type PersonFormResult =
   | { ok: true; payload: PersonUpsertPayload }
   | { ok: false; field: 'email' | 'shelves'; error: string };
 
-/**
- * Normalize and deduplicate shelf tags (trimmed, lowercased, non-empty).
- */
-function normalizeShelfTags(tags: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of tags) {
-    const t = raw.trim().toLowerCase();
-    if (!t || seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
-  }
-  return out;
-}
-
-/**
- * Validate and build the upsert payload for a person form submission.
- * Refuses to submit a shelf-restricted reader with no shelves enabled because
- * the server treats an empty `allowed_tags` list as unrestricted access to all books.
- */
 export function buildPersonUpsertPayload(input: PersonFormInput): PersonFormResult {
   const isEdit = input.mode === 'edit' && Boolean(input.existingUserId);
   const normalizedEmail = input.email.trim().toLowerCase();
@@ -55,7 +36,7 @@ export function buildPersonUpsertPayload(input: PersonFormInput): PersonFormResu
     };
   }
 
-  const normalizedTags = normalizeShelfTags(input.selectedTags);
+  const normalizedTags = normalizeTags(input.selectedTags);
   if (input.effectiveRole === 'reader' && input.shelfScope === 'selected' && normalizedTags.length === 0) {
     return {
       ok: false,

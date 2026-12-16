@@ -2,21 +2,32 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import {
     api,
-    bookCoverUrl,
-    fmtBytes,
-    fmtDuration,
-    getBookKobo,
-    isNetworkError,
     jobKindLabel,
-    setBookKobo,
+    type AlignmentFile,
     type BookDetail,
     type CollectionSummary,
     type JobRow,
     type MatchSuggestionRow,
     type VoiceOption,
   } from '../../lib/api';
-  import { pushBackLayer } from '../../lib/backStack';
+  import {
+    loadBookOfflineFirst,
+    removeBookOfflineWithFeedback,
+    saveBookOfflineWithFeedback,
+  } from '../../lib/bookLoader';
+  import { createCopyFeedback } from '../../lib/clipboard.svelte';
+  import { covers } from '../../lib/covers.svelte';
+  import {
+    displayBookTitle,
+    findActiveBookJob,
+    fmtBytes,
+    fmtDuration,
+    fmtSeq,
+    splitDisplayTitle,
+  } from '../../lib/format';
   import { offline } from '../../lib/offline.svelte';
+  import { acceptSuggestedMatch, removeAcceptedMatch } from '../../lib/matches';
+  import { handleNavLink } from '../../lib/router';
   import { getRouteSignals } from '../../lib/routeSignals';
   import {
     buildHeroMetaFacts,
@@ -26,14 +37,7 @@
     primaryBookActionLabel,
   } from '../../lib/book';
   import { parseGenres } from '../../lib/genre';
-  import {
-    buildBookSharePayload,
-    preferNativeShare,
-    shareActionIcon,
-    shareActionLabel,
-    shareLink,
-  } from '../../lib/share';
-  import { displayBookTitle, fmtSeq, splitDisplayTitle } from '../../lib/shelf';
+  import { buildBookSharePayload } from '../../lib/share';
   import {
     Button,
     ConfirmDialog,
@@ -44,7 +48,9 @@
     StatusLine,
     focusIsLost,
   } from '../../lib/ui';
-  import { measureClamp } from '../detail/clamp';
+  import ClampedDescription from '../../components/ClampedDescription.svelte';
+  import JobProgressCard from '../../components/JobProgressCard.svelte';
+  import MatchDismissConfirm from '../../components/MatchDismissConfirm.svelte';
   import BookSheet from './BookSheet.svelte';
   import ChapterList from './ChapterList.svelte';
 
@@ -99,10 +105,12 @@
   }: Props = $props();
 
   let detail = $state<BookDetail | null>(null);
-  let coverFailed = $state(false);
-  let offlineCoverUrl = $state<string | null>(null);
   let offlineMissing = $state(false);
+  let loadError = $state('');
+  let retrying = $state(false);
+  let bookTitleEl = $state<HTMLHeadingElement | null>(null);
   let localAudioFiles = $state<Set<string>>(new Set());
+  let localAlignment = $state<AlignmentFile | null>(null);
   let onKobo = $state(false);
   let koboBusy = $state(false);
   let markingFinished = $state(false);
@@ -114,8 +122,6 @@
   let dismissMatchConfirmOpen = $state(false);
   let colBusySlug = $state('');
   let pendingMatches = $state<MatchSuggestionRow[]>([]);
-  let descExpanded = $state(false);
-  let descOverflows = $state(false);
 
   let sheetOpen = $state(false);
   let confirmRemoveOpen = $state(false);
@@ -134,7 +140,7 @@
   });
 
   $effect(() => {
-    if (offlineMissing) {
+    if (offlineMissing || loadError) {
       void tick().then(() => routeSignals?.reportReady());
     }
   });
@@ -172,12 +178,7 @@
       : 0
   );
 
-  let heroCoverSrc = $derived(
-    (offlineInfo && offlineCoverUrl) ||
-      (!offline.isOffline && detail?.summary.cover_path && !coverFailed
-        ? bookCoverUrl(slug, detail.summary.updated_at, detail.summary.cover_path)
-        : null)
-  );
+  let heroCoverSrc = $derived(covers.forBook(detail?.summary));
 
   let editableCollections = $derived(allCollections.filter((c) => c.can_edit));
   let bookCollectionSlugs = $derived(new Set((detail?.collections || []).map((c) => c.slug)));
@@ -201,33 +202,8 @@
   let sheetEntryLabel = $derived(isAdmin ? 'Manage book' : 'More');
   let sheetAttentionCount = $derived(isAdmin && !offline.isOffline ? pendingMatches.length : 0);
 
-  let activeBookJob = $derived.by(() => {
-    let queued: JobRow | null = null;
-    for (const j of jobs) {
-      if (j.book_slug !== slug) continue;
-      if (
-        j.kind !== 'render' &&
-        j.kind !== 'align' &&
-        j.kind !== 'extract' &&
-        j.kind !== 'prep_ai' &&
-        j.kind !== 'scan'
-      ) {
-        continue;
-      }
-      if (j.status === 'running') return j;
-      if (j.status === 'queued' && !queued) queued = j;
-    }
-    return queued;
-  });
-
-  let activeJobPct = $derived(
-    activeBookJob ? Math.max(0, Math.min(100, Math.round(activeBookJob.progress_pct || 0))) : 0
-  );
-  let activeJobIndeterminate = $derived(
-    Boolean(activeBookJob && (activeBookJob.status === 'queued' || activeJobPct <= 0))
-  );
-  let activeJobLabel = $derived(
-    activeBookJob ? activeBookJob.progress_msg || jobKindLabel(activeBookJob.kind, true) : ''
+  let activeBookJob = $derived(
+    findActiveBookJob(jobs, slug, ['render', 'align', 'extract', 'prep_ai', 'scan'])
   );
 
   let showQuickSync = $derived(
@@ -288,57 +264,18 @@
     onSheetMetaChange?.({ sheetOpen, pendingMatches: sheetAttentionCount, ready: Boolean(detail) });
   });
 
-  // Back-button dismissal for sheet (ConfirmDialog manages its own Back layer with busy lock).
-  $effect(() => {
-    if (!sheetOpen) return;
-    return pushBackLayer(() => (sheetOpen = false));
-  });
-
-  // Clear local offline file set and cover blob if the saved copy disappears (BookDetail.svelte:940–947).
   $effect(() => {
     if (!offlineInfo) {
       untrack(() => {
         if (localAudioFiles.size > 0) localAudioFiles = new Set();
-        revokeOfflineCover();
+        if (localAlignment) localAlignment = null;
       });
     }
   });
 
-  function revokeOfflineCover() {
-    if (offlineCoverUrl) {
-      URL.revokeObjectURL(offlineCoverUrl);
-      offlineCoverUrl = null;
-    }
-  }
-
-  function setOfflineCover(blob: Blob | null) {
-    revokeOfflineCover();
-    if (!destroyed && blob) {
-      offlineCoverUrl = URL.createObjectURL(blob);
-    }
-  }
-
-  function handleHeroCoverError() {
-    if (offlineCoverUrl) {
-      revokeOfflineCover();
-      if (offline.isOffline) coverFailed = true;
-    } else {
-      coverFailed = true;
-    }
-  }
-
-  let copied = $state(false);
-  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
-  const nativeShare = preferNativeShare();
-  const shareLabel = shareActionLabel(nativeShare);
-  const shareIcon = shareActionIcon(nativeShare);
-
-  function clearCopiedTimer() {
-    if (copiedTimer) {
-      clearTimeout(copiedTimer);
-      copiedTimer = null;
-    }
-  }
+  const shareFeedback = createCopyFeedback({
+    onNotify: (msg, isErr) => onNotify(msg, isErr),
+  });
 
   async function handleShareBook() {
     if (!detail) return;
@@ -347,72 +284,43 @@
       title: titleParts.main || detail.summary.title,
       author: detail.summary.author,
     });
-    const res = await shareLink(payload, { preferNative: nativeShare });
-    if (destroyed) return;
-    if (res.outcome === 'copied') {
-      copied = true;
-      clearCopiedTimer();
-      copiedTimer = setTimeout(() => {
-        copiedTimer = null;
-        copied = false;
-      }, 2000);
-      onNotify('Link copied');
-    } else if (res.outcome === 'error') {
-      onNotify(res.error || 'Could not copy link', true);
-    }
+    await shareFeedback.share(payload);
   }
 
   onDestroy(() => {
     destroyed = true;
-    clearCopiedTimer();
     reloadSeq++;
-    revokeOfflineCover();
     onSheetMetaChange?.({ sheetOpen: false, pendingMatches: 0, ready: false });
   });
 
-  /**
-   * Exact legacy loading semantics (BookDetail.svelte:505–585):
-   * offline record first, sync-queue flush, api.getBook, network-error fallback,
-   * offlineMissing state, stale-response guards, Kobo lookup, and pending matches.
-   */
-  export async function reload(_resetDraftState = false) {
+  export async function reload() {
     const reqSlug = slug;
     const seq = ++reloadSeq;
-    await offline.init();
-    if (destroyed || seq !== reloadSeq || slug !== reqSlug) return;
-
-    const localRec = await offline.getBookRecord(reqSlug);
-    if (destroyed || seq !== reloadSeq || slug !== reqSlug) return;
-
-    localAudioFiles = new Set(Object.keys(localRec?.audio_files || {}));
-    if (localRec?.has_cover) {
-      if (!offlineCoverUrl) {
-        const cblob = await offline.getCoverBlob(reqSlug);
-        if (destroyed || seq !== reloadSeq || slug !== reqSlug) return;
-        if (cblob && !offlineCoverUrl) {
-          setOfflineCover(cblob);
-        }
-      }
-    } else if (offlineCoverUrl) {
-      revokeOfflineCover();
+    const isCancelled = () => destroyed || seq !== reloadSeq || slug !== reqSlug;
+    const sameBook = detail?.summary.slug === reqSlug;
+    const retryingFromError = Boolean(loadError && !detail);
+    if (retryingFromError) retrying = true;
+    if (!sameBook && !offline.isOffline) {
+      onKobo = false;
     }
 
-    if (!offline.isOffline) {
-      try {
-        await offline.flushSyncQueue({ slug: reqSlug }).catch(() => {});
-        if (destroyed || seq !== reloadSeq || slug !== reqSlug) return;
-        const sameBook = detail?.summary.slug === reqSlug;
-        if (!sameBook) {
-          onKobo = false;
-        }
-        const d = await api.getBook(reqSlug);
-        if (destroyed || seq !== reloadSeq || slug !== reqSlug) return;
-        offline.setServerReachable(true);
+    try {
+      const loaded = await loadBookOfflineFirst(reqSlug, { isCancelled });
+      if (loaded.cancelled) return;
+      localAudioFiles = loaded.localAudioFiles;
+      localAlignment = loaded.localRec?.alignment ?? null;
+
+      if (!loaded.fromOffline && loaded.detail) {
         offlineMissing = false;
-        detail = d;
-        coverFailed = false;
+        loadError = '';
+        detail = loaded.detail;
         void signalContentReady(reqSlug);
-        getBookKobo(reqSlug)
+        if (retryingFromError) {
+          await tick();
+          if (!isCancelled()) bookTitleEl?.focus({ preventScroll: true });
+        }
+        api
+          .getBookKobo(reqSlug)
           .then((res) => {
             if (!destroyed && slug === reqSlug) onKobo = !!res.on_kobo;
           })
@@ -428,28 +336,37 @@
           pendingMatches = [];
         }
         return;
-      } catch (e: any) {
-        if (destroyed || seq !== reloadSeq || slug !== reqSlug) return;
-        if (!isNetworkError(e)) {
-          onNotify(e.message || 'Failed to load book', true);
-          return;
-        }
-        offline.setServerReachable(false);
       }
-    }
 
-    if (localRec) {
-      offlineMissing = false;
-      detail = localRec.detail;
-      coverFailed = false;
-      void signalContentReady(reqSlug);
-    } else {
-      offlineMissing = true;
-      detail = null;
-      sheetOpen = false;
-      confirmRemoveOpen = false;
-      confirmUnreadOpen = false;
-      void signalContentReady(reqSlug);
+      if (loaded.detail) {
+        offlineMissing = false;
+        loadError = '';
+        detail = loaded.detail;
+        void signalContentReady(reqSlug);
+        if (retryingFromError) {
+          await tick();
+          if (!isCancelled()) bookTitleEl?.focus({ preventScroll: true });
+        }
+      } else {
+        offlineMissing = true;
+        loadError = '';
+        detail = null;
+        sheetOpen = false;
+        confirmRemoveOpen = false;
+        confirmUnreadOpen = false;
+        void signalContentReady(reqSlug);
+      }
+    } catch (e: unknown) {
+      if (isCancelled()) return;
+      const msg = e instanceof Error && e.message ? e.message : 'Failed to load book';
+      if (!detail || detail.summary.slug !== reqSlug) {
+        loadError = msg;
+        void signalContentReady(reqSlug);
+      } else {
+        onNotify(msg, true);
+      }
+    } finally {
+      if (!isCancelled()) retrying = false;
     }
   }
 
@@ -462,8 +379,8 @@
     untrack(() => {
       detail = null;
       offlineMissing = false;
-      descExpanded = false;
-      descOverflows = false;
+      loadError = '';
+      retrying = false;
       sheetOpen = false;
       confirmRemoveOpen = false;
       confirmUnreadOpen = false;
@@ -472,11 +389,8 @@
       matchBusy = '';
       dismissMatchTarget = null;
       dismissMatchConfirmOpen = false;
-      coverFailed = false;
-      copied = false;
-      clearCopiedTimer();
+      shareFeedback.reset();
       readySignaledForSlug = '';
-      revokeOfflineCover();
       reload();
     });
   });
@@ -487,7 +401,7 @@
     koboBusy = true;
     const next = !onKobo;
     try {
-      const res = await setBookKobo(reqSlug, next);
+      const res = await api.setBookKobo(reqSlug, next);
       if (destroyed || slug !== reqSlug) return;
       onKobo = !!res.on_kobo;
       onNotify(onKobo ? 'Added to your Kobo sync shelf' : 'Removed from your Kobo sync shelf');
@@ -502,23 +416,14 @@
 
   async function saveOffline(forceRefresh = false) {
     const reqSlug = slug;
-    try {
-      const rec = await offline.saveBookOffline(reqSlug, { forceRefresh });
-      if (destroyed || slug !== reqSlug) return;
-      if (rec) {
-        localAudioFiles = new Set(Object.keys(rec.audio_files || {}));
-        if (rec.has_cover && (!offlineCoverUrl || forceRefresh)) {
-          const cblob = await offline.getCoverBlob(reqSlug);
-          if (!destroyed && slug === reqSlug && cblob) {
-            setOfflineCover(cblob);
-          }
-        }
-        onNotify(`Saved offline (${fmtBytes(rec.total_bytes)})`);
-      } else {
-        onNotify('Offline download cancelled');
-      }
-    } catch (e: any) {
-      onNotify(e.message || 'Offline save failed', true);
+    const res = await saveBookOfflineWithFeedback(reqSlug, {
+      forceRefresh,
+      notify: onNotify,
+      isCancelled: () => destroyed || slug !== reqSlug,
+    });
+    if (res.localAudioFiles) {
+      localAudioFiles = res.localAudioFiles;
+      localAlignment = res.record?.alignment ?? null;
     }
   }
 
@@ -527,14 +432,13 @@
     const reqSlug = slug;
     removingOffline = true;
     try {
-      await offline.removeBookOffline(reqSlug);
-      if (destroyed || slug !== reqSlug) return;
-      localAudioFiles = new Set();
-      revokeOfflineCover();
-      onNotify('Removed offline copy from this device');
-    } catch (e: any) {
-      if (!destroyed && slug === reqSlug) {
-        onNotify(e?.message || 'Could not remove offline copy', true);
+      const removed = await removeBookOfflineWithFeedback(reqSlug, {
+        notify: onNotify,
+        isCancelled: () => destroyed || slug !== reqSlug,
+      });
+      if (removed) {
+        localAudioFiles = new Set();
+        localAlignment = null;
       }
     } finally {
       removingOffline = false;
@@ -613,7 +517,7 @@
         await api.addCollectionItems(colSlug, { books: [reqSlug] });
       }
       if (destroyed || slug !== reqSlug) return;
-      await reload(false);
+      await reload();
       onOrganizationChanged?.();
     } catch (e: any) {
       if (!destroyed && slug === reqSlug) {
@@ -652,20 +556,14 @@
     const targetSlug = slug;
     matchBusy = 'accept';
     try {
-      const res = await api.acceptMatch(m.id, { sync: true });
-      if (destroyed || slug !== targetSlug) return;
-      pendingMatches = pendingMatches.filter(
-        (x) => x.id !== m.id && x.epub_slug !== m.epub_slug && x.audio_slug !== m.audio_slug
-      );
-      if (res.job) onJobCreated?.(res.job);
+      const res = await acceptSuggestedMatch(m, {
+        isCancelled: () => destroyed || slug !== targetSlug,
+        onNotify,
+        onJobCreated,
+      });
+      if (!res) return;
+      pendingMatches = removeAcceptedMatch(pendingMatches, m);
       onOrganizationChanged?.();
-      if (res.sync_error) {
-        onNotify(`Linked, but sync could not start: ${res.sync_error}`, true);
-      } else if (res.job) {
-        onNotify('Linked and syncing audiobook in the background.');
-      } else {
-        onNotify('Linked. Ready to sync.');
-      }
       if (res.epub_slug && res.epub_slug !== targetSlug) {
         onOpenBook?.(res.epub_slug);
         return;
@@ -673,11 +571,11 @@
       if (res.book) {
         detail = res.book;
       } else {
-        await reload(false);
+        await reload();
       }
       await tick();
       if (!destroyed && focusIsLost()) {
-        document.querySelector<HTMLElement>('.book-title')?.focus({ preventScroll: true });
+        bookTitleEl?.focus({ preventScroll: true });
       }
     } catch (e: unknown) {
       if (!destroyed && slug === targetSlug) {
@@ -705,23 +603,12 @@
       pendingMatches = pendingMatches.filter((x) => x.id !== m.id);
       onOrganizationChanged?.();
       onNotify('Match dismissed.');
-    } catch (e: unknown) {
-      if (!destroyed && slug === targetSlug) {
-        onNotify(e instanceof Error && e.message ? e.message : 'Could not dismiss match.', true);
-      }
-      throw e;
     } finally {
       if (!destroyed && slug === targetSlug) {
         matchBusy = '';
         dismissMatchTarget = null;
       }
     }
-  }
-
-  function handleNavLink(e: MouseEvent, fn?: () => void) {
-    if (!fn || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    fn();
   }
 </script>
 
@@ -735,6 +622,20 @@
       You are offline and this book hasn’t been saved on this device yet.
     </p>
     <Button variant="secondary" icon="arrow-left" onclick={onBack}>Back to library</Button>
+  </section>
+{:else if loadError && !detail}
+  <section class="book-state-page" aria-label="Book unavailable">
+    <span class="book-state-icon" aria-hidden="true">
+      <Icon name="library" size="lg" />
+    </span>
+    <h1 class="book-state-title" tabindex="-1">Couldn’t load book</h1>
+    <p class="book-state-copy" role="alert">{loadError}</p>
+    <div class="book-state-actions">
+      <Button variant="primary" busy={retrying} onclick={() => void reload()}>
+        {retrying ? 'Trying again…' : 'Try again'}
+      </Button>
+      <Button variant="secondary" icon="arrow-left" onclick={onBack}>Back to library</Button>
+    </div>
   </section>
 {:else if !detail}
   <div class="book-layout" aria-busy="true" aria-label="Loading book">
@@ -771,12 +672,12 @@
             author={detail.summary.author}
             size="hero"
             loading="eager"
-            onerror={handleHeroCoverError}
+            onerror={() => covers.markFailed(slug, heroCoverSrc)}
           />
         </div>
 
         <div class="book-hero-info">
-          <h1 class="book-title" tabindex="-1">{titleParts.main}</h1>
+          <h1 bind:this={bookTitleEl} class="book-title" tabindex="-1">{titleParts.main}</h1>
           {#if titleParts.sub}
             <p class="book-subtitle">{titleParts.sub}</p>
           {/if}
@@ -906,9 +807,11 @@
                 </span>
                 <Button variant="ghost" onclick={() => offline.cancelDownload(slug)}>Cancel</Button>
               </div>
-              <div class="book-saving-track" aria-hidden="true">
-                <span class="book-saving-fill" style={`width: ${offlineDownloadPct}%`}></span>
-              </div>
+              <ProgressBar
+                value={offlineDownloadPct}
+                tone="neutral"
+                label={`Saving offline: ${offlineDownloadPct}%`}
+              />
               {#if offlineDownload.currentLabel}
                 <span class="book-saving-sub">{offlineDownload.currentLabel}</span>
               {/if}
@@ -1018,26 +921,19 @@
 
             <Button
               variant="ghost"
-              icon={copied ? 'check' : shareIcon}
+              icon={shareFeedback.copied ? 'check' : shareFeedback.shareIcon}
               onclick={() => void handleShareBook()}
             >
-              {copied ? 'Copied' : shareLabel}
+              {shareFeedback.copied ? 'Copied' : shareFeedback.shareLabel}
             </Button>
           </div>
 
           {#if activeBookJob}
-            <div class="book-job-status" role="status" aria-live="polite">
-              <div class="book-job-head">
-                <span class="book-job-msg">{activeJobLabel}</span>
-                {#if !activeJobIndeterminate}
-                  <span class="book-job-pct">{activeJobPct}%</span>
-                {/if}
-              </div>
-              <ProgressBar
-                tone="neutral"
-                value={activeJobPct}
-                indeterminate={activeJobIndeterminate}
-                label={activeJobLabel || 'Background job progress'}
+            <div class="book-job-status">
+              <JobProgressCard
+                job={activeBookJob}
+                fallbackMessage={jobKindLabel(activeBookJob.kind, true)}
+                label="Background job progress"
               />
             </div>
           {/if}
@@ -1112,7 +1008,6 @@
         </div>
       {/if}
 
-      <!-- Desktop-only Manage book / More entry on its own quiet row -->
       <div class="book-manage-desktop">
         <button
           type="button"
@@ -1139,27 +1034,12 @@
       {#if hasAboutBlock}
         <section class="book-about" aria-label="About this book">
           {#if detail.config.description?.trim()}
-            {@const descText = detail.config.description.trim()}
-            <p
-              class={['book-desc', { 'book-desc-clamped': !descExpanded }]}
-              use:measureClamp={{
-                text: descText,
-                expanded: descExpanded,
-                onChange: (overflows) => (descOverflows = overflows),
-              }}
-            >
-              {descText}
-            </p>
-            {#if descOverflows || descExpanded}
-              <button
-                type="button"
-                class="book-desc-toggle"
-                aria-expanded={descExpanded}
-                onclick={() => (descExpanded = !descExpanded)}
-              >
-                {descExpanded ? 'Show less' : 'Read more'}
-              </button>
-            {/if}
+            <ClampedDescription
+              text={detail.config.description.trim()}
+              lines={3}
+              variant="compact"
+              resetKey={slug}
+            />
           {/if}
 
           {#if (detail.collections || []).length > 0}
@@ -1262,6 +1142,7 @@
         isOffline={offline.isOffline}
         hasOfflineRecord={Boolean(offlineInfo)}
         savedAudioFiles={localAudioFiles}
+        alignment={localAlignment}
         onOpenChapter={(file) => onOpenListen(slug, file)}
       />
     </div>
@@ -1313,15 +1194,9 @@
     onconfirm={confirmResetProgress}
   />
 
-  <ConfirmDialog
+  <MatchDismissConfirm
     bind:open={dismissMatchConfirmOpen}
-    title="Dismiss suggested match?"
-    message={dismissMatchTarget
-      ? `“${dismissMatchTarget.epub_book?.title || dismissMatchTarget.epub_slug}” and “${dismissMatchTarget.audio_book?.title || dismissMatchTarget.audio_slug}” will not be suggested as a pair again. You can still link them manually later from Narration and audio.`
-      : ''}
-    confirmLabel="Dismiss match"
-    cancelLabel="Keep"
-    tone="danger"
+    match={dismissMatchTarget}
     busy={matchBusy === 'dismiss'}
     onconfirm={confirmDismissPrimaryMatch}
     oncancel={() => {
@@ -1360,6 +1235,13 @@
     font-size: var(--text-base);
     line-height: var(--leading-normal);
     color: var(--color-ink-secondary);
+  }
+
+  .book-state-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
   }
 
   .book-layout {
@@ -1481,7 +1363,6 @@
     border-radius: var(--radius-sm);
   }
 
-  /* Position bar — amber marks narrator progress only. */
   .book-position {
     margin-top: var(--space-4);
   }
@@ -1529,7 +1410,6 @@
     padding-right: var(--space-2);
   }
 
-  /* Offline download progress uses neutral ink — never amber. */
   .book-saving-row {
     padding: var(--space-2) 0;
     display: flex;
@@ -1551,21 +1431,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .book-saving-track {
-    width: 100%;
-    height: var(--border-indicator);
-    border-radius: var(--radius-sm);
-    background: var(--color-line);
-    overflow: hidden;
-  }
-
-  .book-saving-fill {
-    display: block;
-    height: 100%;
-    background: var(--color-ink);
-    transition: width var(--duration-ui) var(--ease-out);
-  }
-
   .book-saving-sub,
   .book-offline-reason {
     margin: 0;
@@ -1578,32 +1443,6 @@
     margin-top: var(--space-2);
     padding-top: var(--space-3);
     border-top: var(--border-hairline) solid var(--color-line);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-
-  .book-job-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
-
-  .book-job-msg {
-    font-size: var(--text-xs);
-    line-height: var(--leading-snug);
-    color: var(--color-ink-secondary);
-    min-width: 0;
-    overflow-wrap: break-word;
-  }
-
-  .book-job-pct {
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    color: var(--color-ink-secondary);
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
   }
 
   .book-match-prompt {
@@ -1726,46 +1565,6 @@
     gap: var(--space-2);
   }
 
-  .book-desc {
-    margin: 0;
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    color: var(--color-ink-secondary);
-    max-width: var(--prose-max);
-  }
-
-  .book-desc-clamped {
-    display: -webkit-box;
-    line-clamp: 3;
-    -webkit-line-clamp: 3;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .book-desc-toggle {
-    align-self: flex-start;
-    min-height: var(--tap-min);
-    padding: 0;
-    margin: calc(var(--space-2) * -1) 0;
-    border: 0;
-    background: transparent;
-    color: var(--color-ink);
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    text-decoration: underline;
-    text-decoration-color: var(--color-line-strong);
-    text-underline-offset: var(--underline-offset);
-    cursor: pointer;
-    touch-action: manipulation;
-  }
-
-  .book-desc-toggle:focus-visible {
-    outline: var(--border-indicator) solid var(--color-ink);
-    outline-offset: var(--focus-offset);
-    border-radius: var(--radius-sm);
-  }
-
   .book-about-meta {
     margin: 0;
     font-size: var(--text-xs);
@@ -1778,7 +1577,6 @@
     margin-right: var(--space-1);
   }
 
-  /* Quiet Series navigation row */
   .series-nav {
     margin-top: var(--space-4);
     padding-top: var(--space-4);
@@ -1942,7 +1740,6 @@
 
   @media (hover: hover) and (pointer: fine) {
     .inline-link:hover,
-    .book-desc-toggle:hover,
     .snav-link:hover .snav-title {
       color: var(--color-ink);
       text-decoration: underline;
@@ -1958,7 +1755,6 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .book-saving-fill,
     .book-manage-btn,
     .inline-link {
       transition-duration: 0.01ms;

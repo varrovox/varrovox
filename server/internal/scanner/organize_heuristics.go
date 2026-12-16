@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 // ReorganizeSummary reports how many books/collections were enriched by folder & title heuristics.
@@ -30,7 +32,6 @@ type CleanupSuggestion struct {
 	SourceSlug  string `json:"source_slug,omitempty"`
 	SourceName  string `json:"source_name,omitempty"`
 	BookCount   int    `json:"book_count,omitempty"`
-	BookSlugs   []string `json:"book_slugs,omitempty"`
 }
 
 var (
@@ -58,7 +59,7 @@ var (
 // book's series name is already known.
 func stripKnownSeriesPrefixNumber(rawTitle, seriesName string) (cleanTitle string, seq float64, ok bool) {
 	t := cleanAudioTitle(rawTitle)
-	ser := cleanWhitespace(seriesName)
+	ser := textnorm.CleanWhitespace(seriesName)
 	if t == "" || len(ser) < 3 {
 		return "", 0, false
 	}
@@ -130,7 +131,7 @@ var junkSeriesNames = map[string]bool{
 // IsJunkSeriesName reports whether a candidate series name is a generic container/format word
 // (such as "Book", "Short Stories", or "Audiobooks") that should never create a Series grouping.
 func IsJunkSeriesName(name string) bool {
-	return junkSeriesNames[db.NormalizeSeriesKey(name)]
+	return junkSeriesNames[textnorm.NormalizeSeriesKey(name)]
 }
 
 var englishNumberWords = map[string]float64{
@@ -181,7 +182,7 @@ func ParseSeriesFromTitle(raw string) (cleanTitle, seriesName string, seq float6
 			if strings.Contains(origTail, "of the "+strings.ToLower(ser)) {
 				ser = "The " + ser
 			}
-			return t, cleanWhitespace(ser), n, true
+			return t, textnorm.CleanWhitespace(ser), n, true
 		}
 	}
 
@@ -198,7 +199,7 @@ func ParseSeriesFromTitle(raw string) (cleanTitle, seriesName string, seq float6
 		isNumericRange := strings.TrimSpace(sep) == sep && len(t) > 0 && t[0] >= '0' && t[0] <= '9'
 		isBareColonSubtitle := strings.HasPrefix(strings.TrimSpace(sep), ":") && marker == ""
 		if !isNumericRange && !isBareColonSubtitle && len(ser) >= 3 && n > 0 && len(t) >= 2 && !IsJunkAudioTitle(ser) && !IsJunkSeriesName(ser) {
-			return t, cleanWhitespace(ser), n, true
+			return t, textnorm.CleanWhitespace(ser), n, true
 		}
 	}
 
@@ -208,12 +209,12 @@ func ParseSeriesFromTitle(raw string) (cleanTitle, seriesName string, seq float6
 		ser := strings.TrimSpace(strings.Trim(m[2], ":-–—(, "))
 		n := parseFlexibleSequence(m[3])
 		// Guard against false matches where "series" is empty or just "the" / "a".
-		if len(t) >= 2 && len(ser) >= 3 && n > 0 && db.NormalizeSeriesKey(ser) != "" && !IsJunkSeriesName(ser) {
+		if len(t) >= 2 && len(ser) >= 3 && n > 0 && textnorm.NormalizeSeriesKey(ser) != "" && !IsJunkSeriesName(ser) {
 			// Avoid matching loose space splits when there was NO delimiter (`:`, `-`, `(`, `,`) unless series is clearly distinct.
 			delimIdx := len(m[1])
 			hasExplicitDelim := strings.ContainsAny(m[1], ":-–—(") || strings.Contains(s[delimIdx:], ",") || strings.Contains(s[delimIdx:], "(")
 			if hasExplicitDelim || strings.Contains(strings.ToLower(s), " book ") {
-				return t, cleanWhitespace(ser), n, true
+				return t, textnorm.CleanWhitespace(ser), n, true
 			}
 		}
 	}
@@ -223,7 +224,7 @@ func ParseSeriesFromTitle(raw string) (cleanTitle, seriesName string, seq float6
 
 // ParseSeriesFromSubtitle parses standalone subtitle tags like "The Horus Heresy, Book 1" or "Book Two of the Stormlight Archive".
 func ParseSeriesFromSubtitle(raw string) (seriesName string, seq float64) {
-	s := cleanWhitespace(raw)
+	s := textnorm.CleanWhitespace(raw)
 	if s == "" {
 		return "", 0
 	}
@@ -252,7 +253,7 @@ func ParseLeadingNumberedTitle(raw string) (float64, string, bool) {
 // CleanSeriesFolderName strips release tags and suffixes like "- complete", "Books", "Audiobooks".
 func CleanSeriesFolderName(dirName string) string {
 	s := reReleaseTag.ReplaceAllString(dirName, " ")
-	s = cleanWhitespace(s)
+	s = textnorm.CleanWhitespace(s)
 	for i := 0; i < 3; i++ {
 		next := strings.TrimSpace(reFolderNoiseSuffix.ReplaceAllString(s, ""))
 		next = strings.TrimRight(next, " -–—_:")
@@ -261,7 +262,7 @@ func CleanSeriesFolderName(dirName string) string {
 		}
 		s = next
 	}
-	return cleanWhitespace(s)
+	return textnorm.CleanWhitespace(s)
 }
 
 func extractAudioSeriesFromTags(tags map[string]string) (string, float64) {
@@ -276,7 +277,7 @@ func extractAudioSeriesFromTags(tags map[string]string) (string, float64) {
 		"album_series",
 	} {
 		if v := strings.TrimSpace(tags[k]); v != "" {
-			ser = cleanWhitespace(v)
+			ser = textnorm.CleanWhitespace(v)
 			break
 		}
 	}
@@ -320,8 +321,8 @@ func extractAudioSeriesFromTags(tags map[string]string) (string, float64) {
 		for _, k := range []string{"subtitle", "grouping", "contentgroup", "tit3"} {
 			if v := strings.TrimSpace(tags[k]); v != "" {
 				if ps, pn := ParseSeriesFromSubtitle(v); ps != "" && pn > 0 {
-					nkSer := db.NormalizeSeriesKey(ser)
-					nkSub := db.NormalizeSeriesKey(ps)
+					nkSer := textnorm.NormalizeSeriesKey(ser)
+					nkSub := textnorm.NormalizeSeriesKey(ps)
 					if nkSub == nkSer || strings.Contains(nkSer, nkSub) || strings.Contains(nkSub, nkSer) {
 						idx = pn
 						break
@@ -368,7 +369,7 @@ func computeBookFolderUnits(books []db.BookRow, sources []db.BookSourceRow, root
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(src.SourcePath))
-		if ext == ".epub" || IsAudioExt(src.SourcePath) {
+		if ext == ".epub" || fsutil.IsAudioExt(src.SourcePath) {
 			dirFileCount[filepath.Dir(src.SourcePath)]++
 		}
 	}
@@ -394,7 +395,7 @@ func computeBookFolderUnits(books []db.BookRow, sources []db.BookSourceRow, root
 		rootPath := filepath.Clean(rootsByID[src.RootID])
 		cleanPath := filepath.Clean(src.SourcePath)
 		ext := strings.ToLower(filepath.Ext(cleanPath))
-		isFile := ext == ".epub" || IsAudioExt(cleanPath)
+		isFile := ext == ".epub" || fsutil.IsAudioExt(cleanPath)
 
 		var containerDir, unitName, fileStem string
 		if isFile {
@@ -442,7 +443,7 @@ func inferTitleFromChapters(chapters []db.BookChapterMeta) string {
 		}
 		base := strings.TrimSpace(reChapterTrailNum.ReplaceAllString(raw, ""))
 		base = strings.TrimRight(base, " -–—_:")
-		base = cleanWhitespace(base)
+		base = textnorm.CleanWhitespace(base)
 		if len(base) < 4 || !reHasLetter.MatchString(base) || reGenericChapterBase.MatchString(base) || reJunkTitle.MatchString(base) {
 			continue
 		}
@@ -468,19 +469,498 @@ func inferTitleFromChapters(chapters []db.BookChapterMeta) string {
 	return ""
 }
 
-// ReorganizeLibraryMetadata runs the non-destructive Stage 1 + Stage 2 folder & title heuristics
-// across all unlocked books, inferring multi-author series, fixing junk tags, cleaning narrator-as-author
+type pendingReorgEdit struct {
+	title       string
+	author      string
+	narrator    string
+	series      string
+	seriesIndex float64
+	clearSeries bool
+	changed     bool
+	seriesAdded bool
+	authorFixed bool
+}
+
+type reorgState struct {
+	edits map[string]*pendingReorgEdit
+}
+
+func (st *reorgState) get(b db.BookRow) *pendingReorgEdit {
+	if e, ok := st.edits[b.Slug]; ok {
+		return e
+	}
+	e := &pendingReorgEdit{
+		title:       b.Title,
+		author:      b.Author,
+		narrator:    b.Narrator,
+		series:      b.Series,
+		seriesIndex: b.SeriesIndex,
+	}
+	st.edits[b.Slug] = e
+	return e
+}
+
+func applyBookStage1Heuristics(b db.BookRow, u folderBookUnit, ed *pendingReorgEdit) {
+	// Recover blatantly junk/truncated album tags from the folder name or shared chapter titles.
+	if !db.HasLockedField(b.LockedFields, "title") && (IsJunkAudioTitle(ed.title) || strings.HasSuffix(strings.TrimSpace(ed.title), ":")) {
+		chTitle := inferTitleFromChapters(b.ChaptersMeta)
+		for _, cand := range []string{u.unitName, chTitle} {
+			if cand == "" || IsJunkAudioTitle(cand) {
+				continue
+			}
+			if cleanT, ser, idx, ok := ParseSeriesFromTitle(cand); ok && cleanT != "" {
+				ed.title = cleanT
+				ed.changed = true
+				if !db.HasLockedField(b.LockedFields, "series") && ser != "" {
+					ed.series = ser
+					if idx > 0 {
+						ed.seriesIndex = idx
+					}
+					ed.clearSeries = false
+					ed.seriesAdded = true
+				}
+				break
+			}
+			cleaned := cleanAudioTitle(cand)
+			if cleaned != "" && cleaned != ed.title && !strings.HasSuffix(cleaned, ":") {
+				ed.title = cleaned
+				ed.changed = true
+				break
+			}
+		}
+	}
+
+	// Clear bogus series names or unnumbered author-name-only series on unlocked books.
+	if !db.HasLockedField(b.LockedFields, "series") && ed.series != "" {
+		isAuthorOnlyUnnumbered := ed.seriesIndex <= 0 && ed.author != "" &&
+			textnorm.NormalizeAuthorKey(ed.series) != "" &&
+			textnorm.NormalizeAuthorKey(ed.series) == textnorm.NormalizeAuthorKey(ed.author)
+		if IsJunkSeriesName(ed.series) || isAuthorOnlyUnnumbered {
+			ed.series = ""
+			ed.seriesIndex = 0
+			ed.clearSeries = true
+			ed.changed = true
+		}
+	}
+
+	if !db.HasLockedField(b.LockedFields, "series") && ed.series == "" {
+		for _, cand := range []string{ed.title, u.fileStem, u.unitName} {
+			if cand == "" {
+				continue
+			}
+			cleanT, ser, idx, ok := ParseSeriesFromTitle(cand)
+			if !ok {
+				continue
+			}
+			ed.series = ser
+			ed.seriesIndex = idx
+			ed.clearSeries = false
+			ed.changed = true
+			ed.seriesAdded = true
+			if cand == ed.title && !db.HasLockedField(b.LockedFields, "title") && cleanT != "" && cleanT != ed.title {
+				ed.title = cleanT
+			}
+			break
+		}
+	}
+
+	if !db.HasLockedField(b.LockedFields, "author") && ed.author != "" {
+		cleanedAuth := CleanAuthorString(ed.author)
+		if cleanedAuth != ed.author {
+			ed.author = cleanedAuth
+			ed.changed = true
+			ed.authorFixed = true
+		}
+	}
+
+	if ed.series != "" {
+		if cleanT, seq, ok := stripKnownSeriesPrefixNumber(ed.title, ed.series); ok {
+			if !db.HasLockedField(b.LockedFields, "title") && cleanT != "" && cleanT != ed.title {
+				ed.title = cleanT
+				ed.changed = true
+			}
+			if !db.HasLockedField(b.LockedFields, "series") && ed.seriesIndex <= 0 && seq > 0 {
+				ed.seriesIndex = seq
+				ed.changed = true
+			}
+		}
+	}
+}
+
+func applyContainerRuleANarrators(sibs []folderBookUnit, st *reorgState) {
+	narrCounts := map[string]int{}
+	narrDisplay := map[string]string{}
+	for _, u := range sibs {
+		ed := st.get(u.book)
+		if nk := textnorm.NormalizeAuthorKey(ed.narrator); nk != "" {
+			narrCounts[nk]++
+			narrDisplay[nk] = textnorm.NormalizeAuthorDisplay(ed.narrator)
+		}
+	}
+	isKnownSibNarrator := func(name string) (string, bool) {
+		nk := textnorm.NormalizeAuthorKey(name)
+		if nk != "" && narrCounts[nk] >= 2 {
+			return narrDisplay[nk], true
+		}
+		return "", false
+	}
+	for _, u := range sibs {
+		b := u.book
+		ed := st.get(b)
+		if !db.HasLockedField(b.LockedFields, "author") && strings.Contains(ed.author, "/") {
+			parts := strings.SplitN(ed.author, "/", 2)
+			left, right := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			if left != "" && right != "" {
+				if disp, ok := isKnownSibNarrator(right); ok {
+					ed.author = left
+					if !db.HasLockedField(b.LockedFields, "narrator") && ed.narrator == "" {
+						ed.narrator = disp
+					}
+					ed.changed = true
+					ed.authorFixed = true
+				}
+			}
+		}
+		if m := reTitleByAuthor.FindStringSubmatch(ed.title); len(m) == 3 {
+			cleanT, realAuth := strings.TrimSpace(m[1]), strings.TrimSpace(m[2])
+			if disp, isNarr := isKnownSibNarrator(ed.author); isNarr || textnorm.IsGenericAuthor(ed.author) {
+				if !db.HasLockedField(b.LockedFields, "narrator") && isNarr && (ed.narrator == "" || strings.EqualFold(ed.narrator, "Black Library") || strings.EqualFold(ed.narrator, cleanT)) {
+					ed.narrator = disp
+				}
+				if !db.HasLockedField(b.LockedFields, "author") {
+					ed.author = realAuth
+					ed.authorFixed = true
+				}
+				if !db.HasLockedField(b.LockedFields, "title") && cleanT != "" {
+					ed.title = cleanT
+				}
+				ed.changed = true
+			}
+		}
+	}
+}
+
+func applyContainerRuleBBrokenTitles(sibs []folderBookUnit, cleanFolderName, normFolderKey string, st *reorgState) {
+	titleCounts := map[string]int{}
+	distinctUnits := map[string]bool{}
+	for _, u := range sibs {
+		ed := st.get(u.book)
+		titleCounts[textnorm.NormalizeSeriesKey(ed.title)]++
+		distinctUnits[strings.ToLower(u.unitName)] = true
+	}
+	if len(distinctUnits) < 3 {
+		return
+	}
+	for _, u := range sibs {
+		b := u.book
+		ed := st.get(b)
+		nt := textnorm.NormalizeSeriesKey(ed.title)
+		chBase := inferTitleFromChapters(b.ChaptersMeta)
+		isSeriesPlaceholder := strings.HasSuffix(strings.TrimSpace(ed.title), ":")
+		if !isSeriesPlaceholder && normFolderKey != "" && strings.HasPrefix(nt, normFolderKey+" ") {
+			extraWords := strings.Fields(strings.TrimSpace(strings.TrimPrefix(nt, normFolderKey+" ")))
+			if len(extraWords) >= 1 && len(extraWords) <= 2 {
+				for _, cand := range []string{u.unitName, chBase} {
+					if ct, _, _, ok := ParseSeriesFromTitle(cand); ok && ct != "" && !strings.Contains(nt, textnorm.NormalizeSeriesKey(ct)) {
+						isSeriesPlaceholder = true
+						break
+					}
+				}
+			}
+		}
+		isBrokenTitle := (nt != "" && titleCounts[nt] >= 3) || IsJunkAudioTitle(ed.title) || (nt != "" && nt == normFolderKey && len(sibs) >= 3) || isSeriesPlaceholder
+		if !isBrokenTitle {
+			continue
+		}
+		applied := false
+		for _, cand := range []string{u.unitName, chBase} {
+			if cand == "" {
+				continue
+			}
+			if cleanT, ser, idx, ok := ParseSeriesFromTitle(cand); ok {
+				if !db.HasLockedField(b.LockedFields, "title") && cleanT != "" {
+					ed.title = cleanT
+					ed.changed = true
+				}
+				if !db.HasLockedField(b.LockedFields, "series") && ser != "" {
+					ed.series = ser
+					ed.seriesIndex = idx
+					ed.clearSeries = false
+					ed.changed = true
+					ed.seriesAdded = true
+				}
+				applied = true
+				break
+			}
+		}
+		if applied {
+			continue
+		}
+		if num, rest, ok := ParseLeadingNumberedTitle(u.unitName); ok {
+			if !db.HasLockedField(b.LockedFields, "title") && rest != "" {
+				ed.title = rest
+				ed.changed = true
+			}
+			if !db.HasLockedField(b.LockedFields, "series") && cleanFolderName != "" && !IsJunkSeriesName(cleanFolderName) {
+				ed.series = cleanFolderName
+				ed.seriesIndex = num
+				ed.clearSeries = false
+				ed.changed = true
+				ed.seriesAdded = true
+			}
+		} else if !db.HasLockedField(b.LockedFields, "title") {
+			cand := u.unitName
+			if cand == "" || IsJunkAudioTitle(cand) {
+				cand = chBase
+			}
+			cleanedUnit := cleanAudioTitle(cand)
+			if cleanedUnit != "" && cleanedUnit != ed.title {
+				ed.title = cleanedUnit
+				ed.changed = true
+			}
+		}
+	}
+}
+
+func isAuthorContainerDirectory(sibs []folderBookUnit, cleanFolderName string, st *reorgState) bool {
+	folderAuthorKey := textnorm.NormalizeAuthorKey(cleanFolderName)
+	if folderAuthorKey == "" {
+		return false
+	}
+	folderMatchesAuthorCnt := 0
+	folderAuthoredCnt := 0
+	for _, u := range sibs {
+		ed := st.get(u.book)
+		if ed.author == "" || textnorm.IsGenericAuthor(ed.author) {
+			continue
+		}
+		folderAuthoredCnt++
+		if textnorm.NormalizeAuthorKey(ed.author) == folderAuthorKey {
+			folderMatchesAuthorCnt++
+		}
+	}
+	return folderMatchesAuthorCnt >= 2 && folderMatchesAuthorCnt*2 >= folderAuthoredCnt
+}
+
+func applyContainerRuleCNumberedSeries(sibs []folderBookUnit, cleanFolderName, normFolderKey string, isAuthorContainerDir bool, st *reorgState) bool {
+	numberedCount := 0
+	sibNum := make(map[string]float64, len(sibs))
+	existingSeriesCounts := map[string]int{}
+	existingSeriesDisplay := map[string]string{}
+	for _, u := range sibs {
+		ed := st.get(u.book)
+		if ed.series != "" {
+			sk := textnorm.NormalizeSeriesKey(ed.series)
+			existingSeriesCounts[sk]++
+			if existingSeriesDisplay[sk] == "" {
+				existingSeriesDisplay[sk] = ed.series
+			}
+		}
+		if _, _, n, ok := ParseSeriesFromTitle(u.unitName); ok && n > 0 {
+			numberedCount++
+			sibNum[u.book.Slug] = n
+		} else if n, _, ok := ParseLeadingNumberedTitle(u.unitName); ok {
+			numberedCount++
+			sibNum[u.book.Slug] = n
+		} else if n, _, ok := ParseLeadingNumberedTitle(ed.title); ok {
+			numberedCount++
+			sibNum[u.book.Slug] = n
+		}
+	}
+
+	isNumberedSeriesFolder := len(sibs) >= 3 && numberedCount >= 3 && numberedCount*2 >= len(sibs)
+	if !isNumberedSeriesFolder || cleanFolderName == "" || IsJunkSeriesName(cleanFolderName) {
+		return false
+	}
+
+	chosenSeries := cleanFolderName
+	bestCount := 0
+	for sk, cnt := range existingSeriesCounts {
+		if sk != "" && !IsJunkSeriesName(existingSeriesDisplay[sk]) && (strings.Contains(normFolderKey, sk) || strings.Contains(sk, normFolderKey)) {
+			if cnt > bestCount || (cnt == bestCount && len(existingSeriesDisplay[sk]) < len(chosenSeries)) {
+				bestCount = cnt
+				chosenSeries = existingSeriesDisplay[sk]
+			}
+		}
+	}
+	// Never promote an author's own folder into a Series unless children explicitly carried a distinct series tag.
+	if bestCount == 0 && isAuthorContainerDir {
+		return false
+	}
+
+	chosenNorm := textnorm.NormalizeSeriesKey(chosenSeries)
+	for _, u := range sibs {
+		b := u.book
+		ed := st.get(b)
+		if !db.HasLockedField(b.LockedFields, "series") {
+			curNorm := textnorm.NormalizeSeriesKey(ed.series)
+			if ed.series == "" || curNorm == normFolderKey || curNorm == chosenNorm {
+				if ed.series != chosenSeries {
+					ed.series = chosenSeries
+					ed.clearSeries = false
+					ed.changed = true
+					ed.seriesAdded = true
+				}
+				if ed.seriesIndex <= 0 && sibNum[b.Slug] > 0 {
+					ed.seriesIndex = sibNum[b.Slug]
+					ed.changed = true
+				}
+			}
+		}
+		if !db.HasLockedField(b.LockedFields, "title") {
+			if _, rest, ok := ParseLeadingNumberedTitle(ed.title); ok && rest != "" {
+				ed.title = rest
+				ed.changed = true
+			} else if cleanT, seq, ok := stripKnownSeriesPrefixNumber(ed.title, chosenSeries); ok {
+				ed.title = cleanT
+				ed.changed = true
+				if !db.HasLockedField(b.LockedFields, "series") && ed.seriesIndex <= 0 && seq > 0 {
+					ed.seriesIndex = seq
+				}
+			}
+		}
+		if !db.HasLockedField(b.LockedFields, "author") && ed.author != "" {
+			authNorm := textnorm.NormalizeSeriesKey(ed.author)
+			if authNorm == chosenNorm || authNorm == normFolderKey ||
+				(chosenNorm != "" && len(chosenNorm) >= 6 && strings.Contains(authNorm, chosenNorm)) {
+				ed.author = ""
+				ed.changed = true
+				ed.authorFixed = true
+			}
+		}
+	}
+
+	// Propagate unanimous/majority sibling author in a single-author series folder.
+	authCounts := map[string]int{}
+	authDisplay := map[string]string{}
+	authoredTotal := 0
+	for _, u := range sibs {
+		ed := st.get(u.book)
+		if ed.author == "" || textnorm.IsGenericAuthor(ed.author) {
+			continue
+		}
+		ak := textnorm.NormalizeAuthorKey(ed.author)
+		if ak == "" {
+			continue
+		}
+		authoredTotal++
+		authCounts[ak]++
+		if authDisplay[ak] == "" {
+			authDisplay[ak] = ed.author
+		}
+	}
+	bestAuthKey, bestAuthCount := "", 0
+	for ak, cnt := range authCounts {
+		if cnt > bestAuthCount {
+			bestAuthKey, bestAuthCount = ak, cnt
+		}
+	}
+	if bestAuthCount >= 3 && bestAuthCount*10 >= authoredTotal*7 {
+		dominantAuthor := authDisplay[bestAuthKey]
+		for _, u := range sibs {
+			b := u.book
+			ed := st.get(b)
+			if !db.HasLockedField(b.LockedFields, "author") && (ed.author == "" || textnorm.IsGenericAuthor(ed.author)) {
+				ed.author = dominantAuthor
+				ed.changed = true
+				ed.authorFixed = true
+			}
+		}
+	}
+	return true
+}
+
+func applyContainerRuleDSharedPrefix(sibs []folderBookUnit, cleanFolderName, normFolderKey string, isAuthorContainerDir bool, st *reorgState) bool {
+	if len(sibs) < 3 {
+		return false
+	}
+	prefixCounts := map[string]int{}
+	prefixDisplay := map[string]string{}
+	type prefSplit struct {
+		normPrefix string
+		rest       string
+	}
+	splits := make(map[string]prefSplit, len(sibs))
+	for _, u := range sibs {
+		ed := st.get(u.book)
+		cand := ed.title
+		if cand == "" {
+			cand = u.unitName
+		}
+		for _, sep := range []string{" - ", " — ", " – ", ": "} {
+			if idx := strings.Index(cand, sep); idx >= 3 {
+				pref := strings.TrimSpace(cand[:idx])
+				rest := strings.TrimSpace(cand[idx+len(sep):])
+				np := textnorm.NormalizeSeriesKey(pref)
+				if np != "" && len(rest) >= 2 && np != textnorm.NormalizeAuthorKey(ed.author) {
+					prefixCounts[np]++
+					if prefixDisplay[np] == "" {
+						prefixDisplay[np] = pref
+					}
+					splits[u.book.Slug] = prefSplit{normPrefix: np, rest: rest}
+				}
+				break
+			}
+		}
+	}
+	bestPref, bestCnt := "", 0
+	for np, cnt := range prefixCounts {
+		if cnt > bestCnt {
+			bestPref = np
+			bestCnt = cnt
+		}
+	}
+	if bestCnt < 3 || bestCnt*10 < len(sibs)*6 || IsJunkSeriesName(prefixDisplay[bestPref]) {
+		return false
+	}
+
+	chosenSeries := prefixDisplay[bestPref]
+	if cleanFolderName != "" && !IsJunkSeriesName(cleanFolderName) && !isAuthorContainerDir &&
+		(strings.Contains(normFolderKey, bestPref) || strings.HasPrefix(strings.ToLower(cleanFolderName), strings.ToLower(chosenSeries[:1]))) &&
+		!reCatalogDirKeywords.MatchString(cleanFolderName) {
+		if len(cleanFolderName) >= len(chosenSeries) && len(cleanFolderName) <= len(chosenSeries)+12 {
+			chosenSeries = cleanFolderName
+		}
+	}
+	seqCounter := 0
+	for _, u := range sibs {
+		b := u.book
+		ed := st.get(b)
+		sp, matched := splits[b.Slug]
+		if !matched || sp.normPrefix != bestPref {
+			continue
+		}
+		seqCounter++
+		if !db.HasLockedField(b.LockedFields, "series") && ed.series == "" {
+			ed.series = chosenSeries
+			ed.clearSeries = false
+			if ed.seriesIndex <= 0 {
+				ed.seriesIndex = float64(seqCounter)
+			}
+			ed.changed = true
+			ed.seriesAdded = true
+		}
+		if !db.HasLockedField(b.LockedFields, "title") && sp.rest != "" && sp.rest != ed.title && !reBareVolumeLabel.MatchString(sp.rest) {
+			ed.title = sp.rest
+			ed.changed = true
+		}
+	}
+	return true
+}
+
+// ReorganizeLibraryMetadata runs non-destructive folder and title heuristics across all
+// unlocked books, inferring multi-author series, fixing junk tags, cleaning narrator-as-author
 // swaps, and collapsing large publisher/course catalog folders into Collections.
-func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
+func ReorganizeLibraryMetadata(database *db.DB) (*ReorganizeSummary, error) {
 	summary := &ReorganizeSummary{}
-	if s.DB == nil {
+	if database == nil {
 		return summary, nil
 	}
-	books, err := s.DB.ListBooks()
+	books, err := database.ListBooks()
 	if err != nil {
 		return summary, err
 	}
-	roots, err := s.DB.ListLibraryRoots()
+	roots, err := database.ListLibraryRoots()
 	if err != nil {
 		return summary, err
 	}
@@ -488,145 +968,25 @@ func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
 	var allSources []db.BookSourceRow
 	for _, r := range roots {
 		rootsByID[r.ID] = r.Path
-		if srcs, sErr := s.DB.ListBookSourcesForRoot(r.ID); sErr == nil {
+		if srcs, sErr := database.ListBookSourcesForRoot(r.ID); sErr == nil {
 			allSources = append(allSources, srcs...)
 		}
 	}
 
 	units := computeBookFolderUnits(books, allSources, rootsByID)
-
-	type pendingEdit struct {
-		title       string
-		author      string
-		narrator    string
-		series      string
-		seriesIndex float64
-		clearSeries bool
-		changed     bool
-		seriesAdded bool
-		authorFixed bool
-	}
-	edits := make(map[string]*pendingEdit, len(books))
-	getEdit := func(b db.BookRow) *pendingEdit {
-		if e, ok := edits[b.Slug]; ok {
-			return e
-		}
-		e := &pendingEdit{
-			title:       b.Title,
-			author:      b.Author,
-			narrator:    b.Narrator,
-			series:      b.Series,
-			seriesIndex: b.SeriesIndex,
-		}
-		edits[b.Slug] = e
-		return e
-	}
-
+	st := &reorgState{edits: make(map[string]*pendingReorgEdit, len(books))}
 	unitBySlug := make(map[string]folderBookUnit, len(units))
 	for _, u := range units {
 		unitBySlug[u.book.Slug] = u
 	}
 
-	// Stage 1: Per-book title/filename series extraction & basic author hygiene (unlocked fields only).
 	for _, b := range books {
 		if b.Hidden || b.Missing {
 			continue
 		}
-		ed := getEdit(b)
-		u := unitBySlug[b.Slug]
-
-		// Recover blatantly junk/truncated album tags ("Unknown album (...)", "Disc_01", Audible Reels URLs,
-		// Mp3Wrap placeholders, or trailing-colon placeholders like "Magic Tree House Collection:")
-		// from the folder name or shared chapter titles.
-		if !db.HasLockedField(b.LockedFields, "title") && (IsJunkAudioTitle(ed.title) || strings.HasSuffix(strings.TrimSpace(ed.title), ":")) {
-			chTitle := inferTitleFromChapters(b.ChaptersMeta)
-			for _, cand := range []string{u.unitName, chTitle} {
-				if cand == "" || IsJunkAudioTitle(cand) {
-					continue
-				}
-				if cleanT, ser, idx, ok := ParseSeriesFromTitle(cand); ok && cleanT != "" {
-					ed.title = cleanT
-					ed.changed = true
-					if !db.HasLockedField(b.LockedFields, "series") && ser != "" {
-						ed.series = ser
-						if idx > 0 {
-							ed.seriesIndex = idx
-						}
-						ed.clearSeries = false
-						ed.seriesAdded = true
-					}
-					break
-				}
-				cleaned := cleanAudioTitle(cand)
-				if cleaned != "" && cleaned != ed.title && !strings.HasSuffix(cleaned, ":") {
-					ed.title = cleaned
-					ed.changed = true
-					break
-				}
-			}
-		}
-
-		// Clean up previously-scanned bogus series names ("Book", "Short Stories") or unnumbered
-		// author-name-only series (e.g. "Isaac Asimov" #0 from an author folder), leaving manual/locked edits untouched.
-		if !db.HasLockedField(b.LockedFields, "series") && ed.series != "" {
-			isAuthorOnlyUnnumbered := ed.seriesIndex <= 0 && ed.author != "" &&
-				db.NormalizeAuthorKey(ed.series) != "" &&
-				db.NormalizeAuthorKey(ed.series) == db.NormalizeAuthorKey(ed.author)
-			if IsJunkSeriesName(ed.series) || isAuthorOnlyUnnumbered {
-				ed.series = ""
-				ed.seriesIndex = 0
-				ed.clearSeries = true
-				ed.changed = true
-			}
-		}
-
-		if !db.HasLockedField(b.LockedFields, "series") && ed.series == "" {
-			for _, cand := range []string{ed.title, u.fileStem, u.unitName} {
-				if cand == "" {
-					continue
-				}
-				cleanT, ser, idx, ok := ParseSeriesFromTitle(cand)
-				if !ok {
-					continue
-				}
-				ed.series = ser
-				ed.seriesIndex = idx
-				ed.clearSeries = false
-				ed.changed = true
-				ed.seriesAdded = true
-				if cand == ed.title && !db.HasLockedField(b.LockedFields, "title") && cleanT != "" && cleanT != ed.title {
-					ed.title = cleanT
-				}
-				break
-			}
-		}
-
-		if !db.HasLockedField(b.LockedFields, "author") && ed.author != "" {
-			cleanedAuth := CleanAuthorString(ed.author)
-			if cleanedAuth != ed.author {
-				ed.author = cleanedAuth
-				ed.changed = true
-				ed.authorFixed = true
-			}
-		}
-
-		// Strip space-separated "<Series> <Num> <Title>" when series is already set
-		// (e.g. "Magic Tree House 25 Stage Fright on a Summer Night" -> "Stage Fright on a Summer Night", #25).
-		if ed.series != "" {
-			if cleanT, seq, ok := stripKnownSeriesPrefixNumber(ed.title, ed.series); ok {
-				if !db.HasLockedField(b.LockedFields, "title") && cleanT != "" && cleanT != ed.title {
-					ed.title = cleanT
-					ed.changed = true
-				}
-				if !db.HasLockedField(b.LockedFields, "series") && ed.seriesIndex <= 0 && seq > 0 {
-					ed.seriesIndex = seq
-					ed.changed = true
-				}
-			}
-		}
+		applyBookStage1Heuristics(b, unitBySlug[b.Slug], st.get(b))
 	}
 
-	// Stage 2: Sibling-folder context pass across external books sharing a container directory.
 	byContainer := map[string][]folderBookUnit{}
 	for _, u := range units {
 		if u.containerDir == "" || u.containerDir == "." || u.containerDir == u.rootPath {
@@ -642,393 +1002,38 @@ func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
 		sort.Slice(sibs, func(i, j int) bool { return NaturalLess(sibs[i].unitName, sibs[j].unitName) })
 		rawFolderName := filepath.Base(containerDir)
 		cleanFolderName := CleanSeriesFolderName(rawFolderName)
-		normFolderKey := db.NormalizeSeriesKey(cleanFolderName)
+		normFolderKey := textnorm.NormalizeSeriesKey(cleanFolderName)
 
-		// Rule A: Collect narrators known across siblings in this container (≥2 mentions) to fix Author/Narrator swaps.
-		narrCounts := map[string]int{}
-		narrDisplay := map[string]string{}
-		for _, u := range sibs {
-			ed := getEdit(u.book)
-			if nk := db.NormalizeAuthorKey(ed.narrator); nk != "" {
-				narrCounts[nk]++
-				narrDisplay[nk] = db.NormalizeAuthorDisplay(ed.narrator)
-			}
-		}
-		isKnownSibNarrator := func(name string) (string, bool) {
-			nk := db.NormalizeAuthorKey(name)
-			if nk != "" && narrCounts[nk] >= 2 {
-				return narrDisplay[nk], true
-			}
-			return "", false
-		}
-		for _, u := range sibs {
-			b := u.book
-			ed := getEdit(b)
-			// Split "Author/KnownNarrator" (e.g. "James Swallow/Jonathan Keeble")
-			if !db.HasLockedField(b.LockedFields, "author") && strings.Contains(ed.author, "/") {
-				parts := strings.SplitN(ed.author, "/", 2)
-				left, right := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-				if left != "" && right != "" {
-					if disp, ok := isKnownSibNarrator(right); ok {
-						ed.author = left
-						if !db.HasLockedField(b.LockedFields, "narrator") && ed.narrator == "" {
-							ed.narrator = disp
-						}
-						ed.changed = true
-						ed.authorFixed = true
-					}
-				}
-			}
-			// Recover "<Title> by <RealAuthor>" when author is a known sibling narrator or generic/publisher.
-			if m := reTitleByAuthor.FindStringSubmatch(ed.title); len(m) == 3 {
-				cleanT, realAuth := strings.TrimSpace(m[1]), strings.TrimSpace(m[2])
-				if disp, isNarr := isKnownSibNarrator(ed.author); isNarr || isGenericAuthor(ed.author) {
-					if !db.HasLockedField(b.LockedFields, "narrator") && isNarr && (ed.narrator == "" || strings.EqualFold(ed.narrator, "Black Library") || strings.EqualFold(ed.narrator, cleanT)) {
-						ed.narrator = disp
-					}
-					if !db.HasLockedField(b.LockedFields, "author") {
-						ed.author = realAuth
-						ed.authorFixed = true
-					}
-					if !db.HasLockedField(b.LockedFields, "title") && cleanT != "" {
-						ed.title = cleanT
-					}
-					ed.changed = true
-				}
-			}
-		}
+		applyContainerRuleANarrators(sibs, st)
+		applyContainerRuleBBrokenTitles(sibs, cleanFolderName, normFolderKey, st)
+		isAuthorDir := isAuthorContainerDirectory(sibs, cleanFolderName, st)
 
-		// Rule B: Broken/identical tag override (e.g. Magic Tree House where 20+ folders all had album="Magic Tree House" or "Disc_01").
-		titleCounts := map[string]int{}
-		distinctUnits := map[string]bool{}
-		for _, u := range sibs {
-			ed := getEdit(u.book)
-			titleCounts[db.NormalizeSeriesKey(ed.title)]++
-			distinctUnits[strings.ToLower(u.unitName)] = true
-		}
-		if len(distinctUnits) >= 3 {
-			for _, u := range sibs {
-				b := u.book
-				ed := getEdit(b)
-				nt := db.NormalizeSeriesKey(ed.title)
-				chBase := inferTitleFromChapters(b.ChaptersMeta)
-				isSeriesPlaceholder := strings.HasSuffix(strings.TrimSpace(ed.title), ":")
-				if !isSeriesPlaceholder && normFolderKey != "" && strings.HasPrefix(nt, normFolderKey+" ") {
-					extraWords := strings.Fields(strings.TrimSpace(strings.TrimPrefix(nt, normFolderKey+" ")))
-					if len(extraWords) >= 1 && len(extraWords) <= 2 {
-						for _, cand := range []string{u.unitName, chBase} {
-							if ct, _, _, ok := ParseSeriesFromTitle(cand); ok && ct != "" && !strings.Contains(nt, db.NormalizeSeriesKey(ct)) {
-								isSeriesPlaceholder = true
-								break
-							}
-						}
-					}
-				}
-				isBrokenTitle := (nt != "" && titleCounts[nt] >= 3) || IsJunkAudioTitle(ed.title) || (nt != "" && nt == normFolderKey && len(sibs) >= 3) || isSeriesPlaceholder
-				if !isBrokenTitle {
-					continue
-				}
-				applied := false
-				for _, cand := range []string{u.unitName, chBase} {
-					if cand == "" {
-						continue
-					}
-					if cleanT, ser, idx, ok := ParseSeriesFromTitle(cand); ok {
-						if !db.HasLockedField(b.LockedFields, "title") && cleanT != "" {
-							ed.title = cleanT
-							ed.changed = true
-						}
-						if !db.HasLockedField(b.LockedFields, "series") && ser != "" {
-							ed.series = ser
-							ed.seriesIndex = idx
-							ed.clearSeries = false
-							ed.changed = true
-							ed.seriesAdded = true
-						}
-						applied = true
-						break
-					}
-				}
-				if applied {
-					continue
-				}
-				if num, rest, ok := ParseLeadingNumberedTitle(u.unitName); ok {
-					if !db.HasLockedField(b.LockedFields, "title") && rest != "" {
-						ed.title = rest
-						ed.changed = true
-					}
-					if !db.HasLockedField(b.LockedFields, "series") && cleanFolderName != "" && !IsJunkSeriesName(cleanFolderName) {
-						ed.series = cleanFolderName
-						ed.seriesIndex = num
-						ed.clearSeries = false
-						ed.changed = true
-						ed.seriesAdded = true
-					}
-				} else if !db.HasLockedField(b.LockedFields, "title") {
-					cand := u.unitName
-					if cand == "" || IsJunkAudioTitle(cand) {
-						cand = chBase
-					}
-					cleanedUnit := cleanAudioTitle(cand)
-					if cleanedUnit != "" && cleanedUnit != ed.title {
-						ed.title = cleanedUnit
-						ed.changed = true
-					}
-				}
-			}
-		}
-
-		// Rule C: Numbered series folder detection (e.g. "Warhammer 40k The Horus Heresy - complete/01. Horus Rising" .. "54. The Buried Dagger").
-		numberedCount := 0
-		sibNum := make(map[string]float64, len(sibs))
-		sibRestTitle := make(map[string]string, len(sibs))
-		existingSeriesCounts := map[string]int{}
-		existingSeriesDisplay := map[string]string{}
-		for _, u := range sibs {
-			ed := getEdit(u.book)
-			if ed.series != "" {
-				sk := db.NormalizeSeriesKey(ed.series)
-				existingSeriesCounts[sk]++
-				if existingSeriesDisplay[sk] == "" {
-					existingSeriesDisplay[sk] = ed.series
-				}
-			}
-			if _, _, n, ok := ParseSeriesFromTitle(u.unitName); ok && n > 0 {
-				numberedCount++
-				sibNum[u.book.Slug] = n
-			} else if n, rest, ok := ParseLeadingNumberedTitle(u.unitName); ok {
-				numberedCount++
-				sibNum[u.book.Slug] = n
-				sibRestTitle[u.book.Slug] = rest
-			} else if n, rest, ok := ParseLeadingNumberedTitle(ed.title); ok {
-				numberedCount++
-				sibNum[u.book.Slug] = n
-				sibRestTitle[u.book.Slug] = rest
-			}
-		}
-
-		// Check if containerDir is actually an Author folder (e.g. "Isaac Asimov/" or "Terry Pratchett/")
-		// so numbered subfolders inside an author directory never turn the author's name into a Series!
-		folderAuthorKey := db.NormalizeAuthorKey(cleanFolderName)
-		folderMatchesAuthorCnt := 0
-		folderAuthoredCnt := 0
-		if folderAuthorKey != "" {
-			for _, u := range sibs {
-				ed := getEdit(u.book)
-				if ed.author == "" || isGenericAuthor(ed.author) {
-					continue
-				}
-				folderAuthoredCnt++
-				if db.NormalizeAuthorKey(ed.author) == folderAuthorKey {
-					folderMatchesAuthorCnt++
-				}
-			}
-		}
-		isAuthorContainerDir := folderAuthorKey != "" && folderMatchesAuthorCnt >= 2 && folderMatchesAuthorCnt*2 >= folderAuthoredCnt
-
-		isNumberedSeriesFolder := len(sibs) >= 3 && numberedCount >= 3 && numberedCount*2 >= len(sibs)
-		if isNumberedSeriesFolder && cleanFolderName != "" && !IsJunkSeriesName(cleanFolderName) {
-			// Prefer a cleaner canonical series name if children already carry one contained inside the folder name
-			// (e.g. "The Horus Heresy" inside "Warhammer 40k The Horus Heresy - complete", or "Magic Tree House" inside "Magic Tree House Books").
-			chosenSeries := cleanFolderName
-			bestCount := 0
-			for sk, cnt := range existingSeriesCounts {
-				if sk != "" && !IsJunkSeriesName(existingSeriesDisplay[sk]) && (strings.Contains(normFolderKey, sk) || strings.Contains(sk, normFolderKey)) {
-					if cnt > bestCount || (cnt == bestCount && len(existingSeriesDisplay[sk]) < len(chosenSeries)) {
-						bestCount = cnt
-						chosenSeries = existingSeriesDisplay[sk]
-					}
-				}
-			}
-			// Never promote an author's own folder (e.g. "Isaac Asimov/") into a Series unless children
-			// explicitly carried a distinct series tag.
-			if bestCount == 0 && isAuthorContainerDir {
-				goto skipRuleC
-			}
-			chosenNorm := db.NormalizeSeriesKey(chosenSeries)
-			for _, u := range sibs {
-				b := u.book
-				ed := getEdit(b)
-				if !db.HasLockedField(b.LockedFields, "series") {
-					curNorm := db.NormalizeSeriesKey(ed.series)
-					if ed.series == "" || curNorm == normFolderKey || curNorm == chosenNorm {
-						if ed.series != chosenSeries {
-							ed.series = chosenSeries
-							ed.clearSeries = false
-							ed.changed = true
-							ed.seriesAdded = true
-						}
-						if ed.seriesIndex <= 0 && sibNum[b.Slug] > 0 {
-							ed.seriesIndex = sibNum[b.Slug]
-							ed.changed = true
-						}
-					}
-				}
-				if !db.HasLockedField(b.LockedFields, "title") {
-					if _, rest, ok := ParseLeadingNumberedTitle(ed.title); ok && rest != "" {
-						ed.title = rest
-						ed.changed = true
-					} else if cleanT, seq, ok := stripKnownSeriesPrefixNumber(ed.title, chosenSeries); ok {
-						ed.title = cleanT
-						ed.changed = true
-						if !db.HasLockedField(b.LockedFields, "series") && ed.seriesIndex <= 0 && seq > 0 {
-							ed.seriesIndex = seq
-						}
-					}
-				}
-				// Clear polluted series-as-author (e.g. "Warhammer 40K: The Horus Heresy", "Horus Heresy", "Magic Tree House Books 9-16").
-				if !db.HasLockedField(b.LockedFields, "author") && ed.author != "" {
-					authNorm := db.NormalizeSeriesKey(ed.author)
-					if authNorm == chosenNorm || authNorm == normFolderKey ||
-						(chosenNorm != "" && len(chosenNorm) >= 6 && strings.Contains(authNorm, chosenNorm)) {
-						ed.author = ""
-						ed.changed = true
-						ed.authorFixed = true
-					}
-				}
-			}
-
-			// Propagate unanimous/majority sibling author in a single-author series folder
-			// (e.g. 24 Magic Tree House books by "Mary Pope Osborne" fill empty/junk authors on siblings).
-			authCounts := map[string]int{}
-			authDisplay := map[string]string{}
-			authoredTotal := 0
-			for _, u := range sibs {
-				ed := getEdit(u.book)
-				if ed.author == "" || isGenericAuthor(ed.author) {
-					continue
-				}
-				ak := db.NormalizeAuthorKey(ed.author)
-				if ak == "" {
-					continue
-				}
-				authoredTotal++
-				authCounts[ak]++
-				if authDisplay[ak] == "" {
-					authDisplay[ak] = ed.author
-				}
-			}
-			bestAuthKey, bestAuthCount := "", 0
-			for ak, cnt := range authCounts {
-				if cnt > bestAuthCount {
-					bestAuthKey, bestAuthCount = ak, cnt
-				}
-			}
-			if bestAuthCount >= 3 && bestAuthCount*10 >= authoredTotal*7 {
-				dominantAuthor := authDisplay[bestAuthKey]
-				for _, u := range sibs {
-					b := u.book
-					ed := getEdit(b)
-					if !db.HasLockedField(b.LockedFields, "author") && (ed.author == "" || isGenericAuthor(ed.author)) {
-						ed.author = dominantAuthor
-						ed.changed = true
-						ed.authorFixed = true
-					}
-				}
-			}
+		if applyContainerRuleCNumberedSeries(sibs, cleanFolderName, normFolderKey, isAuthorDir, st) {
 			continue
 		}
-	skipRuleC:
-
-		// Rule D: Shared-prefix flat folder (e.g. "A to Z Mysteries/A-Z Mysteries - The Absent Author.m4b").
-		if len(sibs) >= 3 {
-			prefixCounts := map[string]int{}
-			prefixDisplay := map[string]string{}
-			type prefSplit struct {
-				normPrefix string
-				rest       string
-			}
-			splits := make(map[string]prefSplit, len(sibs))
-			for _, u := range sibs {
-				ed := getEdit(u.book)
-				cand := ed.title
-				if cand == "" {
-					cand = u.unitName
-				}
-				for _, sep := range []string{" - ", " — ", " – ", ": "} {
-					if idx := strings.Index(cand, sep); idx >= 3 {
-						pref := strings.TrimSpace(cand[:idx])
-						rest := strings.TrimSpace(cand[idx+len(sep):])
-						np := db.NormalizeSeriesKey(pref)
-						if np != "" && len(rest) >= 2 && np != db.NormalizeAuthorKey(ed.author) {
-							prefixCounts[np]++
-							if prefixDisplay[np] == "" {
-								prefixDisplay[np] = pref
-							}
-							splits[u.book.Slug] = prefSplit{normPrefix: np, rest: rest}
-						}
-						break
-					}
-				}
-			}
-			bestPref, bestCnt := "", 0
-			for np, cnt := range prefixCounts {
-				if cnt > bestCnt {
-					bestPref = np
-					bestCnt = cnt
-				}
-			}
-			if bestCnt >= 3 && bestCnt*10 >= len(sibs)*6 && !IsJunkSeriesName(prefixDisplay[bestPref]) {
-				chosenSeries := prefixDisplay[bestPref]
-				// Prefer the full folder name when it cleanly expands the prefix (e.g. "A to Z Mysteries" over "A-Z Mysteries").
-				if cleanFolderName != "" && !IsJunkSeriesName(cleanFolderName) && !isAuthorContainerDir && (strings.Contains(normFolderKey, bestPref) || strings.HasPrefix(strings.ToLower(cleanFolderName), strings.ToLower(chosenSeries[:1]))) && !reCatalogDirKeywords.MatchString(cleanFolderName) {
-					if len(cleanFolderName) >= len(chosenSeries) && len(cleanFolderName) <= len(chosenSeries)+12 {
-						chosenSeries = cleanFolderName
-					}
-				}
-				seqCounter := 0
-				for _, u := range sibs {
-					b := u.book
-					ed := getEdit(b)
-					sp, matched := splits[b.Slug]
-					if !matched || sp.normPrefix != bestPref {
-						continue
-					}
-					seqCounter++
-					if !db.HasLockedField(b.LockedFields, "series") && ed.series == "" {
-						ed.series = chosenSeries
-						ed.clearSeries = false
-						if ed.seriesIndex <= 0 {
-							ed.seriesIndex = float64(seqCounter)
-						}
-						ed.changed = true
-						ed.seriesAdded = true
-					}
-					if !db.HasLockedField(b.LockedFields, "title") && sp.rest != "" && sp.rest != ed.title && !reBareVolumeLabel.MatchString(sp.rest) {
-						ed.title = sp.rest
-						ed.changed = true
-					}
-				}
-				continue
-			}
+		if applyContainerRuleDSharedPrefix(sibs, cleanFolderName, normFolderKey, isAuthorDir, st) {
+			continue
 		}
-
-		// Rule E: Large publisher/course catalog folder (e.g. "The Teaching Company~Archive~/" with 274 courses).
-		// Auto-create a collapsed catalog Collection so lecture catalogs don't drown the main shelf!
+		// Rule E: Collapse large publisher/course catalog folders into an auto Collection.
 		if len(sibs) >= 15 && cleanFolderName != "" && reCatalogDirKeywords.MatchString(rawFolderName) {
-			col, cErr := s.DB.EnsureAutoCollection(cleanFolderName, "catalog", true)
+			col, cErr := database.EnsureAutoCollection(cleanFolderName, "catalog", true)
 			if cErr == nil && col != nil {
 				slugs := make([]string, 0, len(sibs))
 				for _, u := range sibs {
 					slugs = append(slugs, u.book.Slug)
 				}
-				if aErr := s.DB.AddCollectionItems(col.ID, slugs, nil); aErr == nil {
+				if aErr := database.AddCollectionItems(col.ID, slugs, nil); aErr == nil {
 					summary.CollectionsCreated++
 				}
 			}
 		}
 	}
 
-	// Commit all unlocked heuristic edits directly to SQLite (without creating empty sidecar book.toml dirs!).
-	for slug, ed := range edits {
+	for slug, ed := range st.edits {
 		if !ed.changed {
 			continue
 		}
-		t := ed.title
-		a := ed.author
-		n := ed.narrator
-		ser := ed.series
-		si := ed.seriesIndex
+		t, a, n, ser, si := ed.title, ed.author, ed.narrator, ed.series, ed.seriesIndex
 		upd := db.BookMetadataUpdate{
 			Title:          &t,
 			Author:         &a,
@@ -1038,7 +1043,7 @@ func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
 			ClearSeries:    ed.clearSeries,
 			SkipFieldLocks: true,
 		}
-		if err := s.DB.UpdateBookMetadataInDB(slug, upd); err != nil {
+		if err := database.UpdateBookMetadataInDB(slug, upd); err != nil {
 			log.Printf("[reorganize] update %s: %v", slug, err)
 			continue
 		}
@@ -1050,7 +1055,14 @@ func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
 			summary.AuthorsCleaned++
 		}
 	}
+	return summary, nil
+}
 
+func (s *Service) ReorganizeLibraryMetadata() (*ReorganizeSummary, error) {
+	summary, err := ReorganizeLibraryMetadata(s.DB)
+	if err != nil {
+		return summary, err
+	}
 	if summary.BooksUpdated > 0 || summary.CollectionsCreated > 0 {
 		s.publishEvent("library_updated", map[string]string{"slug": "*"})
 	}
@@ -1064,8 +1076,8 @@ func CleanAuthorString(raw string) string {
 		return ""
 	}
 	s = reReleaseTag.ReplaceAllString(s, " ")
-	s = cleanWhitespace(s)
-	if isGenericAuthor(s) {
+	s = textnorm.CleanWhitespace(s)
+	if textnorm.IsGenericAuthor(s) {
 		return ""
 	}
 	// Strip trailing "Audiobooks" / "Books" ONLY when not part of a known collective like "Black Library".
@@ -1073,7 +1085,7 @@ func CleanAuthorString(raw string) string {
 	if strings.HasSuffix(low, " audiobooks") || strings.HasSuffix(low, " audiobook") {
 		s = strings.TrimSpace(reFolderNoiseSuffix.ReplaceAllString(s, ""))
 	}
-	if isGenericAuthor(s) {
+	if textnorm.IsGenericAuthor(s) {
 		return ""
 	}
 	return s
@@ -1081,27 +1093,27 @@ func CleanAuthorString(raw string) string {
 
 // DetectCleanupSuggestions inspects the live library for duplicate series/authors, narrator-as-author
 // mismatches, and large uncollapsed folders to surface as 1-click actions in the Admin UI.
-func (s *Service) DetectCleanupSuggestions() ([]CleanupSuggestion, error) {
-	if s.DB == nil {
+func DetectCleanupSuggestions(database *db.DB) ([]CleanupSuggestion, error) {
+	if database == nil {
 		return []CleanupSuggestion{}, nil
 	}
-	books, err := s.DB.ListBooks()
+	books, err := database.ListBooks()
 	if err != nil {
 		return nil, err
 	}
-	authors, err := s.DB.ListAuthors()
+	authors, err := database.ListAuthors()
 	if err != nil {
 		return nil, err
 	}
-	bookAuthors, err := s.DB.ListAllBookAuthors()
+	bookAuthors, err := database.ListAllBookAuthors()
 	if err != nil {
 		return nil, err
 	}
-	seriesList, err := s.DB.ListSeries()
+	seriesList, err := database.ListSeries()
 	if err != nil {
 		return nil, err
 	}
-	bookSeries, err := s.DB.ListAllBookSeriesLinks()
+	bookSeries, err := database.ListAllBookSeriesLinks()
 	if err != nil {
 		return nil, err
 	}
@@ -1124,23 +1136,23 @@ func (s *Service) DetectCleanupSuggestions() ([]CleanupSuggestion, error) {
 			continue
 		}
 		authKeys := map[string]bool{}
-		for _, pa := range db.ParseAuthorList(b.Author) {
-			if ak := db.NormalizeAuthorKey(pa.Name); ak != "" {
+		for _, pa := range textnorm.ParseAuthorList(b.Author) {
+			if ak := textnorm.NormalizeAuthorKey(pa.Name); ak != "" {
 				authKeys[ak] = true
 			}
 		}
-		if ak := db.NormalizeAuthorKey(b.Author); ak != "" {
+		if ak := textnorm.NormalizeAuthorKey(b.Author); ak != "" {
 			authKeys[ak] = true
 		}
 
 		narrKeys := map[string]bool{}
-		for _, pn := range db.ParseAuthorList(b.Narrator) {
-			if nk := db.NormalizeAuthorKey(pn.Name); nk != "" {
+		for _, pn := range textnorm.ParseAuthorList(b.Narrator) {
+			if nk := textnorm.NormalizeAuthorKey(pn.Name); nk != "" {
 				narrKeys[nk] = true
 			}
 		}
 		if len(narrKeys) == 0 {
-			if nk := db.NormalizeAuthorKey(b.Narrator); nk != "" {
+			if nk := textnorm.NormalizeAuthorKey(b.Narrator); nk != "" {
 				narrKeys[nk] = true
 			}
 		}
@@ -1204,7 +1216,7 @@ func (s *Service) DetectCleanupSuggestions() ([]CleanupSuggestion, error) {
 		}
 		cleaned := reParensSuffix.ReplaceAllString(ser.Name, "")
 		cleaned = reSeriesKindSuffix.ReplaceAllString(cleaned, "")
-		base := db.NormalizeSeriesKey(cleaned)
+		base := textnorm.NormalizeSeriesKey(cleaned)
 		if base != "" {
 			byBaseSeries[base] = append(byBaseSeries[base], ser)
 		}
@@ -1241,7 +1253,7 @@ func (s *Service) DetectCleanupSuggestions() ([]CleanupSuggestion, error) {
 		if authorBookCount[a.ID] == 0 {
 			continue
 		}
-		base := db.NormalizeAuthorKey(reFolderNoiseSuffix.ReplaceAllString(a.Name, ""))
+		base := textnorm.NormalizeAuthorKey(reFolderNoiseSuffix.ReplaceAllString(a.Name, ""))
 		if base != "" {
 			byBaseAuthor[base] = append(byBaseAuthor[base], a)
 		}

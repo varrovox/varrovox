@@ -16,19 +16,11 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
-var (
-	uploadSessionIDRe = regexp.MustCompile(`^sess-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	allowedAudioExts = map[string]bool{
-		".m4b": true, ".m4a": true, ".mp3": true, ".opus": true, ".flac": true,
-		".ogg": true, ".oga": true, ".wav": true, ".aac": true, ".wma": true,
-	}
-	allowedCoverExts = map[string]bool{
-		".jpg": true, ".jpeg": true, ".png": true, ".webp": true,
-	}
-)
+var uploadSessionIDRe = regexp.MustCompile(`^sess-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func (s *Server) uploadSessionDir(id string) (string, error) {
 	if !uploadSessionIDRe.MatchString(id) {
@@ -47,7 +39,7 @@ func sanitizeUploadFilename(raw string) (string, error) {
 		return "", fmt.Errorf("invalid filename %q", raw)
 	}
 	ext := strings.ToLower(filepath.Ext(base))
-	if !library.IsUploadEbookExt(base) && !allowedAudioExts[ext] && !allowedCoverExts[ext] {
+	if !fsutil.IsUploadEbookExt(base) && !fsutil.IsAudioExt(base) && !fsutil.IsCoverExt(base) {
 		return "", fmt.Errorf("unsupported file type %q", ext)
 	}
 	return base, nil
@@ -77,15 +69,14 @@ func scanUploadSession(dir string) (epubs []string, audios []string, err error) 
 			continue
 		}
 		full := filepath.Join(dir, e.Name())
-		ext := strings.ToLower(filepath.Ext(e.Name()))
-		if library.IsUploadEbookExt(e.Name()) {
+		if fsutil.IsUploadEbookExt(e.Name()) {
 			epubs = append(epubs, full)
-		} else if allowedAudioExts[ext] {
+		} else if fsutil.IsAudioExt(e.Name()) {
 			audios = append(audios, full)
 		}
 	}
 	sort.Slice(epubs, func(i, j int) bool {
-		ri, rj := library.EbookFormatRank(epubs[i]), library.EbookFormatRank(epubs[j])
+		ri, rj := fsutil.EbookFormatRank(epubs[i]), fsutil.EbookFormatRank(epubs[j])
 		if ri != rj {
 			return ri < rj
 		}
@@ -254,7 +245,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Slug != "" {
-		if err := library.ValidateSlug(req.Slug); err != nil {
+		if err := fsutil.ValidateSlug(req.Slug); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -275,7 +266,6 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 	}
 	srcTitle := inferSourceTitle(req.Title, req.SourceTitle, epubs, audios)
 
-	// Both EPUB + audio uploaded -> 1-step paired extract & forced alignment
 	if len(epubs) > 0 && len(audios) > 0 {
 		params := map[string]any{
 			"epub":        epubs[0],
@@ -288,7 +278,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		if srcTitle != "" {
 			params["source_title"] = srcTitle
 		}
-		job, err := s.Jobs.Enqueue(req.Slug, "align", params)
+		job, err := s.Jobs.Enqueue(req.Slug, model.JobKindAlign, params)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
@@ -297,7 +287,6 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only audio files -> standalone audio-only book import
 	if len(audios) > 0 {
 		params := map[string]any{
 			"audio":       []string{dir},
@@ -311,7 +300,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		if srcTitle != "" {
 			params["source_title"] = srcTitle
 		}
-		job, err := s.Jobs.Enqueue(req.Slug, "import_audio", params)
+		job, err := s.Jobs.Enqueue(req.Slug, model.JobKindImportAudio, params)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
@@ -320,7 +309,6 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only ebook uploaded through the unified chunked uploader -> normal extract
 	params := map[string]any{
 		"epub":        epubs[0],
 		"slug":        req.Slug,
@@ -330,7 +318,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 	if srcTitle != "" {
 		params["source_title"] = srcTitle
 	}
-	job, err := s.Jobs.Enqueue(req.Slug, "extract", params)
+	job, err := s.Jobs.Enqueue(req.Slug, model.JobKindExtract, params)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -345,12 +333,12 @@ func (s *Server) handleStartAlign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	var req alignRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -385,21 +373,13 @@ type bulkAlignError struct {
 	Error string `json:"error"`
 }
 
-func isBookReadyToSync(b db.BookRow) bool {
-	return b.HasEPUB && b.HasExternalAudio && !b.HasAlignment && !b.Missing && !b.Hidden
-}
-
-// handleBulkAlign enqueues background forced-alignment jobs for either an explicit list
-// of book slugs or all Ready-to-sync books (`all_ready: true`). Books that are already
-// synced (unless `force: true`), already have an active job, or are not eligible are
-// counted and skipped rather than aborting the batch.
 func (s *Server) handleBulkAlign(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	var req bulkAlignRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	if len(req.Slugs) == 0 && !req.AllReady {
@@ -415,7 +395,7 @@ func (s *Server) handleBulkAlign(w http.ResponseWriter, r *http.Request) {
 			if sl == "" {
 				continue
 			}
-			if err := library.ValidateSlug(sl); err != nil {
+			if err := fsutil.ValidateSlug(sl); err != nil {
 				writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid slug %q: %w", sl, err))
 				return
 			}
@@ -440,7 +420,7 @@ func (s *Server) handleBulkAlign(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, b := range allBooks {
-			if isBookReadyToSync(b) && !seen[b.Slug] {
+			if model.IsBookReadyToSync(b) && !seen[b.Slug] {
 				seen[b.Slug] = true
 				targets = append(targets, b.Slug)
 			}
@@ -504,6 +484,25 @@ func (s *Server) handleBulkAlign(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) resolveVerifiedExternalAudioTracks(slug string) ([]string, []string, int, error) {
+	extTracks, tErr := s.DB.ListBookAudioTracks(slug)
+	if tErr != nil || len(extTracks) == 0 {
+		return nil, nil, http.StatusNotFound, fmt.Errorf("no external audiobook tracks found for %q", slug)
+	}
+	validPaths := make([]string, 0, len(extTracks))
+	trackIDs := make([]string, 0, len(extTracks))
+	for _, tr := range extTracks {
+		if ok, _ := s.Lib.IsPathInsideEnabledRoot(tr.SourcePath); ok {
+			validPaths = append(validPaths, tr.SourcePath)
+			trackIDs = append(trackIDs, tr.TrackID)
+		}
+	}
+	if len(validPaths) != len(extTracks) {
+		return nil, nil, http.StatusConflict, fmt.Errorf("%d of %d external audiobook track(s) are currently unavailable (volume may be offline)", len(extTracks)-len(validPaths), len(extTracks))
+	}
+	return validPaths, trackIDs, http.StatusOK, nil
+}
+
 func (s *Server) enqueueAlignLocked(slug string, req alignRequest) (*db.JobRow, int, error) {
 	if kind := s.hasActiveWorkOnSlug(slug); kind != "" {
 		return nil, http.StatusConflict, fmt.Errorf("wait for active %s job on %s to finish first", kind, slug)
@@ -553,21 +552,12 @@ func (s *Server) enqueueAlignLocked(slug string, req alignRequest) (*db.JobRow, 
 		outAudioDir := filepath.Join(bookDir, "out", "audio")
 		if st, err := os.Stat(srcAudioDir); err == nil && st.IsDir() {
 			params["audio"] = []string{srcAudioDir}
-		} else if extTracks, tErr := s.DB.ListBookAudioTracks(slug); tErr == nil && len(extTracks) > 0 {
-			var validPaths []string
-			var trackIDs []string
-			for _, tr := range extTracks {
-				if ok, _ := s.Lib.IsPathInsideEnabledRoot(tr.SourcePath); ok {
-					validPaths = append(validPaths, tr.SourcePath)
-					trackIDs = append(trackIDs, tr.TrackID)
-				}
-			}
-			if len(validPaths) != len(extTracks) {
-				return nil, http.StatusConflict, fmt.Errorf("%d of %d external audiobook track(s) are currently unavailable (volume may be offline)", len(extTracks)-len(validPaths), len(extTracks))
-			}
+		} else if validPaths, trackIDs, status, tErr := s.resolveVerifiedExternalAudioTracks(slug); tErr == nil {
 			params["audio"] = validPaths
 			params["track_ids"] = trackIDs
 			params["zero_copy"] = true
+		} else if status == http.StatusConflict {
+			return nil, status, tErr
 		} else if row.AudioSource == "imported" && row.HasEPUB {
 			if entries, err := os.ReadDir(outAudioDir); err == nil && len(entries) > 0 {
 				// In-place re-align against existing imported chapter audio (staged safely by pair_and_align)
@@ -596,20 +586,9 @@ func (s *Server) enqueueAlignLocked(slug string, req alignRequest) (*db.JobRow, 
 	// If pairing an uploaded EPUB onto an external audio-only book (no books/<slug>/book.toml yet), supply its tracks + slug directly (zero-copy).
 	if !row.HasEPUB && row.Origin == "external" {
 		if _, hasAudio := params["audio"]; !hasAudio {
-			extTracks, tErr := s.DB.ListBookAudioTracks(slug)
-			if tErr != nil || len(extTracks) == 0 {
-				return nil, http.StatusNotFound, fmt.Errorf("no external audiobook tracks found for %q", slug)
-			}
-			var validPaths []string
-			var trackIDs []string
-			for _, tr := range extTracks {
-				if ok, _ := s.Lib.IsPathInsideEnabledRoot(tr.SourcePath); ok {
-					validPaths = append(validPaths, tr.SourcePath)
-					trackIDs = append(trackIDs, tr.TrackID)
-				}
-			}
-			if len(validPaths) != len(extTracks) {
-				return nil, http.StatusConflict, fmt.Errorf("%d of %d external audiobook track(s) are currently unavailable (volume may be offline)", len(extTracks)-len(validPaths), len(extTracks))
+			validPaths, trackIDs, status, tErr := s.resolveVerifiedExternalAudioTracks(slug)
+			if tErr != nil {
+				return nil, status, tErr
 			}
 			params["audio"] = validPaths
 			params["track_ids"] = trackIDs
@@ -621,7 +600,7 @@ func (s *Server) enqueueAlignLocked(slug string, req alignRequest) (*db.JobRow, 
 
 	if !row.HasEPUB {
 		if _, hasEPUBUpload := params["epub"]; !hasEPUBUpload {
-			return nil, http.StatusBadRequest, fmt.Errorf("this is an audio-only book; upload a matching ebook file (%s) to align it", library.SupportedUploadEbookHint)
+			return nil, http.StatusBadRequest, fmt.Errorf("this is an audio-only book; upload a matching ebook file (%s) to align it", fsutil.SupportedUploadEbookHint)
 		}
 	} else {
 		_, hasAudioUpload := params["audio"]
@@ -631,20 +610,20 @@ func (s *Server) enqueueAlignLocked(slug string, req alignRequest) (*db.JobRow, 
 		}
 	}
 
-	job, err := s.Jobs.Enqueue(slug, "align", params)
+	job, err := s.Jobs.Enqueue(slug, model.JobKindAlign, params)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
 	return job, http.StatusAccepted, nil
 }
 
-// handleRevertToTTS removes an imported audiobook from an EPUB-backed book and restores Kokoro TTS mode.
 func (s *Server) handleRevertToTTS(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
+	user, ok := s.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	slug := r.PathValue("slug")
-	if err := library.ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -664,6 +643,7 @@ func (s *Server) handleRevertToTTS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.prepareBookDetailForUser(user, detail)
 	s.Hub.Publish("library_updated", map[string]string{"slug": slug})
 	writeJSON(w, http.StatusOK, detail)
 }

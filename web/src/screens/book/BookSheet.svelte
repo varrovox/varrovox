@@ -1,14 +1,14 @@
 <script lang="ts">
-  import { fmtBytes, type BookDetail, type CollectionSummary, type VoiceOption } from '../../lib/api';
+  import type { BookDetail, CollectionSummary, VoiceOption } from '../../lib/api';
   import type { OfflineBookSummary } from '../../lib/offline.svelte';
   import { computeReaderDownloads, type BookFlags } from '../../lib/book';
+  import { displayBookTitle, fmtBytes } from '../../lib/format';
   import {
     computeManageAudioState,
     summarizeBookAudioRow,
     summarizeStudioRow,
   } from '../../lib/manageAudio';
   import { preferNativeShare, shareActionIcon } from '../../lib/share';
-  import { displayBookTitle } from '../../lib/shelf';
   import { Dialog, Icon, ListRow, ToggleRow } from '../../lib/ui';
 
   interface Props {

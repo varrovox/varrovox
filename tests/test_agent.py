@@ -103,7 +103,7 @@ class _FakePool:
         self.tts = _FakeTTS()
         self.synced = False
 
-    def get_tts(self, voice: str, lang: str, speed: float = 1.0, need_model: bool = False):
+    def acquire_tts(self, voice: str, lang: str, speed: float = 1.0, need_model: bool = False):
         self.tts.voice = voice
         return self.tts
 
@@ -294,6 +294,7 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
         hb_count = 0
         uploaded = False
         failed = False
+        cancel_sent = threading.Event()
 
         def fake_opener(req, _timeout):
             nonlocal hb_count, uploaded, failed
@@ -304,6 +305,8 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
                 hb_count += 1
                 # First heartbeat (chapter_start) succeeds; second heartbeat returns cancelled=true
                 cancelled = hb_count >= 2
+                if cancelled:
+                    cancel_sent.set()
                 return _FakeHTTPResponse(200, json.dumps({"ok": True, "cancelled": cancelled}).encode())
             if path.endswith("/result"):
                 uploaded = True
@@ -315,12 +318,22 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
 
         client = AgentClient("http://homeserver:8080", "tok", "mac", opener=fake_opener)
         encoded = False
+        render_completed = False
 
         def slow_render(book, ch, tts, lex, seg_index=None, on_chunk=None):
-            for i in range(1, 20):
+            nonlocal render_completed
+            if on_chunk:
+                on_chunk(1, 20)
+            self.assertTrue(cancel_sent.wait(timeout=5.0), "server never received second heartbeat")
+            # Poll on_chunk until the heartbeat thread flips cancel_event (sub-millisecond after cancel_sent)
+            deadline = time.monotonic() + 5.0
+            step = 2
+            while time.monotonic() < deadline:
                 if on_chunk:
-                    on_chunk(i, 20)
-                time.sleep(0.05)
+                    on_chunk(step, 20)
+                step = min(19, step + 1)
+                threading.Event().wait(0.005)
+            render_completed = True
             return np.zeros(100, dtype=np.float32), []
 
         def fake_encode(_audio, _m4a_path: Path) -> int:
@@ -346,10 +359,11 @@ class TestProcessLeaseEndToEnd(unittest.TestCase):
                 lease,
                 use_caffeinate=False,
                 render_fn=slow_render,
-                progress_interval=0.1,
-                keepalive_interval=0.1,
+                progress_interval=0.01,
+                keepalive_interval=0.01,
             )
         self.assertFalse(ok)
+        self.assertFalse(render_completed)
         self.assertFalse(encoded)
         self.assertFalse(uploaded)
         self.assertFalse(failed)
@@ -454,8 +468,8 @@ class TestHybridM4BPackaging(unittest.TestCase):
             self.skipTest("ffmpeg/ffprobe not available")
 
         from varrovox.book import Book
+        from varrovox.media import encode_chapter_m4a
         from varrovox.package import package
-        from varrovox.render import encode_chapter_m4a
 
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp) / "hybrid-book"
@@ -495,7 +509,7 @@ class TestHybridM4BPackaging(unittest.TestCase):
     def test_encode_pcm_to_m4a(self):
         import shutil
 
-        from varrovox.render import encode_pcm_to_m4a
+        from varrovox.media import encode_pcm_to_m4a
 
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not available")

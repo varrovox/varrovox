@@ -49,6 +49,8 @@ VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/varrovox-server"]
 
 # Intel Arc GPU (torch.xpu) all-in-one image on Ubuntu 24.04 + Intel Level Zero runtime
+# Pin libze-intel-gpu1 and intel-opencl-icd to 25.13: newer builds (>= 25.18) fail zeInit
+# on PCIe hosts with 256 MB Small BAR (no BIOS ReBAR), causing torch.xpu.is_available() to be False.
 FROM ubuntu:24.04 AS local-worker-xpu
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -62,14 +64,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       intel-opencl-icd=25.13.33276.22-1133~24.04 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
 RUN python3 -m venv /app/.venv \
     && /app/.venv/bin/pip install --no-cache-dir --upgrade pip \
     && /app/.venv/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/xpu \
     && /app/.venv/bin/python -c "import torch; print('torch==' + torch.__version__)" > /tmp/torch-xpu-constraint.txt \
-    && /app/.venv/bin/pip install --no-cache-dir -c /tmp/torch-xpu-constraint.txt --extra-index-url https://download.pytorch.org/whl/xpu "kokoro>=0.9" soundfile beautifulsoup4 lxml "pillow>=10.0" "mobi>=0.4" "python-docx>=1.1" "markdown-it-py>=3.0" "striprtf>=0.0.29" "pdfminer.six>=20240706" "pypdfium2>=4.30" \
-    && rm -f /tmp/torch-xpu-constraint.txt \
+    && /app/.venv/bin/python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
+    && /app/.venv/bin/pip install --no-cache-dir -c /tmp/torch-xpu-constraint.txt --extra-index-url https://download.pytorch.org/whl/xpu -r /tmp/requirements.txt \
+    && rm -f /tmp/torch-xpu-constraint.txt /tmp/requirements.txt \
     && /app/.venv/bin/python -m spacy download en_core_web_sm
-COPY pyproject.toml README.md LICENSE ./
 COPY varrovox/ ./varrovox/
 COPY lexicons/ ./lexicons/
 RUN /app/.venv/bin/pip install --no-cache-dir --no-deps .

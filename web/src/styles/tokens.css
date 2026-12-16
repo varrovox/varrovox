@@ -1,8 +1,5 @@
-/* =========================================================================
-   Quiet Shelf Design Tokens (DESIGN.md, approved 2026-12-12)
-   Light by default; dark through prefers-color-scheme.
-   All values across Quiet Shelf UI primitives and screens derive from here.
-   ========================================================================= */
+/* Quiet Shelf Design Tokens (DESIGN.md)
+   Light by default; dark through prefers-color-scheme. */
 :root {
   /* Palette: Light (default) */
   --color-bg: #f7f7f5;

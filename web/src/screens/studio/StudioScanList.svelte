@@ -8,7 +8,8 @@
     STUDIO_PAGE_SIZE,
     type UnknownFreqMode,
   } from '../../lib/studio';
-  import { Button, Field, IconButton, RadioList, ToggleRow, type RadioOption } from '../../lib/ui';
+  import { Button, RadioList, ToggleRow, type RadioOption } from '../../lib/ui';
+  import SearchInput from '../../components/SearchInput.svelte';
   import ScanRow from './ScanRow.svelte';
 
   export interface ScanListItem {
@@ -57,7 +58,7 @@
   }: Props = $props();
 
   let expanded = $state(false);
-  let searchWrapEl = $state<HTMLDivElement | null>(null);
+  let searchRef = $state<SearchInput | null>(null);
 
   $effect(() => {
     void query;
@@ -117,7 +118,7 @@
   async function clearQuery() {
     query = '';
     await tick();
-    searchWrapEl?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+    searchRef?.focus({ preventScroll: true });
   }
 
   async function resetFilters() {
@@ -125,7 +126,7 @@
     hideUrls = false;
     freqMode = 'all';
     await tick();
-    searchWrapEl?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+    searchRef?.focus({ preventScroll: true });
   }
 </script>
 
@@ -157,22 +158,13 @@
       />
     {/if}
 
-    <div class={['sl-search', { 'sl-search-clearable': Boolean(query) }]} bind:this={searchWrapEl}>
-      <Field
-        label={searchLabel}
-        hideLabel
-        type="search"
-        inputmode="search"
-        leadingIcon="search"
-        placeholder={searchPlaceholder}
-        bind:value={query}
-      />
-      {#if query}
-        <span class="sl-clear-btn">
-          <IconButton icon="x" label="Clear filter" variant="ghost" onclick={() => void clearQuery()} />
-        </span>
-      {/if}
-    </div>
+    <SearchInput
+      bind:this={searchRef}
+      label={searchLabel}
+      placeholder={searchPlaceholder}
+      clearLabel="Clear filter"
+      bind:value={query}
+    />
 
     <div class="sl-toggles">
       {#if kind === 'unknown' && urlCount > 0}
@@ -246,27 +238,6 @@
 
   .sl-controls-flush {
     padding-bottom: 0;
-  }
-
-  .sl-search {
-    position: relative;
-  }
-
-  .sl-search-clearable :global(.vv-control) {
-    padding-right: var(--space-10);
-  }
-
-  .sl-search :global(.vv-control::-webkit-search-cancel-button),
-  .sl-search :global(.vv-control::-webkit-search-decoration) {
-    -webkit-appearance: none;
-    appearance: none;
-  }
-
-  .sl-clear-btn {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: inline-flex;
   }
 
   .sl-hint {

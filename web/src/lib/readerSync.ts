@@ -9,66 +9,6 @@ const SEEK_PREROLL_MS = 180;
 const IMPORTED_SEEK_PREROLL_MS = 65;
 export const HIGHLIGHT_LEAD_MS = 60;
 
-export type ShelfTab = 'library' | 'series' | 'authors' | 'collections';
-
-export type AppRoute =
-  | { name: 'shelf'; tab: ShelfTab }
-  | { name: 'series'; slug: string; manage?: boolean }
-  | { name: 'collection'; slug: string; manage?: boolean }
-  | { name: 'author'; slug: string; manage?: boolean }
-  | { name: 'book'; slug: string; manage?: boolean }
-  | { name: 'studio'; slug: string }
-  | { name: 'read'; slug: string; file: string; mode?: 'player' };
-
-export function parseRouteHash(hash: string): AppRoute {
-  const raw = (hash || '').replace(/^#/, '') || '/';
-  const qIdx = raw.indexOf('?');
-  const pathOnly = (qIdx >= 0 ? raw.slice(0, qIdx) : raw) || '/';
-  const parts = pathOnly
-    .split('/')
-    .filter(Boolean)
-    .map((p) => {
-      try {
-        return decodeURIComponent(p);
-      } catch {
-        return p;
-      }
-    });
-  if (parts[0] === 'books' && parts[1]) {
-    if (parts[2] === 'manage') return { name: 'book', slug: parts[1], manage: true };
-    if (parts[2] === 'studio') return { name: 'studio', slug: parts[1] };
-    if (parts[2] === 'player') {
-      return { name: 'read', slug: parts[1], file: parts[3] || '', mode: 'player' };
-    }
-    if (parts[2] === 'read' || parts[2] === 'listen') {
-      return { name: 'read', slug: parts[1], file: parts[3] || '' };
-    }
-    return { name: 'book', slug: parts[1] };
-  }
-  if (parts[0] === 'series') {
-    if (parts[1]) {
-      if (parts[2] === 'manage') return { name: 'series', slug: parts[1], manage: true };
-      return { name: 'series', slug: parts[1] };
-    }
-    return { name: 'shelf', tab: 'series' };
-  }
-  if (parts[0] === 'collections') {
-    if (parts[1]) {
-      if (parts[2] === 'manage') return { name: 'collection', slug: parts[1], manage: true };
-      return { name: 'collection', slug: parts[1] };
-    }
-    return { name: 'shelf', tab: 'collections' };
-  }
-  if (parts[0] === 'authors') {
-    if (parts[1]) {
-      if (parts[2] === 'manage') return { name: 'author', slug: parts[1], manage: true };
-      return { name: 'author', slug: parts[1] };
-    }
-    return { name: 'shelf', tab: 'authors' };
-  }
-  return { name: 'shelf', tab: 'library' };
-}
-
 export function seekStartMSForSeg(chapter: AlignmentChapter, seg: AlignmentSegment, isImported = false): number {
   const raw = seg.start_ms;
   if (raw <= 0) return 0;

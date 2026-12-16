@@ -1,31 +1,40 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import {
-    api,
-    bookCoverUrl,
-    fmtBytes,
-    fmtClock,
-    fmtDuration,
-    isNetworkError,
-    type AlignmentChapter,
-    type AlignmentFile,
-    type AlignmentTrack,
-    type BookDetail,
-    type JobRow,
-    type ProgressRow,
+  import type {
+    AlignmentChapter,
+    AlignmentFile,
+    AlignmentTrack,
+    BookDetail,
+    ProgressRow,
   } from '../../lib/api';
   import {
-    buildAudioStreamUrl,
     chapterMsToClipPos,
     chapterUsesClipOffsets,
     getChapterClips,
-    needsCompatAAC,
   } from '../../lib/audioClips';
-  import { pushBackLayer } from '../../lib/backStack';
+  import {
+    loadBookOfflineFirst,
+    removeBookOfflineWithFeedback,
+    saveBookOfflineWithFeedback,
+  } from '../../lib/bookLoader';
+  import { covers } from '../../lib/covers.svelte';
+  import { hasOpenDialog } from '../../lib/focus';
+  import { fmtBytes, fmtClock, fmtDuration, splitDisplayTitle } from '../../lib/format';
   import { offline } from '../../lib/offline.svelte';
+  import {
+    createAudioTrackCache,
+    createMediaSessionController,
+    createPlayBusyTracker,
+    getProtectedTracks,
+    isInteractivePlaybackTarget,
+    preloadNextChapterTracks,
+    saveAudioProgress,
+    stripOneShotChapterFromUrl,
+    syncExternalProgressState,
+  } from '../../lib/playback.svelte';
+  import { handleNavLink } from '../../lib/router';
   import { getRouteSignals } from '../../lib/routeSignals';
   import {
-    PLAY_BUSY_DELAY_MS,
     PROGRESS_SAVE_INTERVAL_MS,
     SKIP_BACK_SECONDS,
     SKIP_FORWARD_SECONDS,
@@ -44,21 +53,18 @@
     resolveTrackPosition,
     saveSharedPlaybackSpeed,
   } from '../../lib/player';
-  import { splitDisplayTitle } from '../../lib/shelf';
   import { createSleepTimer } from '../../lib/sleepTimer.svelte';
   import { Button, ConfirmDialog, Cover, Dialog, Icon, Skeleton, StatusLine } from '../../lib/ui';
-  import PlaybackScrubber from './PlaybackScrubber.svelte';
-  import PlayerChaptersList from './PlayerChaptersList.svelte';
-  import SleepSheet from './SleepSheet.svelte';
-  import SpeedSheet from './SpeedSheet.svelte';
-  import TransportControls from './TransportControls.svelte';
+  import PlaybackScrubber from '../../components/playback/PlaybackScrubber.svelte';
+  import PlayerChaptersList from '../../components/playback/PlayerChaptersList.svelte';
+  import SleepSheet from '../../components/playback/SleepSheet.svelte';
+  import SpeedSheet from '../../components/playback/SpeedSheet.svelte';
+  import TransportControls from '../../components/playback/TransportControls.svelte';
 
   interface Props {
     slug: string;
     initialChapterFile?: string;
     explicitPlayerMode?: boolean;
-    isAdmin?: boolean;
-    currentUserId?: string;
     onBack: () => void;
     onSwitchToReader?: () => void;
     onNotify: (msg: string, isErr?: boolean) => void;
@@ -74,15 +80,11 @@
     slug,
     initialChapterFile = '',
     explicitPlayerMode = false,
-    isAdmin: _isAdmin = false,
-    currentUserId: _currentUserId = 'default',
     onBack,
     onSwitchToReader,
     onNotify,
     onChromeChange,
   }: Props = $props();
-
-  const MEDIA_POS_SYNC_INTERVAL_MS = 5000;
 
   let detail = $state<BookDetail | null>(null);
   let alignment = $state<AlignmentFile | null>(null);
@@ -93,7 +95,6 @@
   let activeFile = $state('');
   let activeClipIdx = $state(0);
   let playing = $state(false);
-  let playBusy = $state(false);
   let isFinished = $state(false);
   let currentSec = $state(0);
   let durationSec = $state(0);
@@ -106,8 +107,6 @@
   let removeOfflineConfirmOpen = $state(false);
   let switchingMode = $state(false);
 
-  let coverFailed = $state(false);
-  let coverBlobUrl = $state<string | null>(null);
   let localAudioFiles = $state<Set<string>>(new Set());
   let hasOfflineRecord = $state(false);
   let playingFromOffline = $state(false);
@@ -159,19 +158,49 @@
   let offlineStoppedChapterFile = '';
   let pausedAtEndChapterFile = '';
   let hasInteracted = false;
-  let busyArmedTrackSec = -1;
   let playRequestToken = 0;
   let ignoringSwapPause = false;
   let mutedForPendingSeek = false;
   let unmuteCleanup: (() => void) | null = null;
-  let lastMediaPosSyncAt = 0;
   let audioRev = Date.now();
   let lastSavedMS = 0;
   let lastProgressUpdatedAt = '';
   let rafId = 0;
-  let busyTimer: ReturnType<typeof setTimeout> | null = null;
-  let resolvedBlobs = new Map<string, string>();
   let loadSeq = 0;
+
+  const playBusyTracker = createPlayBusyTracker({
+    getAudioEl: () => audioEl,
+    shouldShowBusy: () => desiredPlaying,
+  });
+
+  const trackCache = createAudioTrackCache({
+    getSlug: () => mountedSlug,
+    getAudioRev: () => audioRev,
+    getTrackMeta: (trackFile) => trackMetaByFile.get(trackFile),
+    getProtectedFiles: () =>
+      getProtectedTracks(
+        [activeChapter, activeIdx >= 0 ? chapters[activeIdx + 1] : null],
+        [loadedTrackFile]
+      ),
+    getCurrentLoadedSrc: () => audioEl?.src || '',
+    onLocalFileDiscovered: (trackFile) => {
+      if (!localAudioFiles.has(trackFile)) {
+        const next = new Set(localAudioFiles);
+        next.add(trackFile);
+        localAudioFiles = next;
+      }
+    },
+  });
+
+  const mediaSession = createMediaSessionController({
+    onPlay: () => playAudio(),
+    onPause: () => pauseAudio(),
+    onSeekBackward: (sec) => skipSeconds(-sec),
+    onSeekForward: (sec) => skipSeconds(sec),
+    onPrevTrack: () => stepChapter(-1),
+    onNextTrack: () => stepChapter(1),
+    onSeekTo: (sec) => seekToSec(sec, true),
+  });
 
   const sleep = createSleepTimer({
     isPlaying: () => playing,
@@ -206,12 +235,7 @@
         )
       : { main: '', sub: '' }
   );
-  let coverSrc = $derived(
-    coverBlobUrl ||
-      (!offline.isOffline && detail?.summary.cover_path && !coverFailed
-        ? bookCoverUrl(mountedSlug, detail.summary.updated_at, detail.summary.cover_path)
-        : null)
-  );
+  let coverSrc = $derived(detail ? covers.forBook(detail.summary) : null);
   let bookProgress = $derived(
     computeBookPlaybackProgress(chapters, activeIdx, currentSec, playbackRate)
   );
@@ -259,37 +283,10 @@
     });
   });
 
-  // Back-button dismissal for phone Chapters sheet (SpeedSheet & SleepSheet manage their own).
-  $effect(() => {
-    if (!chaptersOpen) return;
-    return pushBackLayer(() => (chaptersOpen = false));
-  });
-
   export function openChapters() {
     if (chapters.length === 0) return;
     chaptersOpen = true;
     chaptersScrollTrigger++;
-  }
-
-  function armPlayBusy() {
-    if (destroyed) return;
-    if (busyArmedTrackSec < 0 && audioEl && Number.isFinite(audioEl.currentTime)) {
-      busyArmedTrackSec = audioEl.currentTime;
-    }
-    if (playBusy || busyTimer !== null) return;
-    busyTimer = setTimeout(() => {
-      busyTimer = null;
-      if (!destroyed && desiredPlaying) playBusy = true;
-    }, PLAY_BUSY_DELAY_MS);
-  }
-
-  function clearPlayBusy() {
-    if (busyTimer !== null) {
-      clearTimeout(busyTimer);
-      busyTimer = null;
-    }
-    busyArmedTrackSec = -1;
-    playBusy = false;
   }
 
   function cancelActiveScrub() {
@@ -345,13 +342,6 @@
     };
   }
 
-  function setMediaPlaybackState(state: MediaSessionPlaybackState) {
-    if (!('mediaSession' in navigator)) return;
-    try {
-      navigator.mediaSession.playbackState = state;
-    } catch {}
-  }
-
   /**
    * Single reconciliation point keeping `<audio>`, `playing`, the Play/Pause button,
    * the rAF clock loop, and `mediaSession.playbackState` in agreement with `desiredPlaying`.
@@ -359,7 +349,7 @@
   function reconcilePlaybackState(opts: { enforceElement?: boolean } = {}) {
     if (destroyed) {
       cancelAnimationFrame(rafId);
-      clearPlayBusy();
+      playBusyTracker.clear();
       return;
     }
     const el = audioEl;
@@ -375,20 +365,20 @@
 
     const elPlaying = Boolean(el && !el.paused && !el.ended);
     const nextPlaying = isTransitioning
-      ? desiredPlaying && (elPlaying || !playBusy)
+      ? desiredPlaying && (elPlaying || !playBusyTracker.busy)
       : desiredPlaying && elPlaying;
 
     playing = nextPlaying;
     if (nextPlaying) {
       if (el && sleep.mode !== 'timed') el.volume = 1;
-      setMediaPlaybackState('playing');
+      mediaSession.setPlaybackState('playing');
       startRafSmoothClock();
     } else {
       cancelAnimationFrame(rafId);
       if (!desiredPlaying) {
-        clearPlayBusy();
+        playBusyTracker.clear();
       }
-      setMediaPlaybackState('paused');
+      mediaSession.setPlaybackState('paused');
     }
   }
 
@@ -442,83 +432,35 @@
     return Math.max(0, Math.round(activeChapter?.duration_ms || 0));
   }
 
-  async function resolveTrackUrl(
-    trackFile: string
-  ): Promise<{ url: string; isOffline: boolean } | null> {
-    if (!trackFile) return null;
-    const cached = resolvedBlobs.get(trackFile);
-    if (cached) return { url: cached, isOffline: true };
-    const blob = await offline.getAudioBlob(mountedSlug, trackFile);
-    if (destroyed) return null;
-    if (blob) {
-      const url = URL.createObjectURL(blob);
-      resolvedBlobs.set(trackFile, url);
-      return { url, isOffline: true };
-    }
-    if (offline.isOffline) return null;
-    const compat = needsCompatAAC(trackFile, trackMetaByFile.get(trackFile));
-    return {
-      url: buildAudioStreamUrl(mountedSlug, trackFile, audioRev, compat),
-      isOffline: false,
-    };
-  }
-
   function saveProgress(chFile: string, posMS: number, finished = false) {
     if (!chFile) return;
     const clamped = Math.max(0, Math.round(posMS));
     lastSavedMS = clamped;
-    offline
-      .saveProgress(mountedSlug, {
-        chapter_file: chFile,
-        sentence_id: '',
-        position_ms: clamped,
-        finished,
-      })
-      .then((saved) => {
+    void saveAudioProgress(
+      mountedSlug,
+      { chapterFile: chFile, positionMs: clamped, finished },
+      (saved) => {
         if (saved?.updated_at) lastProgressUpdatedAt = saved.updated_at;
-      })
-      .catch(() => {});
+      }
+    );
   }
 
   function syncMediaSessionMetadata() {
-    if (!('mediaSession' in navigator) || !detail) return;
-    const artwork: MediaImage[] = [];
-    if (coverBlobUrl) {
-      artwork.push({ src: coverBlobUrl, sizes: '512x512', type: 'image/jpeg' });
-    } else if (detail.summary.cover_path && !offline.isOffline) {
-      artwork.push({
-        src: bookCoverUrl(mountedSlug, detail.summary.updated_at, detail.summary.cover_path),
-        sizes: '512x512',
-        type: 'image/jpeg',
-      });
-    }
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: activeChapter?.title || titleParts.main || detail.summary.title,
-        artist: detail.summary.narrator
-          ? `${detail.summary.author || ''} · ${detail.summary.narrator}`.replace(/^ · /, '')
-          : detail.summary.author || 'Audiobook',
-        album: titleParts.main || detail.summary.title,
-        artwork,
-      });
-    } catch {}
+    if (!detail) return;
+    mediaSession.updateMetadata({
+      book: detail.summary,
+      title: activeChapter?.title || titleParts.main || detail.summary.title,
+      artist: detail.summary.narrator
+        ? `${detail.summary.author || ''} · ${detail.summary.narrator}`.replace(/^ · /, '')
+        : detail.summary.author || 'Audiobook',
+      album: titleParts.main || detail.summary.title,
+    });
   }
 
   function syncMediaSessionPosition(posSecOverride?: number, force = false) {
-    if (!('mediaSession' in navigator) || !audioEl) return;
-    const now = Date.now();
-    if (!force && now - lastMediaPosSyncAt < MEDIA_POS_SYNC_INTERVAL_MS) return;
+    if (!audioEl) return;
     const dur = activeChapterDurationMs() / 1000;
-    if (dur <= 0) return;
-    lastMediaPosSyncAt = now;
-    const pos = posSecOverride ?? currentSec;
-    try {
-      navigator.mediaSession.setPositionState({
-        duration: dur,
-        playbackRate: audioEl.playbackRate || playbackRate,
-        position: Math.min(dur, Math.max(0, pos || 0)),
-      });
-    } catch {}
+    mediaSession.syncPosition(dur, posSecOverride ?? currentSec, audioEl.playbackRate || playbackRate, force);
   }
 
   function startPlaybackRequest() {
@@ -526,10 +468,10 @@
     hasInteracted = true;
     audioEl.playbackRate = playbackRate;
     const token = ++playRequestToken;
-    armPlayBusy();
+    playBusyTracker.arm();
     audioEl.play().catch((err: any) => {
       if (destroyed || token !== playRequestToken) return;
-      clearPlayBusy();
+      playBusyTracker.clear();
       clearPendingSeekMute();
       if (err?.name === 'AbortError') return;
       desiredPlaying = false;
@@ -582,7 +524,7 @@
     }
     syncMediaSessionMetadata();
 
-    const resolved = await resolveTrackUrl(pos.clip.track_file);
+    const resolved = await trackCache.resolveTrack(pos.clip.track_file);
     if (destroyed || seq !== loadSeq || !audioEl) return false;
     if (!resolved) {
       cancelActiveScrub();
@@ -663,9 +605,12 @@
       releasePendingSeekMuteAfterSeek();
 
       audioReady = true;
-      if (playBusy || busyTimer !== null) {
-        busyArmedTrackSec = audioEl.currentTime;
-      }
+      playBusyTracker.rearmAnchor();
+      preloadNextChapterTracks(
+        trackCache,
+        [activeChapter, activeIdx >= 0 ? chapters[activeIdx + 1] : null],
+        localAudioFiles
+      );
       const liveMs = getChapterMsFromAudio(
         ch,
         loadedTrackFile,
@@ -841,13 +786,8 @@
     if (offlineStoppedChapterFile && offlineStoppedChapterFile === activeChapter.file) return;
 
     const rawSec = audioEl.currentTime;
-    if (
-      (playBusy || busyTimer !== null) &&
-      !audioEl.paused &&
-      busyArmedTrackSec >= 0 &&
-      Math.abs(rawSec - busyArmedTrackSec) > 0.05
-    ) {
-      clearPlayBusy();
+    if (!audioEl.paused) {
+      playBusyTracker.checkProgress(rawSec);
     }
 
     const trackMs = rawSec * 1000;
@@ -1044,7 +984,7 @@
       }
       case 'record_intent_during_transition':
         desiredPlaying = true;
-        armPlayBusy();
+        playBusyTracker.arm();
         reconcilePlaybackState();
         return;
       case 'reload_active':
@@ -1118,9 +1058,7 @@
           Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : pos.trackMs / 1000;
         audioEl.currentTime = Math.min(pos.trackMs / 1000, maxTrackSec);
       } catch {}
-      if (playBusy || busyTimer !== null) {
-        busyArmedTrackSec = audioEl.currentTime;
-      }
+      playBusyTracker.rearmAnchor();
     } else {
       pendingSeekSec = clamped;
     }
@@ -1199,34 +1137,23 @@
   }
 
   export async function syncExternalProgress(incoming?: ProgressRow | null) {
-    if (!detail || destroyed || desiredPlaying || playing || isScrubbing || isTransitioning) return;
-    if (audioEl && !audioEl.paused) return;
-    let prog = incoming;
-    if (prog === undefined) {
-      if (offline.isOffline) return;
-      try {
-        prog = (await api.getProgress(mountedSlug)).progress;
-      } catch {
-        return;
-      }
-    }
-    // Re-check after awaiting the fetch so play/scrub/chapter-change started mid-flight wins.
-    if (
-      destroyed ||
-      !detail ||
-      desiredPlaying ||
-      playing ||
-      isScrubbing ||
-      isTransitioning ||
-      (audioEl && !audioEl.paused)
-    ) {
-      return;
-    }
-    if (!prog?.updated_at || !prog.chapter_file) return;
-    if (lastProgressUpdatedAt && Date.parse(prog.updated_at) <= Date.parse(lastProgressUpdatedAt)) {
-      return;
-    }
-    const target = chapters.find((c) => c.file === prog!.chapter_file);
+    const prog = await syncExternalProgressState({
+      slug: mountedSlug,
+      incoming,
+      lastUpdatedAt: lastProgressUpdatedAt,
+      isBlocked: () =>
+        Boolean(
+          !detail ||
+            destroyed ||
+            desiredPlaying ||
+            playing ||
+            isScrubbing ||
+            isTransitioning ||
+            (audioEl && !audioEl.paused)
+        ),
+    });
+    if (!prog?.chapter_file) return;
+    const target = chapters.find((c) => c.file === prog.chapter_file);
     if (!target) return;
     const syncedUpdatedAt = prog.updated_at;
     const syncedFinished = Boolean(prog.finished_at);
@@ -1243,55 +1170,27 @@
     });
   }
 
-  export function handleJobUpdate(_job: JobRow) {}
-  export async function handleChapterRendered(_chapterIndex: number) {}
-
   async function initPlayer() {
     loading = true;
     loadError = '';
     try {
-      await offline.init();
-      if (destroyed) return;
-      const localRec = await offline.getBookRecord(mountedSlug);
-      if (destroyed) return;
-      hasOfflineRecord = Boolean(localRec);
-      localAudioFiles = new Set(Object.keys(localRec?.audio_files || {}));
+      const loaded = await loadBookOfflineFirst(mountedSlug, {
+        includeAlignment: true,
+        syncCache: true,
+        isCancelled: () => destroyed,
+      });
+      if (loaded.cancelled || destroyed) return;
+      hasOfflineRecord = Boolean(loaded.localRec);
+      localAudioFiles = loaded.localAudioFiles;
+      detail = loaded.detail;
+      alignment = loaded.alignment;
 
-      if (!offline.isOffline) {
-        try {
-          await offline.flushSyncQueue({ slug: mountedSlug }).catch(() => {});
-          if (destroyed) return;
-          const d = await api.getBook(mountedSlug);
-          const al = await api.getAlignment(mountedSlug);
-          if (destroyed) return;
-          offline.setServerReachable(true);
-          detail = d;
-          alignment = al;
-          if (localRec) {
-            await offline.syncCachedBookMetadata(mountedSlug, d, al, localRec.annotations || []);
-          }
-        } catch (e) {
-          if (destroyed) return;
-          if (!isNetworkError(e)) throw e;
-          offline.setServerReachable(false);
-        }
-      }
-
-      if (!detail && localRec) {
-        detail = localRec.detail;
-        alignment = localRec.alignment;
-      }
       if (!detail || !alignment || alignment.chapters.length === 0) {
         loadError = offline.isOffline
           ? 'You are offline and this audiobook has not been saved on this device yet.'
           : 'No playable audio chapters found for this book.';
         loading = false;
         return;
-      }
-
-      const cblob = await offline.getCoverBlob(mountedSlug);
-      if (!destroyed && cblob) {
-        coverBlobUrl = URL.createObjectURL(cblob);
       }
 
       const prog = detail.progress;
@@ -1309,26 +1208,12 @@
       }
 
       loading = false;
-      // Wait a microtask so `<audio bind:this={audioEl}>` mounts
-      await Promise.resolve();
+      // Wait for `<audio bind:this={audioEl}>` to mount
+      await tick();
       if (!destroyed && initial) {
         const ok = await loadChapter(initial.chapter, initial.startMs, false, false);
-        // One-shot explicit chapter URL: strip the chapter file so reloads or iOS PWA
-        // evictions resume from saved progress instead of jumping back to 0:00.
-        if (
-          ok &&
-          hadExplicitChapter &&
-          !destroyed &&
-          typeof window !== 'undefined' &&
-          window.history?.replaceState
-        ) {
-          try {
-            window.history.replaceState(
-              window.history.state,
-              '',
-              `#/books/${encodeURIComponent(mountedSlug)}/${explicitPlayerMode ? 'player' : 'listen'}`
-            );
-          } catch {}
+        if (ok && hadExplicitChapter && !destroyed) {
+          stripOneShotChapterFromUrl(mountedSlug, explicitPlayerMode ? 'player' : 'listen');
         }
       }
     } catch (e: any) {
@@ -1338,21 +1223,11 @@
     }
   }
 
-  function isInteractiveFocusTarget(target: EventTarget | null): boolean {
-    const el = target instanceof Element ? target : null;
-    if (!el) return false;
-    return Boolean(
-      el.closest(
-        'button, a, input, select, textarea, summary, dialog, [role="button"], [role="slider"], [role="switch"], [contenteditable="true"]'
-      )
-    );
-  }
-
   function handleKeydown(e: KeyboardEvent) {
     if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
     if (chaptersOpen || speedOpen || sleepOpen) return;
-    if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return;
-    if (isInteractiveFocusTarget(e.target) || isInteractiveFocusTarget(document.activeElement)) {
+    if (hasOpenDialog()) return;
+    if (isInteractivePlaybackTarget(e.target) || isInteractivePlaybackTarget(document.activeElement)) {
       return;
     }
     if (e.code === 'Space') {
@@ -1374,15 +1249,11 @@
       desiredPlaying = false;
       reconcilePlaybackState({ enforceElement: true });
       if (activeChapter) {
-        const liveMs = readCurrentPositionMs();
-        await offline
-          .saveProgress(mountedSlug, {
-            chapter_file: activeChapter.file,
-            sentence_id: '',
-            position_ms: liveMs,
-            finished: isFinished,
-          })
-          .catch(() => {});
+        await saveAudioProgress(mountedSlug, {
+          chapterFile: activeChapter.file,
+          positionMs: readCurrentPositionMs(),
+          finished: isFinished,
+        });
       }
       onSwitchToReader();
     } finally {
@@ -1395,128 +1266,74 @@
       onNotify('Reconnect to save this book offline.', true);
       return;
     }
-    try {
-      const rec = await offline.saveBookOffline(mountedSlug, {
-        forceRefresh: Boolean(offlineNeedsUpdate),
-      });
-      if (destroyed) return;
-      if (rec) {
-        hasOfflineRecord = true;
-        localAudioFiles = new Set(Object.keys(rec.audio_files || {}));
-        onNotify(`Saved offline (${fmtBytes(rec.total_bytes)})`);
-      } else {
-        onNotify('Offline download cancelled');
-      }
-    } catch (e: unknown) {
-      if (!destroyed) {
-        onNotify(e instanceof Error && e.message ? e.message : 'Offline save failed', true);
-      }
-    }
+    const res = await saveBookOfflineWithFeedback(mountedSlug, {
+      forceRefresh: Boolean(offlineNeedsUpdate),
+      notify: (msg, isErr) => onNotify(msg, isErr),
+      isCancelled: () => destroyed,
+    });
+    if (destroyed || !res.record) return;
+    hasOfflineRecord = true;
+    localAudioFiles = res.localAudioFiles ?? new Set();
   }
 
   async function performRemoveOffline() {
-    try {
-      await offline.removeBookOffline(mountedSlug);
-      if (destroyed) return;
-      hasOfflineRecord = false;
-      localAudioFiles = new Set();
-      playingFromOffline = false;
-      onNotify('Removed offline copy from this device');
-    } catch (e: unknown) {
-      if (!destroyed) {
-        onNotify(e instanceof Error && e.message ? e.message : 'Could not remove offline copy', true);
+    const removed = await removeBookOfflineWithFeedback(mountedSlug, {
+      notify: (msg, isErr) => onNotify(msg, isErr),
+      isCancelled: () => destroyed,
+    });
+    if (!removed || destroyed) return;
+    const hadBlobSrc = playingFromOffline || Boolean(audioEl?.src?.startsWith('blob:'));
+    hasOfflineRecord = false;
+    localAudioFiles = new Set();
+    trackCache.revokeAll();
+    playingFromOffline = false;
+    if (hadBlobSrc) {
+      desiredPlaying = false;
+      isTransitioning = false;
+      pendingSeekSec = null;
+      clearPendingSeekMute();
+      hasLoadedSrc = false;
+      audioReady = false;
+      loadedTrackFile = '';
+      reconcilePlaybackState({ enforceElement: true });
+      if (audioEl) {
+        audioEl.pause();
+        audioEl.removeAttribute('src');
+        audioEl.load();
       }
     }
   }
 
-  function handleBackLink(e: MouseEvent) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    onBack();
-  }
-
   function handleCoverError() {
-    if (coverBlobUrl) {
-      URL.revokeObjectURL(coverBlobUrl);
-      coverBlobUrl = null;
-      if (offline.isOffline) coverFailed = true;
-    } else {
-      coverFailed = true;
-    }
+    covers.markFailed(mountedSlug);
   }
-
-  const MEDIA_ACTIONS: readonly MediaSessionAction[] = [
-    'play',
-    'pause',
-    'seekbackward',
-    'seekforward',
-    'previoustrack',
-    'nexttrack',
-    'seekto',
-  ];
 
   onMount(() => {
     void initPlayer();
     window.addEventListener('keydown', handleKeydown);
-    if ('mediaSession' in navigator) {
-      try {
-        navigator.mediaSession.setActionHandler('play', () => playAudio());
-        navigator.mediaSession.setActionHandler('pause', () => pauseAudio());
-        navigator.mediaSession.setActionHandler('seekbackward', (details) => {
-          skipSeconds(-(details?.seekOffset || SKIP_BACK_SECONDS));
-        });
-        navigator.mediaSession.setActionHandler('seekforward', (details) => {
-          skipSeconds(details?.seekOffset || SKIP_FORWARD_SECONDS);
-        });
-        navigator.mediaSession.setActionHandler('previoustrack', () => stepChapter(-1));
-        navigator.mediaSession.setActionHandler('nexttrack', () => stepChapter(1));
-        navigator.mediaSession.setActionHandler('seekto', (details) => {
-          if (typeof details?.seekTime === 'number') {
-            seekToSec(details.seekTime, true);
-          }
-        });
-      } catch {}
-    }
+    mediaSession.register();
   });
 
   onDestroy(() => {
     destroyed = true;
     cancelAnimationFrame(rafId);
-    clearPlayBusy();
     clearPendingSeekMute();
     sleep.destroy();
     window.removeEventListener('keydown', handleKeydown);
     onChromeChange?.({ title: '', chapterCount: 0, chaptersOpen: false, ready: false });
-
-    if ('mediaSession' in navigator) {
-      for (const action of MEDIA_ACTIONS) {
-        try {
-          navigator.mediaSession.setActionHandler(action, null);
-        } catch {}
-      }
-      try {
-        navigator.mediaSession.playbackState = 'none';
-      } catch {}
-    }
 
     if (!isFinished && !audioEl?.ended && canTrustAudioElement() && activeChapter) {
       const liveMs = readCurrentPositionMs();
       const movedWhileUsing =
         playing || (audioEl && !audioEl.paused) || (hasInteracted && Math.abs(liveMs - lastSavedMS) >= 500);
       if (movedWhileUsing && liveMs > 0) {
-        offline
-          .saveProgress(mountedSlug, {
-            chapter_file: activeChapter.file,
-            sentence_id: '',
-            position_ms: liveMs,
-            finished: false,
-          })
-          .catch(() => {});
+        void saveAudioProgress(mountedSlug, {
+          chapterFile: activeChapter.file,
+          positionMs: liveMs,
+          finished: false,
+        });
       }
     }
-    if (coverBlobUrl) URL.revokeObjectURL(coverBlobUrl);
-    for (const url of resolvedBlobs.values()) URL.revokeObjectURL(url);
-    resolvedBlobs.clear();
   });
 </script>
 
@@ -1583,7 +1400,7 @@
         <a
           href={`#/books/${encodeURIComponent(mountedSlug)}`}
           class="player-back-desktop"
-          onclick={handleBackLink}
+          onclick={(e) => handleNavLink(e, onBack)}
         >
           <Icon name="arrow-left" size="md" />
           <span class="player-back-title">{titleParts.main}</span>
@@ -1657,7 +1474,7 @@
 
         <TransportControls
           {playing}
-          busy={playBusy}
+          busy={playBusyTracker.busy}
           backSeconds={SKIP_BACK_SECONDS}
           forwardSeconds={SKIP_FORWARD_SECONDS}
           canPrevChapter={activeIdx > 0}
@@ -1782,7 +1599,6 @@
     bind:open={sleepOpen}
     mode={sleep.mode}
     remainingSec={sleep.remainingSec}
-    showExtend={true}
     onOff={() => sleep.clear(true)}
     onMinutes={(mins) => sleep.setMinutes(mins)}
     onEndOfChapter={() => sleep.setEndOfChapter()}
@@ -1820,14 +1636,14 @@
   }}
   onplaying={() => {
     ignoringSwapPause = false;
-    clearPlayBusy();
+    playBusyTracker.clear();
     reconcilePlaybackState();
   }}
   oncanplay={() => {
-    if (desiredPlaying && audioEl && !audioEl.paused) clearPlayBusy();
+    if (desiredPlaying && audioEl && !audioEl.paused) playBusyTracker.clear();
   }}
   onwaiting={() => {
-    if (desiredPlaying || (audioEl && !audioEl.paused)) armPlayBusy();
+    if (desiredPlaying || (audioEl && !audioEl.paused)) playBusyTracker.arm();
   }}
   onpause={() => {
     if (destroyed) return;

@@ -1,25 +1,8 @@
-<script module lang="ts">
-  // @ts-expect-error -- foliate-js/overlayer.js has no bundled TypeScript declarations
-  import { Overlayer } from 'foliate-js/overlayer.js';
-
-  let activeSearchOutlineColor = '#16171a';
-  const baseOutline = Overlayer?.outline;
-  if (typeof baseOutline === 'function' && !(baseOutline as { __vvWrapped?: boolean }).__vvWrapped) {
-    const wrapped = (rects: DOMRect[], options: Record<string, unknown> = {}) =>
-      baseOutline(rects, { color: activeSearchOutlineColor, width: 2, ...options });
-    (wrapped as { __vvWrapped?: boolean }).__vvWrapped = true;
-    Overlayer.outline = wrapped;
-  }
-</script>
-
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import 'foliate-js/view.js';
   import {
     api,
-    fmtBytes,
-    fmtClock,
-    isImportedBook,
     isNetworkError,
     type AlignmentChapter,
     type AlignmentFile,
@@ -32,16 +15,34 @@
     type ProgressRow,
   } from '../lib/api';
   import {
-    buildAudioStreamUrl,
     chapterMsToClipPos,
     chapterUsesClipOffsets,
     getChapterClips,
-    needsCompatAAC,
     trackPosToChapterMs,
   } from '../lib/audioClips';
-  import { offline } from '../lib/offline.svelte';
-  import { pushBackLayer } from '../lib/backStack';
   import {
+    loadBookOfflineFirst,
+    removeBookOfflineWithFeedback,
+    saveBookOfflineWithFeedback,
+  } from '../lib/bookLoader';
+  import { covers } from '../lib/covers.svelte';
+  import { hasOpenDialog } from '../lib/focus';
+  import { displayBookTitle, fmtClock, isImportedBook } from '../lib/format';
+  import { offline } from '../lib/offline.svelte';
+  import {
+    createAudioTrackCache,
+    createMediaSessionController,
+    createPlayBusyTracker,
+    getProtectedTracks,
+    isTextOrRangeTarget,
+    preloadNextChapterTracks,
+    saveAudioProgress,
+    stripOneShotChapterFromUrl,
+    syncExternalProgressState,
+    type ResolvedTrackAudio,
+  } from '../lib/playback.svelte';
+  import {
+    PROGRESS_SAVE_INTERVAL_MS,
     SKIP_BACK_SECONDS,
     SKIP_FORWARD_SECONDS,
     formatSpeed,
@@ -57,16 +58,12 @@
   import {
     LEGACY_READER_PREFS_KEY,
     READER_PREFS_KEY,
-    READER_THEME_OPTIONS,
     buildReaderContentCSS,
     defaultReaderPrefs,
     normalizeReaderPrefs,
     readContentPaletteFromStyle,
     themeScopeClass,
-    type ReaderFlow,
-    type ReaderFontChoice,
     type ReaderPrefs,
-    type ReaderTheme,
   } from '../lib/readerTheme';
   import { openRemoteEPUB, type EPUBManifest } from '../lib/remoteEpub';
   import {
@@ -75,16 +72,28 @@
     shareActionIcon,
     shareLink,
   } from '../lib/share';
-  import { displayBookTitle } from '../lib/shelf';
   import { createSleepTimer } from '../lib/sleepTimer.svelte';
-  import { Button, ConfirmDialog, Dialog, Field, Icon, IconButton, ListRow, RadioList, StatusLine, ToggleRow, type RadioOption } from '../lib/ui';
-  import ChapterRow from '../screens/book/ChapterRow.svelte';
-  import PlaybackScrubber from '../screens/player/PlaybackScrubber.svelte';
-  import SleepSheet from '../screens/player/SleepSheet.svelte';
-  import SpeedSheet from '../screens/player/SpeedSheet.svelte';
-  import TransportControls from '../screens/player/TransportControls.svelte';
-  import QuickFixDialog from '../screens/player/QuickFixDialog.svelte';
+  import { Button, ConfirmDialog, Dialog, Icon, IconButton, StatusLine } from '../lib/ui';
+  import PlaybackScrubber from './playback/PlaybackScrubber.svelte';
+  import PlayerChaptersList, { type PlayerChapterItem } from './playback/PlayerChaptersList.svelte';
+  import SleepSheet from './playback/SleepSheet.svelte';
+  import SpeedSheet from './playback/SpeedSheet.svelte';
+  import TransportControls from './playback/TransportControls.svelte';
+  import QuickFixDialog from './pronunciation/QuickFixDialog.svelte';
   import AnnotationsDrawer from './AnnotationsDrawer.svelte';
+  import {
+    createGoToQueue,
+    extractFirstVisibleSpan,
+    isRendererDocMidParse,
+    measureSelectedSentence,
+    pruneDetachedDocs,
+    registerSearchOutlineColorProvider,
+    scrollElementIntoFoliateViewport,
+  } from './reader/foliateController';
+  import ReaderMoreSheet from './reader/ReaderMoreSheet.svelte';
+  import ReaderNoteDialog from './reader/ReaderNoteDialog.svelte';
+  import ReaderSearchDialog from './reader/ReaderSearchDialog.svelte';
+  import ReaderSettingsSheet from './reader/ReaderSettingsSheet.svelte';
 
   let {
     slug,
@@ -104,8 +113,19 @@
     onNotify: (msg: string, isErr?: boolean) => void;
   } = $props();
 
-  type Theme = ReaderTheme;
-  type FontChoice = ReaderFontChoice;
+  // The book this instance was mounted for. App.svelte remounts the reader per book, and
+  // while the old instance tears down its `slug` prop already names the next book (a playing
+  // <audio> fires `pause` as it leaves the DOM), so writes must not read the live prop.
+  const mountedSlug = untrack(() => slug);
+
+  function parseSegId(segId: string): { spine: number; seq: number } | null {
+    const m = /^p(\d+)-s(\d+)/.exec(segId);
+    return m ? { spine: parseInt(m[1], 10), seq: parseInt(m[2], 10) } : null;
+  }
+
+  function parseSpineFromSegId(segId: string): number {
+    return parseSegId(segId)?.spine ?? -1;
+  }
 
   function loadPrefs(): ReaderPrefs {
     let base = defaultReaderPrefs();
@@ -128,11 +148,8 @@
   let loadingLabel = $state('Opening segmented EPUB…');
   let loadError = $state('');
   let offlineError = $state('');
-  let offlineSectionEl = $state<HTMLElement | null>(null);
-  let wasOfflineDownloading = false;
   let prepareWaiter: { jobId: string; resolve: () => void; reject: (err: Error) => void } | null = null;
 
-  // Foliate DOM & navigation state
   let viewEl = $state<any>(null);
   let loadedDocs = new Map<number, Document>();
   let visibleSpineIndex = $state<number>(-1);
@@ -150,7 +167,6 @@
   let stageEl = $state<HTMLDivElement | null>(null);
   let transportEl = $state<HTMLElement | null>(null);
 
-  // Audio playback state
   let audioEl = $state<HTMLAudioElement | null>(null);
   let audioChapterFile = $state<string>('');
   let audioRev = $state<number>(Date.now());
@@ -187,7 +203,6 @@
   let lastProgressUpdatedAt = '';
   let inFlightProgressSaves = 0;
 
-  // Sleep timer controller (shared with audio-only player)
   const sleepTimer = createSleepTimer({
     isPlaying: () => playing,
     onVolume: (v) => {
@@ -199,70 +214,22 @@
     onNotify: (msg) => onNotify(msg),
   });
 
-  // Playback busy indicator (arms after 400ms on waiting/play request; never on stalled)
-  let playBusy = $state(false);
-  let playBusyTimer: ReturnType<typeof setTimeout> | null = null;
-  let playBusyArmedAtTime: number | null = null;
+  const playBusyTracker = createPlayBusyTracker({
+    getAudioEl: () => audioEl,
+    shouldShowBusy: () =>
+      Boolean(playing || isClipTransitioning || (audioEl && audioEl.readyState < 3 && !audioEl.paused)),
+  });
 
-  function armPlayBusy() {
-    if (playBusyTimer) clearTimeout(playBusyTimer);
-    playBusyArmedAtTime = audioEl && Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : null;
-    playBusyTimer = setTimeout(() => {
-      playBusyTimer = null;
-      if (!destroyed && (playing || isClipTransitioning || (audioEl && audioEl.readyState < 3 && !audioEl.paused))) {
-        playBusy = true;
-      }
-    }, 400);
-  }
-
-  function clearPlayBusy() {
-    if (playBusyTimer) {
-      clearTimeout(playBusyTimer);
-      playBusyTimer = null;
-    }
-    playBusy = false;
-    playBusyArmedAtTime = null;
-  }
-
-  // In-book full-text search state (uses foliate-js built-in search)
-  interface SearchHit {
-    cfi: string;
-    label: string;
-    before: string;
-    match: string;
-    after: string;
-  }
   let searchOpen = $state(false);
-  let searchQuery = $state('');
-  let lastSearchedQuery = $state('');
-  let searchError = $state('');
-  let searching = $state(false);
-  let searchHits = $state<SearchHit[]>([]);
-  let searchSeq = 0;
-  let searchFormEl = $state<HTMLFormElement | null>(null);
-  let keepSearchHighlightsOnClose = false;
+  let searchOutlineColor = '#16171a';
+  const unregisterSearchOutlineColor = registerSearchOutlineColorProvider(() => searchOutlineColor);
   let lastAppliedReaderCSS = '';
   let pendingStyleApply = false;
-  type GoToTask = {
-    spineIndex: number;
-    segId?: string;
-    fromAudioFollow: boolean;
-    resolvers: Array<() => void>;
-  };
-  let goToInFlight: { spineIndex: number; segId?: string } | null = null;
-  let goToActiveResolvers: Array<() => void> = [];
-  let pendingGoTo: GoToTask | null = null;
   let rendererLoadWaiters: Array<() => void> = [];
 
-  // Offline media state (Blob URLs for local IndexedDB audio & cover)
-  const MAX_CACHED_AUDIO_BLOBS = 3;
   let localAudioFiles = $state<Set<string>>(new Set());
   let playingFromOffline = $state(false);
   let usingOfflineEpub = $state(false);
-  let resolvedBlobUrls = new Map<string, string>();
-  let pendingAudioBlobs = new Map<string, Promise<{ url: string; offline: boolean; trackFile: string } | null>>();
-  let coverBlobUrl: string | null = null;
-  let blobEpoch = 0;
   let destroyed = false;
   let epubAbort: AbortController | null = null;
   let audioLoadSeq = 0;
@@ -275,8 +242,64 @@
   let wasPlayingBeforeScrub = false;
   let pendingTrackSeekSec: number | null = null;
 
-  // Drawers, popovers & modals
+  const trackCache = createAudioTrackCache({
+    getSlug: () => mountedSlug,
+    getAudioRev: () => audioRev,
+    getTrackMeta: (fname) => trackMetaByFile.get(fname),
+    getProtectedFiles: () => {
+      const chs: Array<AlignmentChapter | null | undefined> = [
+        activeAudioChapter,
+        visibleChapter?.file ? alignByFile.get(visibleChapter.file) : null,
+      ];
+      if (audioChapterFile && detail?.chapters) {
+        const idx = detail.chapters.findIndex((c) => c.file === audioChapterFile);
+        const next = idx >= 0 ? detail.chapters[idx + 1] : null;
+        if (next) chs.push(alignByFile.get(next.file));
+      }
+      return getProtectedTracks(chs, [currentTrackFile]);
+    },
+    getCurrentLoadedSrc: () => currentLoadedSrc,
+    onLocalFileDiscovered: (fname) => {
+      if (!localAudioFiles.has(fname)) {
+        const next = new Set(localAudioFiles);
+        next.add(fname);
+        localAudioFiles = next;
+      }
+    },
+  });
+
+  const mediaSession = createMediaSessionController({
+    onPlay: () => togglePlay(),
+    onPause: () => audioEl?.pause(),
+    onSeekBackward: (sec) => seekToSec(getCurrentChapterMs() / 1000 - sec),
+    onSeekForward: (sec) => seekToSec(getCurrentChapterMs() / 1000 + sec),
+    onPrevTrack: () => stepChapter(-1),
+    onNextTrack: () => stepChapter(1),
+    onSeekTo: (sec) => seekToSec(sec),
+  });
+
+  const goToQueue = createGoToQueue({
+    getViewEl: () => viewEl,
+    isDestroyed: () => destroyed,
+    waitForRendererBodyReady,
+    onAudioFollowStart: (spineIndex) => {
+      suppressRelocateUntil = Date.now() + 900;
+      navGuard = { spine: spineIndex, until: Math.max(navGuard.until, Date.now() + 900) };
+    },
+    onSettled: (spineIndex, segId) => {
+      visibleSpineIndex = spineIndex;
+      if (segId) {
+        visibleSegId = segId;
+      } else {
+        const firstSpan = loadedDocs.get(spineIndex)?.querySelector('span[id^="p"]');
+        visibleSegId = firstSpan?.id || '';
+        visibleQuote = firstSpan?.textContent?.trim() || '';
+      }
+    },
+  });
+
   let tocOpen = $state(false);
+  let tocScrollTrigger = $state(0);
   let annOpen = $state(false);
   let settingsOpen = $state(false);
   let moreOpen = $state(false);
@@ -288,73 +311,13 @@
   let noteDraft = $state('');
   let noteSaving = $state(false);
   let switchingToPlayer = $state(false);
-  let tocQuery = $state('');
   let selectedSeg = $state<{ id: string; text: string; spineIndex: number; place: 'bottom' | 'top' } | null>(null);
-
-  function measureSelectedSentence(
-    span: HTMLElement | null,
-    doc: Document | null,
-    spineIndex?: number
-  ): { visible: boolean; place: 'bottom' | 'top' } {
-    if (!span || !span.isConnected || !stageEl) return { visible: false, place: 'bottom' };
-    const stageRect = stageEl.getBoundingClientRect();
-    if (stageRect.height <= 0) return { visible: false, place: 'bottom' };
-    const renderer = viewEl?.renderer;
-    if (typeof spineIndex === 'number' && renderer?.getContents) {
-      const activeContents = renderer.getContents() as Array<{ index: number }> | undefined;
-      if (activeContents && activeContents.length > 0 && !activeContents.some((c) => c.index === spineIndex)) {
-        return { visible: false, place: 'bottom' };
-      }
-    }
-    const frameEl = doc?.defaultView?.frameElement as HTMLElement | null;
-    const frameRect = frameEl?.getBoundingClientRect() ?? null;
-    const offsetY = frameRect ? frameRect.top : 0;
-    const rawRects = span.getClientRects ? Array.from(span.getClientRects()) : [];
-    const isPaginated = Boolean(renderer && !renderer.scrolled);
-    const pageSize = isPaginated && typeof renderer.size === 'number' ? renderer.size : 0;
-    const curPage = isPaginated && typeof renderer.page === 'number' ? renderer.page : -1;
-    const visibleRects = rawRects
-      .filter((r) => {
-        if (!(r.width > 0 && r.height > 0)) return false;
-        if (isPaginated && pageSize > 0 && curPage >= 0) {
-          // foliate-js lays out all columns in one wide iframe; keep only rects on the
-          // visible column so a sentence wrapping to the next page does not pollute selTop.
-          const page = Math.floor((r.left + Math.min(2, r.width / 2)) / pageSize) + 1;
-          if (page !== curPage) return false;
-        }
-        const top = offsetY + r.top;
-        const bottom = offsetY + r.bottom;
-        return bottom > stageRect.top && top < stageRect.bottom;
-      })
-      .map((r) => ({
-        top: offsetY + r.top,
-        bottom: offsetY + r.bottom,
-      }));
-    if (visibleRects.length === 0) {
-      return { visible: false, place: 'bottom' };
-    }
-    const selTop = Math.min(...visibleRects.map((r) => r.top));
-    const selBottom = Math.max(...visibleRects.map((r) => r.bottom));
-    // Single-row desktop sentence bar is ~54px tall; two-row phone sentence bar is ~108px tall.
-    const barZone = typeof window !== 'undefined' && window.innerWidth < 640 ? 124 : 84;
-    if (selBottom <= stageRect.bottom - barZone) return { visible: true, place: 'bottom' };
-    const topClearance = selTop - stageRect.top;
-    const bottomClearance = stageRect.bottom - selBottom;
-    return {
-      visible: true,
-      place: topClearance >= barZone || topClearance > bottomClearance ? 'top' : 'bottom',
-    };
-  }
-
-  function computeSelBarPlacement(span: HTMLElement | null, doc: Document | null): 'bottom' | 'top' {
-    return measureSelectedSentence(span, doc).place;
-  }
 
   function syncSelectedBarWithViewport() {
     if (!selectedSeg) return;
     const doc = loadedDocs.get(selectedSeg.spineIndex) || null;
     const span = doc?.getElementById(selectedSeg.id) || null;
-    const res = measureSelectedSentence(span, doc, selectedSeg.spineIndex);
+    const res = measureSelectedSentence(viewEl?.renderer, stageEl, span, doc, selectedSeg.spineIndex);
     if (!res.visible) {
       selectedSeg = null;
       return;
@@ -364,163 +327,23 @@
     }
   }
 
-  const LAYOUT_OPTIONS: readonly RadioOption[] = [
-    { value: 'paginated', label: 'Paginated' },
-    { value: 'scrolled', label: 'Scrolled' },
-  ];
-  const FONT_OPTIONS: readonly RadioOption[] = [
-    { value: 'serif', label: 'Serif' },
-    { value: 'sans', label: 'Sans' },
-    { value: 'publisher', label: 'Publisher' },
-  ];
-
-  let fontSizePct = $derived(Math.min(100, Math.max(0, ((prefs.fontSize - 85) / (150 - 85)) * 100)));
-  let lineHeightPct = $derived(Math.min(100, Math.max(0, ((prefs.lineHeight - 1.3) / (2.1 - 1.3)) * 100)));
-
-  let tocListEl = $state<HTMLDivElement | null>(null);
-
-  $effect(() => {
-    if (!moreOpen) return;
-    return pushBackLayer(() => (moreOpen = false));
-  });
-  $effect(() => {
-    if (!settingsOpen) return;
-    return pushBackLayer(() => (settingsOpen = false));
-  });
-  $effect(() => {
-    if (!tocOpen) return;
-    tocQuery = '';
-    const unreg = pushBackLayer(() => (tocOpen = false));
-    const raf = requestAnimationFrame(() => {
-      const cur = tocListEl?.querySelector<HTMLElement>('.is-current');
-      cur?.scrollIntoView({ block: 'center' });
-    });
-    return () => {
-      cancelAnimationFrame(raf);
-      unreg();
-    };
-  });
-  $effect(() => {
-    if (!searchOpen) return;
-    const unreg = pushBackLayer(() => closeSearch());
-    const raf = requestAnimationFrame(() => {
-      searchFormEl?.querySelector<HTMLInputElement>('input')?.focus();
-    });
-    return () => {
-      cancelAnimationFrame(raf);
-      unreg();
-    };
-  });
-  $effect(() => {
-    if (!noteOpen) return;
-    return pushBackLayer(() => {
-      if (!noteSaving) noteOpen = false;
-    });
-  });
-
   let bookPct = $derived(bookFraction >= 0 ? Math.min(100, Math.max(0, Math.round(bookFraction * 100))) : -1);
 
-  async function runBookSearch() {
-    const q = searchQuery.trim();
-    const seq = ++searchSeq;
-    searchError = '';
-    if (!q || !viewEl?.search) {
-      searchHits = [];
-      lastSearchedQuery = '';
-      searching = false;
-      return;
-    }
-    searching = true;
-    searchHits = [];
-    lastSearchedQuery = '';
-    const results: SearchHit[] = [];
+  async function jumpToSearchCfi(cfi: string) {
     try {
-      for await (const item of viewEl.search({ query: q })) {
-        if (seq !== searchSeq || destroyed) return;
-        if (item === 'done') break;
-        if (item?.subitems && Array.isArray(item.subitems)) {
-          const sectionLabel = item.label || '';
-          for (const sub of item.subitems) {
-            if (!sub?.cfi) continue;
-            results.push({
-              cfi: sub.cfi,
-              label: sectionLabel,
-              before: sub.excerpt?.pre || '',
-              match: sub.excerpt?.match || q,
-              after: sub.excerpt?.post || '',
-            });
-            if (results.length >= 120) break;
-          }
-          searchHits = [...results];
-          if (results.length >= 120) break;
-        } else if (item?.cfi) {
-          results.push({
-            cfi: item.cfi,
-            label: item.label || '',
-            before: item.excerpt?.pre || '',
-            match: item.excerpt?.match || q,
-            after: item.excerpt?.post || '',
-          });
-          searchHits = [...results];
-          if (results.length >= 120) break;
-        }
-      }
-      if (seq === searchSeq && !destroyed) {
-        lastSearchedQuery = q;
-      }
-    } catch (e: any) {
-      if (seq === searchSeq) {
-        const msg = e?.message || 'Search failed';
-        searchError = msg;
-        if (!searchOpen) onNotify(msg, true);
-      }
-    } finally {
-      if (seq === searchSeq) {
-        searching = false;
-      }
-    }
-  }
-
-  async function jumpToSearchHit(hit: SearchHit) {
-    keepSearchHighlightsOnClose = true;
-    searchOpen = false;
-    try {
-      await viewEl?.goTo?.(hit.cfi);
+      await viewEl?.goTo?.(cfi);
       canGoBack = Boolean(viewEl?.history?.canGoBack);
-    } catch (e: any) {
-      onNotify(e?.message || 'Could not jump to search match', true);
+    } catch (e: unknown) {
+      onNotify(e instanceof Error && e.message ? e.message : 'Could not jump to search match', true);
     }
   }
 
-  function closeSearch() {
-    searchSeq++;
-    searching = false;
-    lastSearchedQuery = '';
-    searchError = '';
-    searchOpen = false;
-    try {
-      viewEl?.clearSearch?.();
-    } catch {}
-  }
-
-  function handleSearchDialogClose() {
-    if (keepSearchHighlightsOnClose) {
-      keepSearchHighlightsOnClose = false;
-      searchSeq++;
-      searching = false;
-      return;
-    }
-    closeSearch();
-  }
-
-  // Quick Fix Modal state
   let fixOpen = $state(false);
   let fixSegId = $state('');
   let fixDisplayText = $state('');
   let fixChapterFile = $state('');
   let fixChapterIndex = $state(0);
 
-  // Pending progressive synthesis & hot-swap state
   let synthState = $state<{ chapterIndex: number; title: string; percent: number; jobId?: string } | null>(null);
   let pendingPlay = $state<{ chapterIndex: number; segId: string; renderRest: boolean } | null>(null);
   let pendingHotSwap = $state<{ chapterIndex: number; segId: string; resume: boolean } | null>(null);
@@ -546,11 +369,10 @@
     const rate = saveSharedPlaybackSpeed(prefs.playbackRate);
     if (audioEl) {
       audioEl.playbackRate = rate;
-      syncMediaSessionPosition();
+      syncMediaSessionPosition(true);
     }
   });
 
-  // Lookup maps
   let isImported = $derived(
     Boolean(
       isImportedBook(detail?.summary) ||
@@ -602,10 +424,9 @@
         const byFile = chs.find((c) => c.file === renderedHit.chapter.file);
         if (byFile) return byFile;
       }
-      const m = /^p(\d+)-s(\d+)/.exec(segId);
-      if (m) {
-        const sp = parseInt(m[1], 10);
-        const seq = parseInt(m[2], 10);
+      const parsed = parseSegId(segId);
+      if (parsed) {
+        const { spine: sp, seq } = parsed;
         for (const ch of chs) {
           for (const r of ch.seg_ranges || []) {
             if (r.spine === sp && seq >= r.first_seq && seq <= r.last_seq) return ch;
@@ -679,20 +500,43 @@
   });
 
   let tocChapters = $derived(detail?.chapters || []);
-  let showTocFilter = $derived(tocChapters.length > 10);
-  let normalizedTocQuery = $derived(tocQuery.trim().toLowerCase());
-  let filteredTocEntries = $derived.by(() => {
-    const out: Array<{ ch: ChapterStatus; origIdx: number }> = [];
-    for (let i = 0; i < tocChapters.length; i++) {
-      const ch = tocChapters[i];
-      if (normalizedTocQuery) {
-        const hay = `${ch.index} ${String(ch.index).padStart(2, '0')} ${ch.title}`.toLowerCase();
-        if (!hay.includes(normalizedTocQuery)) continue;
-      }
-      out.push({ ch, origIdx: i });
-    }
-    return out;
-  });
+  let tocItems = $derived.by<readonly PlayerChapterItem[]>(() =>
+    tocChapters.map((ch, i) => {
+      const chFiles = trackFilesForChapter(ch.file);
+      const chSaved = chFiles.length > 0 && chFiles.every((f) => localAudioFiles.has(f));
+      const chAlign = alignByFile.get(ch.file);
+      const durSec =
+        chAlign && chAlign.duration_ms > 0 ? chAlign.duration_ms / 1000 : (ch.duration_ms || 0) / 1000;
+      const isCurrent = visibleChapter?.file === ch.file;
+      const hasActiveAudio = isCurrent && audioChapterFile === ch.file && durationSec > 0;
+      return {
+        file: ch.file,
+        index: ch.index,
+        title: ch.title,
+        durationText: durSec > 0 ? fmtClock(durSec) : ch.rendered ? '' : 'Text only',
+        monoDuration: durSec > 0,
+        current: isCurrent,
+        earlier: visibleChapterIdx >= 0 && i < visibleChapterIdx,
+        stateLine: isCurrent
+          ? hasActiveAudio
+            ? playing
+              ? `Playing · ${fmtClock(currentSec)} of ${fmtClock(durationSec)}`
+              : `Paused at ${fmtClock(currentSec)} of ${fmtClock(durationSec)}`
+            : 'Current chapter'
+          : '',
+        progressPct: hasActiveAudio ? Math.round((currentSec / durationSec) * 100) : 0,
+        savedLocally: chSaved,
+        unavailableText: ch.rendered && offline.isOffline && !chSaved ? 'Not saved' : '',
+        onSelect: () => {
+          tocOpen = false;
+          if (ch.spine_indices?.length) goToChapter(ch);
+          if (alignByFile.has(ch.file) && isChapterPlayable(ch.file)) {
+            prepareOrPlayChapter(ch.file, 0, { autoPlay: playing });
+          }
+        },
+      };
+    })
+  );
 
   let currentSentenceId = $derived(activeSegId || visibleSegId);
 
@@ -722,8 +566,8 @@
     return Boolean(ch && !ch.rendered);
   });
 
-  let offlineInfo = $derived(offline.savedBooks[slug] || null);
-  let offlineDownload = $derived(offline.activeDownloads[slug] || null);
+  let offlineInfo = $derived(offline.savedBooks[mountedSlug] || null);
+  let offlineDownload = $derived(offline.activeDownloads[mountedSlug] || null);
   let offlineNeedsUpdate = $derived(detail ? offline.needsUpdate(detail.summary) : false);
 
   function audioFilenameForChapter(chFile: string, localMS = 0): string {
@@ -761,146 +605,20 @@
     return files.every((f) => localAudioFiles.has(f));
   }
 
-  function getSyncAudioUrl(chFile: string, localMS = 0): { url: string; offline: boolean; trackFile: string } | null {
+  async function resolveChapterAudioUrl(chFile: string, localMS = 0): Promise<ResolvedTrackAudio | null> {
     const fname = audioFilenameForChapter(chFile, localMS);
-    if (!fname) return null;
-    const cachedBlob = resolvedBlobUrls.get(fname);
-    if (cachedBlob) {
-      touchBlobLru(fname);
-      return { url: cachedBlob, offline: true, trackFile: fname };
-    }
-    if (localAudioFiles.has(fname)) return null; // Needs async IDB blob resolution
-    if (offline.isOffline) return null;
-    const compat = needsCompatAAC(fname, trackMetaByFile.get(fname));
-    return {
-      url: buildAudioStreamUrl(slug, fname, audioRev, compat),
-      offline: false,
-      trackFile: fname,
-    };
-  }
-
-  function touchBlobLru(fname: string) {
-    const existing = resolvedBlobUrls.get(fname);
-    if (!existing) return;
-    resolvedBlobUrls.delete(fname);
-    resolvedBlobUrls.set(fname, existing);
-  }
-
-  function pruneAudioBlobUrls(protectedFnames?: Set<string>) {
-    if (resolvedBlobUrls.size <= MAX_CACHED_AUDIO_BLOBS) return;
-    const keep = new Set<string>(protectedFnames || []);
-    if (currentTrackFile) keep.add(currentTrackFile);
-    if (audioChapterFile) {
-      for (const f of trackFilesForChapter(audioChapterFile)) keep.add(f);
-    }
-    if (visibleChapter?.file) {
-      for (const f of trackFilesForChapter(visibleChapter.file)) keep.add(f);
-    }
-    if (audioChapterFile && detail?.chapters) {
-      const idx = detail.chapters.findIndex((c) => c.file === audioChapterFile);
-      const next = idx >= 0 ? detail.chapters[idx + 1] : null;
-      if (next) {
-        for (const f of trackFilesForChapter(next.file)) keep.add(f);
-      }
-    }
-
-    for (const [fname, url] of resolvedBlobUrls) {
-      if (resolvedBlobUrls.size <= MAX_CACHED_AUDIO_BLOBS) break;
-      if (keep.has(fname) || url === currentLoadedSrc) continue;
-      URL.revokeObjectURL(url);
-      resolvedBlobUrls.delete(fname);
-    }
-  }
-
-  async function resolveTrackAudioUrl(fname: string): Promise<{ url: string; offline: boolean; trackFile: string } | null> {
-    if (!fname) return null;
-    const existing = resolvedBlobUrls.get(fname);
-    if (existing) {
-      touchBlobLru(fname);
-      return { url: existing, offline: true, trackFile: fname };
-    }
-    const inflight = pendingAudioBlobs.get(fname);
-    if (inflight) return inflight;
-
-    const epoch = blobEpoch;
-    const prom = (async () => {
-      const blob = await offline.getAudioBlob(slug, fname);
-      if (destroyed || epoch !== blobEpoch) return null;
-      if (blob) {
-        const already = resolvedBlobUrls.get(fname);
-        if (already) {
-          touchBlobLru(fname);
-          return { url: already, offline: true, trackFile: fname };
-        }
-        const url = URL.createObjectURL(blob);
-        resolvedBlobUrls.set(fname, url);
-        pruneAudioBlobUrls(new Set([fname]));
-        if (!localAudioFiles.has(fname)) {
-          const next = new Set(localAudioFiles);
-          next.add(fname);
-          localAudioFiles = next;
-        }
-        return { url, offline: true, trackFile: fname };
-      }
-      if (offline.isOffline) return null;
-      const compat = needsCompatAAC(fname, trackMetaByFile.get(fname));
-      return {
-        url: buildAudioStreamUrl(slug, fname, audioRev, compat),
-        offline: false,
-        trackFile: fname,
-      };
-    })().finally(() => {
-      if (pendingAudioBlobs.get(fname) === prom) {
-        pendingAudioBlobs.delete(fname);
-      }
-    });
-    pendingAudioBlobs.set(fname, prom);
-    return prom;
-  }
-
-  async function resolveChapterAudioUrl(chFile: string, localMS = 0): Promise<{ url: string; offline: boolean; trackFile: string } | null> {
-    const fname = audioFilenameForChapter(chFile, localMS);
-    return resolveTrackAudioUrl(fname);
+    return fname ? trackCache.resolveTrack(fname) : null;
   }
 
   function preloadNextChapterAudio(currentChFile: string) {
-    const curFiles = trackFilesForChapter(currentChFile);
-    for (const f of curFiles) {
-      if (f && localAudioFiles.has(f) && !resolvedBlobUrls.has(f)) {
-        resolveTrackAudioUrl(f).catch(() => {});
-      }
-    }
     const chs = detail?.chapters || [];
     const idx = chs.findIndex((c) => c.file === currentChFile);
     const next = idx >= 0 ? (isImported ? findNextAlignedChapter(idx, 1) : chs[idx + 1] || null) : null;
-    if (!next) return;
-    const fname = audioFilenameForChapter(next.file, 0);
-    if (fname && localAudioFiles.has(fname) && !resolvedBlobUrls.has(fname)) {
-      resolveTrackAudioUrl(fname).catch(() => {});
-    }
-  }
-
-  function revokeChapterBlob(fname: string) {
-    blobEpoch++;
-    pendingAudioBlobs.delete(fname);
-    const old = resolvedBlobUrls.get(fname);
-    if (old) {
-      URL.revokeObjectURL(old);
-      resolvedBlobUrls.delete(fname);
-    }
-  }
-
-  function revokeAllBlobUrls() {
-    blobEpoch++;
-    pendingAudioBlobs.clear();
-    for (const url of resolvedBlobUrls.values()) {
-      URL.revokeObjectURL(url);
-    }
-    resolvedBlobUrls.clear();
-    if (coverBlobUrl) {
-      URL.revokeObjectURL(coverBlobUrl);
-      coverBlobUrl = null;
-    }
+    preloadNextChapterTracks(
+      trackCache,
+      [alignByFile.get(currentChFile), next ? alignByFile.get(next.file) : null],
+      localAudioFiles
+    );
   }
 
   function getCurrentChapterMs(): number {
@@ -919,7 +637,7 @@
 
   function applyAudioElement(
     chFile: string,
-    resolved: { url: string; offline: boolean; trackFile: string },
+    resolved: ResolvedTrackAudio,
     startMS: number,
     autoPlay: boolean,
     forceReload = false,
@@ -948,7 +666,7 @@
     pendingTrackSeekSec = null;
     audioChapterFile = chFile;
     currentClipIndex = targetClipIdx;
-    playingFromOffline = resolved.offline;
+    playingFromOffline = resolved.isOffline;
     lastSegIdx = -1;
 
     if (sameTrackReady) {
@@ -975,14 +693,14 @@
       currentSec = startMS / 1000;
       audioEl.playbackRate = prefs.playbackRate;
       if (autoPlay && audioEl.paused) {
-        armPlayBusy();
+        playBusyTracker.arm();
         audioEl.play().catch(() => {
-          clearPlayBusy();
+          playBusyTracker.clear();
           readyTapToPlay = { chapterFile: chFile, startMS };
         });
       }
       updateMediaSession();
-      syncMediaSessionPosition();
+      syncMediaSessionPosition(true);
       preloadNextChapterAudio(chFile);
       return;
     }
@@ -1028,18 +746,18 @@
       el.playbackRate = prefs.playbackRate;
       el.volume = 1;
       if (autoPlay) {
-        armPlayBusy();
+        playBusyTracker.arm();
         el.play().catch(() => {
-          clearPlayBusy();
+          playBusyTracker.clear();
           isClipTransitioning = false;
           readyTapToPlay = { chapterFile: chFile, startMS };
         });
       } else {
-        clearPlayBusy();
+        playBusyTracker.clear();
         isClipTransitioning = false;
       }
       updateMediaSession();
-      syncMediaSessionPosition();
+      syncMediaSessionPosition(true);
       preloadNextChapterAudio(chFile);
     };
 
@@ -1065,68 +783,29 @@
 
   async function saveCurrentBookOffline() {
     offlineError = '';
-    try {
-      const res = await offline.saveBookOffline(slug);
-      if (res) {
-        localAudioFiles = new Set(Object.keys(res.audio_files || {}));
-        if (!moreOpen) {
-          onNotify(`Saved offline (${fmtBytes(res.total_bytes)})`);
-        }
-        if (audioChapterFile && !playing) {
-          const ms = Math.round(currentSec * 1000);
-          const resolved = await resolveChapterAudioUrl(audioChapterFile, ms);
-          if (resolved) {
-            applyAudioElement(audioChapterFile, resolved, ms, false, false);
-          }
-        }
-      } else if (!moreOpen) {
-        onNotify('Offline download cancelled');
-      }
-    } catch (e: any) {
-      const rawMsg = typeof e?.message === 'string' ? e.message.trim() : '';
-      const isRawNetErr =
-        isNetworkError(e) ||
-        /^(?:failed to fetch|load failed|networkerror\b|network request failed|network unavailable)/i.test(
-          rawMsg
-        );
-      const msg = isRawNetErr
-        ? 'Couldn’t save for offline. Check your connection and try again.'
-        : rawMsg || 'Offline save failed';
+    const res = await saveBookOfflineWithFeedback(mountedSlug, {
+      notify: (msg, isErr) => onNotify(msg, isErr),
+      suppressNotify: () => moreOpen,
+      isCancelled: () => destroyed,
+    });
+    if (destroyed) return;
+    if (res.error) {
       if (moreOpen) {
-        offlineError = msg;
-        tick().then(() => {
-          offlineSectionEl?.querySelector('.sheet-error')?.scrollIntoView({ block: 'nearest' });
-        });
-      } else {
-        onNotify(msg, true);
+        offlineError = res.error;
+      }
+      return;
+    }
+    if (res.record) {
+      localAudioFiles = res.localAudioFiles ?? new Set();
+      if (audioChapterFile && !playing) {
+        const ms = Math.round(currentSec * 1000);
+        const resolved = await resolveChapterAudioUrl(audioChapterFile, ms);
+        if (resolved) {
+          applyAudioElement(audioChapterFile, resolved, ms, false, false);
+        }
       }
     }
   }
-
-  $effect(() => {
-    const downloading = Boolean(offlineDownload);
-    if (!moreOpen) {
-      offlineError = '';
-      wasOfflineDownloading = downloading;
-      return;
-    }
-    if (downloading && !wasOfflineDownloading) {
-      tick().then(() => {
-        if (moreOpen && offlineDownload) {
-          offlineSectionEl?.querySelector<HTMLButtonElement>('.offline-progress-row button')?.focus();
-        }
-      });
-    } else if (!downloading && wasOfflineDownloading) {
-      tick().then(() => {
-        if (!moreOpen || offlineDownload) return;
-        const active = document.activeElement;
-        if (!active || active === document.body || !offlineSectionEl?.contains(active)) {
-          offlineSectionEl?.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus();
-        }
-      });
-    }
-    wasOfflineDownloading = downloading;
-  });
 
   $effect(() => {
     const chFile = visibleChapter?.file;
@@ -1134,7 +813,7 @@
     if (!chFile) return;
     untrack(() => {
       const fname = audioFilenameForChapter(chFile);
-      if (fname && savedSet.has(fname) && !resolvedBlobUrls.has(fname)) {
+      if (fname && savedSet.has(fname) && !trackCache.hasCachedBlob(fname)) {
         resolveChapterAudioUrl(chFile).catch(() => {});
       }
     });
@@ -1147,9 +826,13 @@
 
   async function performRemoveBookOffline() {
     offlineError = '';
-    await offline.removeBookOffline(slug);
+    const removed = await removeBookOfflineWithFeedback(mountedSlug, {
+      notify: (msg, isErr) => onNotify(msg, isErr),
+      isCancelled: () => destroyed,
+    });
+    if (!removed || destroyed) return;
     localAudioFiles = new Set();
-    revokeAllBlobUrls();
+    trackCache.revokeAll();
     currentLoadedSrc = '';
     currentTrackFile = '';
     currentClipIndex = 0;
@@ -1160,20 +843,14 @@
       audioEl.removeAttribute('src');
       audioEl.load();
     }
-    onNotify('Removed offline copy from this device');
   }
 
   function buildReaderCSS(p: ReaderPrefs): string {
     const target = shellEl || (typeof document !== 'undefined' ? document.documentElement : null);
     const cs = target && typeof window !== 'undefined' ? window.getComputedStyle(target) : null;
     const palette = readContentPaletteFromStyle((name) => cs?.getPropertyValue(name) || '');
-    if (palette.ink) activeSearchOutlineColor = palette.ink;
+    if (palette.ink) searchOutlineColor = palette.ink;
     return buildReaderContentCSS(p, palette);
-  }
-
-  function isRendererDocMidParse(): boolean {
-    const contents = viewEl?.renderer?.getContents?.();
-    return Array.isArray(contents) && contents.some((c: any) => c?.doc && !c.doc.body);
   }
 
   function flushRendererLoadWaiters() {
@@ -1185,15 +862,11 @@
 
   function resetGoToQueue() {
     flushRendererLoadWaiters();
-    const allResolvers = [...goToActiveResolvers, ...(pendingGoTo?.resolvers || [])];
-    goToActiveResolvers = [];
-    pendingGoTo = null;
-    goToInFlight = null;
-    for (const r of allResolvers) r();
+    goToQueue.reset();
   }
 
   async function waitForRendererBodyReady(): Promise<void> {
-    if (destroyed || !isRendererDocMidParse()) return;
+    if (destroyed || !isRendererDocMidParse(viewEl?.renderer)) return;
     await new Promise<void>((resolve) => {
       let settled = false;
       const done = () => {
@@ -1212,7 +885,7 @@
     const renderer = viewEl.renderer;
     // Foliate's Paginator triggers render() synchronously on attribute changes; if a section
     // iframe is mid-parse (doc exists without doc.body yet), defer until the load event fires.
-    if (isRendererDocMidParse()) {
+    if (isRendererDocMidParse(renderer)) {
       pendingStyleApply = true;
       return;
     }
@@ -1238,7 +911,6 @@
   }
 
   function decorateDoc(doc: Document) {
-    // Clear previous annotation/selected classes
     doc.querySelectorAll('.vv-hl-amber, .vv-hl-green, .vv-hl-blue, .vv-bookmark, .vv-flag, .vv-selected').forEach((el) => {
       el.classList.remove('vv-hl-amber', 'vv-hl-green', 'vv-hl-blue', 'vv-bookmark', 'vv-flag', 'vv-selected');
     });
@@ -1279,23 +951,6 @@
     decorateAllDocs();
   });
 
-  function extractFirstVisibleSpan(range: Range | null, doc: Document | null): Element | null {
-    if (!doc) return null;
-    if (range) {
-      const startNode = range.startContainer;
-      const startEl = startNode.nodeType === 1 ? (startNode as Element) : startNode.parentElement;
-      const direct = startEl?.closest?.('span[id^="p"]');
-      if (direct) return direct;
-      const spans = doc.querySelectorAll('span[id^="p"]');
-      for (const sp of spans) {
-        try {
-          if (range.intersectsNode(sp)) return sp;
-        } catch {}
-      }
-    }
-    return doc.querySelector('span[id^="p"]');
-  }
-
   function getSpanText(segId: string): string {
     for (const doc of loadedDocs.values()) {
       const el = doc.getElementById(segId);
@@ -1306,175 +961,27 @@
 
   function goToChapter(ch: ChapterStatus, fromAudioFollow = false) {
     if (!ch.spine_indices?.length) return Promise.resolve();
-    return goToSpineOrSeg(ch.spine_indices[0], ch.first_seg_id || undefined, fromAudioFollow);
-  }
-
-  const GOTO_WATCHDOG_MS = 10000;
-
-  /** True when `p` settles (either way) within `ms`; false when it does not. A rejection is rethrown. */
-  function settleOrTimeout(p: Promise<unknown>, ms: number): Promise<boolean> {
-    return new Promise<boolean>((resolve, reject) => {
-      const timer = setTimeout(() => resolve(false), ms);
-      p.then(
-        () => {
-          clearTimeout(timer);
-          resolve(true);
-        },
-        (err) => {
-          clearTimeout(timer);
-          reject(err);
-        }
-      );
-    });
-  }
-
-  /** The last place navigation was asked to show; a page turn that answers late is checked against it. */
-  let lastRequestedGoTo: { spineIndex: number; segId?: string } | null = null;
-
-  function goToSpineOrSeg(spineIndex: number, segId?: string, fromAudioFollow = false): Promise<void> {
-    if (!viewEl?.renderer || spineIndex < 0 || destroyed) return Promise.resolve();
-    lastRequestedGoTo = { spineIndex, segId };
-    if (fromAudioFollow) {
-      suppressRelocateUntil = Date.now() + 900;
-      navGuard = { spine: spineIndex, until: Math.max(navGuard.until, Date.now() + 900) };
-    }
-
-    return new Promise<void>((resolve) => {
-      if (goToInFlight) {
-        if (
-          !pendingGoTo &&
-          goToInFlight.spineIndex === spineIndex &&
-          goToInFlight.segId === segId
-        ) {
-          goToActiveResolvers.push(resolve);
-          return;
-        }
-        if (pendingGoTo) {
-          pendingGoTo.spineIndex = spineIndex;
-          pendingGoTo.segId = segId;
-          pendingGoTo.fromAudioFollow = fromAudioFollow;
-          pendingGoTo.resolvers.push(resolve);
-        } else {
-          pendingGoTo = { spineIndex, segId, fromAudioFollow, resolvers: [resolve] };
-        }
-        return;
-      }
-
-      const runQueue = async (first: GoToTask) => {
-        let task: GoToTask | null = first;
-        while (task) {
-          if (destroyed || !viewEl?.renderer) {
-            for (const r of task.resolvers) r();
-            break;
-          }
-          goToInFlight = { spineIndex: task.spineIndex, segId: task.segId };
-          goToActiveResolvers = task.resolvers;
-          if (task.fromAudioFollow) {
-            suppressRelocateUntil = Date.now() + 900;
-            navGuard = {
-              spine: task.spineIndex,
-              until: Math.max(navGuard.until, Date.now() + 900),
-            };
-          }
-          await waitForRendererBodyReady();
-          if (!destroyed && viewEl?.renderer) {
-            try {
-              const targetSegId = task.segId;
-              const turn: Promise<unknown> = targetSegId
-                ? viewEl.renderer.goTo({
-                    index: task.spineIndex,
-                    anchor: (doc: Document) => doc.getElementById(targetSegId) || doc.body,
-                  })
-                : viewEl.renderer.goTo({ index: task.spineIndex });
-              const settled = await settleOrTimeout(turn, GOTO_WATCHDOG_MS);
-              if (!settled) {
-                // The renderer never answered. Before the queue this stalled one caller; now it
-                // would stall every later navigation and audio follow, so let the queue move on.
-                console.warn('goTo did not settle; releasing the navigation queue');
-                // If it answers after all (a slow section load), it shows its own section over
-                // whatever came later. Go back to the place that was asked for last.
-                const lateSpine = task.spineIndex;
-                const lateSeg = task.segId;
-                void turn.then(
-                  () => {
-                    const want = lastRequestedGoTo;
-                    if (destroyed || !want) return;
-                    if (want.spineIndex !== lateSpine || want.segId !== lateSeg) {
-                      void goToSpineOrSeg(want.spineIndex, want.segId);
-                    } else {
-                      visibleSpineIndex = lateSpine;
-                      if (lateSeg) visibleSegId = lateSeg;
-                    }
-                  },
-                  () => {}
-                );
-              } else if (!destroyed) {
-                visibleSpineIndex = task.spineIndex;
-                if (task.segId) {
-                  visibleSegId = task.segId;
-                } else {
-                  const firstSpan = loadedDocs.get(task.spineIndex)?.querySelector('span[id^="p"]');
-                  visibleSegId = firstSpan?.id || '';
-                  visibleQuote = firstSpan?.textContent?.trim() || '';
-                }
-              }
-            } catch (e) {
-              console.warn('goTo failed', e);
-            }
-          }
-          const finishedResolvers = goToActiveResolvers;
-          goToActiveResolvers = [];
-          const next = pendingGoTo;
-          pendingGoTo = null;
-          if (next) {
-            for (const r of finishedResolvers) r();
-            task = next;
-          } else {
-            goToInFlight = null;
-            for (const r of finishedResolvers) r();
-            task = null;
-          }
-        }
-      };
-
-      void runQueue({ spineIndex, segId, fromAudioFollow, resolvers: [resolve] });
-    });
+    return goToQueue.goTo(ch.spine_indices[0], ch.first_seg_id || undefined, fromAudioFollow);
   }
 
   async function refreshMetadata() {
-    await offline.init();
-    const localRec = await offline.getBookRecord(slug);
-    localAudioFiles = new Set(Object.keys(localRec?.audio_files || {}));
-
-    if (!offline.isOffline) {
-      try {
-        await offline.flushSyncQueue({ slug }).catch(() => {});
-        const [d, anns, al] = await Promise.all([
-          api.getBook(slug),
-          api.listAnnotations(slug),
-          api.getAlignment(slug).catch((e) => {
-            if (isNetworkError(e)) throw e;
-            return null;
-          }),
-        ]);
-        offline.setServerReachable(true);
-        detail = d;
-        annotations = anns.annotations;
-        alignment = al;
-        if (localRec) {
-          await offline.syncCachedBookMetadata(slug, d, alignment, anns.annotations);
-        }
-        return;
-      } catch (e) {
-        if (!isNetworkError(e)) throw e;
-        offline.setServerReachable(false);
-      }
+    const loaded = await loadBookOfflineFirst(mountedSlug, {
+      includeAlignment: true,
+      allowMissingAlignment: true,
+      includeAnnotations: true,
+      syncCache: true,
+    });
+    localAudioFiles = loaded.localAudioFiles;
+    if (!loaded.fromOffline && loaded.detail) {
+      detail = loaded.detail;
+      annotations = loaded.annotations;
+      alignment = loaded.alignment;
+      return;
     }
-
-    if (localRec && localRec.has_epub) {
-      detail = localRec.detail;
-      annotations = localRec.annotations || [];
-      alignment = localRec.alignment;
+    if (loaded.localRec && loaded.localRec.has_epub && loaded.detail) {
+      detail = loaded.detail;
+      annotations = loaded.annotations;
+      alignment = loaded.alignment;
       return;
     }
     throw new Error('You are offline and this book has not been saved on this device yet.');
@@ -1483,10 +990,10 @@
   async function reloadAnnotations() {
     if (!offline.isOffline) {
       try {
-        annotations = (await api.listAnnotations(slug)).annotations;
+        annotations = (await api.listAnnotations(mountedSlug)).annotations;
         offline.setServerReachable(true);
-        if (detail && offline.savedBooks[slug]) {
-          await offline.syncCachedBookMetadata(slug, detail, alignment, annotations);
+        if (detail && offline.savedBooks[mountedSlug]) {
+          await offline.syncCachedBookMetadata(mountedSlug, detail, alignment, annotations);
         }
         return;
       } catch (e) {
@@ -1494,7 +1001,7 @@
         offline.setServerReachable(false);
       }
     }
-    const rec = await offline.getBookRecord(slug);
+    const rec = await offline.getBookRecord(mountedSlug);
     if (rec) {
       annotations = rec.annotations || [];
     }
@@ -1502,7 +1009,7 @@
 
   async function ensureExternalEPUBPrepared(signal: AbortSignal): Promise<void> {
     loadingLabel = 'Preparing book for synced reading…';
-    const prep = await api.prepareBook(slug);
+    const prep = await api.prepareBook(mountedSlug);
     if (prep.ready || !prep.job) return;
     const jobId = prep.job.id;
     await new Promise<void>((resolve, reject) => {
@@ -1524,22 +1031,20 @@
         reject: (e) => finish(e),
       };
       const pollTimer = setInterval(async () => {
-        try {
-          const [freshBook, jobsRes] = await Promise.all([
-            api.getBook(slug).catch(() => null),
-            api.listJobs().catch(() => null),
-          ]);
-          if (freshBook?.summary.epub_extracted) {
-            finish();
-            return;
-          }
-          const j = jobsRes?.jobs.find((x) => x.id === jobId);
-          if (!j) return;
-          if (j.status === 'done') finish();
-          else if (j.status === 'failed' || j.status === 'cancelled') {
-            finish(new Error(j.error || 'Could not prepare EPUB'));
-          }
-        } catch {}
+        const [freshBook, jobsRes] = await Promise.all([
+          api.getBook(mountedSlug).catch(() => null),
+          api.listJobs().catch(() => null),
+        ]);
+        if (freshBook?.summary.epub_extracted) {
+          finish();
+          return;
+        }
+        const j = jobsRes?.jobs.find((x) => x.id === jobId);
+        if (!j) return;
+        if (j.status === 'done') finish();
+        else if (j.status === 'failed' || j.status === 'cancelled') {
+          finish(new Error(j.error || 'Could not prepare EPUB'));
+        }
       }, 1000);
     });
   }
@@ -1561,10 +1066,10 @@
       // Kick off metadata + alignment + offline EPUB check in parallel, and prefetch the
       // lazy EPUB manifest right away when no local EPUB is stored in IndexedDB.
       const metaPromise = refreshMetadata();
-      const offlineEpub = await offline.getEpubFile(slug);
+      const offlineEpub = await offline.getEpubFile(mountedSlug);
       let manifestPromise: Promise<{ ok: true; manifest: EPUBManifest } | { ok: false; err: unknown }> | null = null;
       if (!offlineEpub && !offline.isOffline) {
-        manifestPromise = api.getEPUBManifest(slug, signal).then(
+        manifestPromise = api.getEPUBManifest(mountedSlug, signal).then(
           (manifest) => ({ ok: true as const, manifest }),
           (err) => ({ ok: false as const, err })
         );
@@ -1606,9 +1111,9 @@
         const manifestRes =
           manifestPromise && !preparedNow
             ? await manifestPromise
-            : { ok: true as const, manifest: await api.getEPUBManifest(slug, signal) };
+            : { ok: true as const, manifest: await api.getEPUBManifest(mountedSlug, signal) };
         if (!manifestRes.ok) throw manifestRes.err;
-        const epubBook = await openRemoteEPUB(slug, manifestRes.manifest, signal);
+        const epubBook = await openRemoteEPUB(mountedSlug, manifestRes.manifest, signal);
         if (destroyed) {
           epubBook.destroy();
           return;
@@ -1668,27 +1173,12 @@
       }
 
       // Pre-resolve local cover blob for offline Lock Screen MediaSession artwork
-      if (!coverBlobUrl && !destroyed) {
-        const cblob = await offline.getCoverBlob(slug);
-        if (!destroyed && !coverBlobUrl && cblob) coverBlobUrl = URL.createObjectURL(cblob);
-      }
-
-      function pruneDetachedDocs() {
-        const activeIndices = new Set<number>(
-          (viewEl?.renderer?.getContents?.() || []).map((x: any) => x.index)
-        );
-        if (activeIndices.size === 0) return;
-        for (const [k, d] of loadedDocs) {
-          if (!activeIndices.has(k) || !d.defaultView) {
-            loadedDocs.delete(k);
-          }
-        }
-      }
+      covers.ensureOffline(mountedSlug, { eager: true });
 
       viewEl.addEventListener('load', (ev: CustomEvent) => {
         const { doc, index } = ev.detail as { doc: Document; index: number };
         loadedDocs.set(index, doc);
-        pruneDetachedDocs();
+        pruneDetachedDocs(viewEl, loadedDocs);
         decorateDoc(doc);
         flushRendererLoadWaiters();
         if (pendingStyleApply) {
@@ -1721,7 +1211,7 @@
               id: span.id,
               text: (span.textContent || '').trim(),
               spineIndex: index,
-              place: computeSelBarPlacement(span, doc),
+              place: measureSelectedSentence(viewEl?.renderer, stageEl, span, doc).place,
             };
             visibleSegId = span.id;
             visibleSpineIndex = index;
@@ -1777,7 +1267,7 @@
 
       viewEl.addEventListener('relocate', (ev: CustomEvent) => {
         const loc = ev.detail;
-        pruneDetachedDocs();
+        pruneDetachedDocs(viewEl, loadedDocs);
         if (selectedSeg) {
           syncSelectedBarWithViewport();
         }
@@ -1851,24 +1341,16 @@
         if (hit?.seg.id) startSegId = hit.seg.id;
       }
       if (startSegId) {
-        const spMatch = /^p(\d+)-s\d+/.exec(startSegId);
-        const spIdx = spMatch ? parseInt(spMatch[1], 10) : targetCh?.spine_indices?.[0] ?? 0;
-        await goToSpineOrSeg(spIdx, startSegId, true);
+        const parsedSpine = parseSpineFromSegId(startSegId);
+        const spIdx = parsedSpine >= 0 ? parsedSpine : targetCh?.spine_indices?.[0] ?? 0;
+        await goToQueue.goTo(spIdx, startSegId, true);
       } else if (targetCh?.spine_indices?.length) {
         await goToChapter(targetCh, true);
       } else {
         await viewEl.init({ showTextStart: true });
       }
-      // Normalize explicit chapter hash to canonical /listen so future page reloads resume
-      // from the latest server/e-reader synced progress instead of jumping back to an old chapter.
-      if (initialChapterFile && typeof window !== 'undefined' && window.history?.replaceState) {
-        try {
-          window.history.replaceState(
-            window.history.state,
-            '',
-            `#/books/${encodeURIComponent(slug)}/listen`
-          );
-        } catch {}
+      if (initialChapterFile) {
+        stripOneShotChapterFromUrl(mountedSlug, 'listen');
       }
 
       // Pre-select matching audio chapter if already rendered (and pre-resolve offline blob so Play is instant)
@@ -1896,13 +1378,7 @@
     }
   }
 
-  // The book this instance was mounted for. App.svelte remounts the reader per book, and
-  // while the old instance tears down its `slug` prop already names the next book (a playing
-  // <audio> fires `pause` as it leaves the DOM), so progress writes must not read the live prop.
-  let mountedSlug = '';
-
   onMount(() => {
-    mountedSlug = slug;
     initReader();
 
     // Re-apply EPUB iframe tokens when system dark/light changes while on `auto` theme.
@@ -1993,6 +1469,7 @@
 
   onDestroy(() => {
     destroyed = true;
+    unregisterSearchOutlineColor();
     resetGoToQueue();
     rendererScrollCleanup?.();
     rendererScrollCleanup = null;
@@ -2000,49 +1477,43 @@
     epubAbort = null;
     cancelAnimationFrame(rafId);
     flushPendingProgress();
-    clearPlayBusy();
     sleepTimer.destroy();
     if (cleanupAudioReady) {
       cleanupAudioReady();
       cleanupAudioReady = null;
     }
-    teardownMediaSession();
-    revokeAllBlobUrls();
     loadedDocs.clear();
     try {
       viewEl?.close?.();
+    } catch {}
+    try {
       viewEl?.book?.destroy?.();
     } catch {}
   });
 
-  // External SSE hooks called by App.svelte
   export async function syncExternalProgress(incoming?: ProgressRow | null) {
-    if (destroyed || loading || playing || pendingProgress || inFlightProgressSaves > 0 || !detail || !viewEl?.renderer) {
-      return;
-    }
-    let prog = incoming ?? null;
-    if (incoming === undefined) {
-      if (offline.isOffline) return;
-      try {
-        const res = await api.getProgress(slug);
-        prog = res.progress;
-      } catch {
-        return;
-      }
-    }
-    if (destroyed || playing || pendingProgress || inFlightProgressSaves > 0) return;
-    if (!prog || !prog.updated_at) return;
-    const incomingMs = Date.parse(prog.updated_at);
-    const localMs = Date.parse(lastProgressUpdatedAt || '');
-    if (Number.isFinite(localMs) && (!Number.isFinite(incomingMs) || incomingMs <= localMs)) {
-      return;
-    }
+    const prog = await syncExternalProgressState({
+      slug: mountedSlug,
+      incoming,
+      lastUpdatedAt: lastProgressUpdatedAt,
+      isBlocked: () =>
+        Boolean(
+          destroyed ||
+            loading ||
+            playing ||
+            pendingProgress ||
+            inFlightProgressSaves > 0 ||
+            !detail ||
+            !viewEl?.renderer
+        ),
+    });
+    if (!prog || !detail) return;
     lastProgressUpdatedAt = prog.updated_at;
     detail = { ...detail, progress: prog };
-    offline.updateCachedProgress(slug, prog).catch(() => {});
+    offline.updateCachedProgress(mountedSlug, prog).catch(() => {});
 
     const targetCh =
-      (prog.chapter_file ? detail.chapters.find((c) => c.file === prog!.chapter_file) : null) || null;
+      (prog.chapter_file ? detail.chapters.find((c) => c.file === prog.chapter_file) : null) || null;
     let targetSegId = prog.sentence_id || '';
     if (!targetSegId && targetCh && prog.position_ms > 0 && alignByFile.has(targetCh.file)) {
       const hit = findSegmentAtTime(alignByFile.get(targetCh.file)!, prog.position_ms);
@@ -2060,10 +1531,10 @@
 
     suppressRelocateUntil = Date.now() + 1200;
     if (targetSegId) {
-      const spMatch = /^p(\d+)-s\d+/.exec(targetSegId);
-      const spIdx = spMatch ? parseInt(spMatch[1], 10) : targetCh?.spine_indices?.[0] ?? -1;
+      const parsedSpine = parseSpineFromSegId(targetSegId);
+      const spIdx = parsedSpine >= 0 ? parsedSpine : targetCh?.spine_indices?.[0] ?? -1;
       if (spIdx >= 0) {
-        await goToSpineOrSeg(spIdx, targetSegId, true);
+        await goToQueue.goTo(spIdx, targetSegId, true);
       }
     } else if (targetCh?.spine_indices?.length) {
       await goToChapter(targetCh, true);
@@ -2099,7 +1570,7 @@
       }
       return;
     }
-    if (job.book_slug !== slug || job.kind !== 'render') return;
+    if (job.book_slug !== mountedSlug || job.kind !== 'render') return;
     if (synthState && (job.status === 'running' || job.status === 'queued')) {
       synthState = { ...synthState, percent: job.progress_pct };
     }
@@ -2112,21 +1583,20 @@
 
   export async function handleChapterRendered(chapterIndex: number) {
     // Keep offline copy in sync when a chapter finishes rendering / hot-fixing online
-    if (offline.savedBooks[slug] && !offline.isOffline) {
-      const updated = await offline.refreshOfflineChapter(slug, chapterIndex);
+    if (offline.savedBooks[mountedSlug] && !offline.isOffline) {
+      const updated = await offline.refreshOfflineChapter(mountedSlug, chapterIndex);
       if (updated) {
-        const rec = await offline.getBookRecord(slug);
+        const rec = await offline.getBookRecord(mountedSlug);
         if (rec) {
           localAudioFiles = new Set(Object.keys(rec.audio_files || {}));
           const chEntry = rec.alignment?.chapters.find((c) => c.index === chapterIndex);
           const fname = chEntry?.audio.split('/').pop() || '';
-          if (fname) revokeChapterBlob(fname);
+          if (fname) trackCache.revokeTrack(fname);
         }
       }
     }
     await refreshMetadata();
 
-    // 1. Live tap-to-fix hot-swap!
     if (pendingHotSwap && pendingHotSwap.chapterIndex === chapterIndex) {
       const target = pendingHotSwap;
       pendingHotSwap = null;
@@ -2135,7 +1605,7 @@
       const ch = detail?.chapters.find((c) => c.index === chapterIndex);
       if (ch && alignByFile.has(ch.file)) {
         const fname = audioFilenameForChapter(ch.file);
-        if (fname) revokeChapterBlob(fname);
+        if (fname) trackCache.revokeTrack(fname);
         const hit = segLookup.get(target.segId);
         const ms = hit ? seekStartMSForSeg(hit.chapter, hit.seg, isImported) : 0;
         if (hit) seekGuard = { segId: hit.seg.id, until: Date.now() + 600 };
@@ -2148,7 +1618,6 @@
       return;
     }
 
-    // 2. Chapter-first progressive synthesis finished!
     if (pendingPlay && pendingPlay.chapterIndex === chapterIndex) {
       const target = pendingPlay;
       pendingPlay = null;
@@ -2157,7 +1626,7 @@
       const ch = detail?.chapters.find((c) => c.index === chapterIndex);
       if (ch && alignByFile.has(ch.file)) {
         const fname = audioFilenameForChapter(ch.file);
-        if (fname) revokeChapterBlob(fname);
+        if (fname) trackCache.revokeTrack(fname);
         const hit = target.segId ? segLookup.get(target.segId) : null;
         const ms = hit ? seekStartMSForSeg(hit.chapter, hit.seg, isImported) : 0;
         if (hit) seekGuard = { segId: hit.seg.id, until: Date.now() + 600 };
@@ -2170,8 +1639,23 @@
         if (target.renderRest && isAdmin && detail) {
           const remaining = detail.chapters.filter((c) => !c.rendered).map((c) => c.index);
           if (remaining.length > 0) {
-            api.startRender(slug, remaining, false).catch(() => {});
-            onNotify(`Queued ${remaining.length} remaining chapter(s) in background`);
+            api
+              .startRender(mountedSlug, remaining, false)
+              .then(() => {
+                if (!destroyed) {
+                  onNotify(`Queued ${remaining.length} remaining chapter(s) in background`);
+                }
+              })
+              .catch((e: unknown) => {
+                if (!destroyed) {
+                  onNotify(
+                    e instanceof Error && e.message
+                      ? e.message
+                      : 'Could not queue remaining chapters',
+                    true
+                  );
+                }
+              });
           }
         }
       }
@@ -2249,12 +1733,7 @@
     if (!segId) return;
 
     const targetSpine =
-      typeof spineIndex === 'number'
-        ? spineIndex
-        : (() => {
-            const m = /^p(\d+)-s\d+/.exec(segId);
-            return m ? parseInt(m[1], 10) : -1;
-          })();
+      typeof spineIndex === 'number' ? spineIndex : parseSpineFromSegId(segId);
 
     const curDoc = targetSpine >= 0 ? loadedDocs.get(targetSpine) : null;
     const el = curDoc?.getElementById(segId) || null;
@@ -2264,45 +1743,26 @@
       if (prefs.autoFollow) {
         const renderer = viewEl?.renderer;
         const isCurrentSection = renderer?.getContents?.()?.some((x: any) => x.index === targetSpine);
-        if (isCurrentSection && renderer && curDoc?.body && !goToInFlight && !isRendererDocMidParse()) {
+        if (isCurrentSection && renderer && curDoc?.body && !goToQueue.isInFlight && !isRendererDocMidParse(renderer)) {
+          const res = scrollElementIntoFoliateViewport(renderer, el);
+          activeSpanWraps = res.spansMultiplePages;
           if (!renderer.scrolled) {
-            // Paginated mode: foliate-js lays out the entire chapter in a wide multi-column
-            // iframe, so compare the span's column page against renderer.page (not win.innerWidth).
-            const rects = el.getClientRects ? Array.from(el.getClientRects()) : [];
-            const pageSize = typeof renderer.size === 'number' ? renderer.size : 0;
-            const curPage = typeof renderer.page === 'number' ? renderer.page : -1;
-            const { firstPage, spansMultiplePages } = targetPageForWrappedSpan(rects, pageSize, 0);
-            activeSpanWraps = spansMultiplePages;
-            activeSpanTurnedPage = firstPage > 0 ? firstPage : curPage;
-            if (firstPage < 0 || firstPage !== curPage) {
-              suppressRelocateUntil = Date.now() + 600;
-              renderer.scrollToAnchor?.(el, false);
-            }
-          } else {
-            // Scrolled mode: foliate-js stretches the iframe to full document height and
-            // scrolls its container from renderer.start to renderer.end.
-            const rect = el.getBoundingClientRect();
-            const viewStart = typeof renderer.start === 'number' ? renderer.start : 0;
-            const viewEnd =
-              typeof renderer.end === 'number' ? renderer.end : viewStart + (renderer.size || 0);
-            const offscreen =
-              viewEnd <= viewStart || rect.top < viewStart + 20 || rect.bottom > viewEnd - 44;
-            if (offscreen) {
-              suppressRelocateUntil = Date.now() + 600;
-              renderer.scrollToAnchor?.(el, false);
-            }
+            activeSpanTurnedPage = res.firstPage > 0 ? res.firstPage : res.currentPage;
+          }
+          if (res.scrolledOrTurned) {
+            suppressRelocateUntil = Date.now() + 600;
           }
         } else if (targetSpine >= 0) {
           if (navGuard.spine !== targetSpine || Date.now() >= navGuard.until) {
             navGuard = { spine: targetSpine, until: Date.now() + 800 };
-            goToSpineOrSeg(targetSpine, segId, true);
+            goToQueue.goTo(targetSpine, segId, true);
           }
         }
       }
     } else if (prefs.autoFollow && targetSpine >= 0) {
       if (navGuard.spine !== targetSpine || Date.now() >= navGuard.until) {
         navGuard = { spine: targetSpine, until: Date.now() + 800 };
-        goToSpineOrSeg(targetSpine, segId, true);
+        goToQueue.goTo(targetSpine, segId, true);
       }
     }
   }
@@ -2321,6 +1781,7 @@
     }
     if (sleepTimer.consumeChapterEnd()) {
       playing = false;
+      mediaSession.setPlaybackState('paused');
       cancelAnimationFrame(rafId);
       audioEl?.pause();
       isClipTransitioning = false;
@@ -2329,6 +1790,7 @@
     if (reachedBookEnd) {
       isBookFinished = true;
       playing = false;
+      mediaSession.setPlaybackState('paused');
       cancelAnimationFrame(rafId);
       audioEl?.pause();
       isClipTransitioning = false;
@@ -2337,10 +1799,11 @@
     }
     if (next && alignByFile.has(next.file) && isChapterPlayable(next.file)) {
       if (next.spine_indices?.length) goToChapter(next, true);
-      loadAndPlayChapter(next.file, 0, true);
+      prepareOrPlayChapter(next.file, 0, { autoPlay: true, gapless: true });
       return;
     }
     playing = false;
+    mediaSession.setPlaybackState('paused');
     cancelAnimationFrame(rafId);
     audioEl?.pause();
     isClipTransitioning = false;
@@ -2348,13 +1811,8 @@
 
   function handlePlaybackClockTick(fromRaf: boolean) {
     if (!audioEl || !activeAudioChapter || isClipTransitioning || isScrubbing) return;
-    if (
-      (playBusy || playBusyTimer !== null) &&
-      playBusyArmedAtTime !== null &&
-      Math.abs((audioEl.currentTime || 0) - playBusyArmedAtTime) >= 0.05
-    ) {
-      clearPlayBusy();
-    }
+    playBusyTracker.checkProgress(audioEl.currentTime || 0);
+    let ms: number;
     if (chapterUsesClipOffsets(activeAudioChapter) && currentTrackFile) {
       const mapped = trackPosToChapterMs(
         activeAudioChapter,
@@ -2364,48 +1822,38 @@
       );
       if (!mapped) return;
       const durMS = activeAudioChapter.duration_ms || durationSec * 1000;
-      const clampedMs = Math.max(0, durMS > 0 ? Math.min(mapped.localMs, durMS) : mapped.localMs);
-      currentSec = clampedMs / 1000;
+      ms = Math.max(0, durMS > 0 ? Math.min(mapped.localMs, durMS) : mapped.localMs);
+      currentSec = ms / 1000;
       if (playing && mapped.pastClipEnd) {
         const clips = getChapterClips(activeAudioChapter);
         if (mapped.clipIdx + 1 < clips.length) {
           isClipTransitioning = true;
-          loadAndPlayChapter(activeAudioChapter.file, clips[mapped.clipIdx + 1].chapter_offset_ms, true);
+          prepareOrPlayChapter(activeAudioChapter.file, clips[mapped.clipIdx + 1].chapter_offset_ms, {
+            autoPlay: true,
+            gapless: true,
+          });
         } else {
           handleChapterPlaybackEnded();
         }
         return;
       }
-      if (fromRaf) {
-        const hit = syncSentenceForTime(clampedMs, false);
-        if (Math.abs(clampedMs - lastSavedMS) >= 3500) {
-          saveProgress(activeAudioChapter.file, hit?.id || visibleSegId, Math.round(clampedMs));
-        }
-      } else if (playing) {
-        const found = findSegmentAtTime(activeAudioChapter, clampedMs, lastSegIdx);
-        if (found) lastSegIdx = found.index;
-        if (Math.abs(clampedMs - lastSavedMS) >= 3500) {
-          saveProgress(activeAudioChapter.file, found?.seg.id || activeSegId || visibleSegId, Math.round(clampedMs));
-          syncMediaSessionPosition();
-        }
-      }
-      return;
+    } else {
+      currentSec = audioEl.currentTime;
+      ms = currentSec * 1000;
     }
 
-    currentSec = audioEl.currentTime;
-    const ms = currentSec * 1000;
+    if (!fromRaf && !playing) return;
+    let segId = activeSegId || visibleSegId;
     if (fromRaf) {
-      const hit = syncSentenceForTime(ms, false);
-      if (Math.abs(ms - lastSavedMS) >= 3500) {
-        saveProgress(activeAudioChapter.file, hit?.id || visibleSegId, Math.round(ms));
-      }
-    } else if (playing) {
+      segId = syncSentenceForTime(ms, false)?.id || visibleSegId;
+    } else {
       const found = findSegmentAtTime(activeAudioChapter, ms, lastSegIdx);
       if (found) lastSegIdx = found.index;
-      if (Math.abs(ms - lastSavedMS) >= 3500) {
-        saveProgress(activeAudioChapter.file, found?.seg.id || activeSegId || visibleSegId, Math.round(ms));
-        syncMediaSessionPosition();
-      }
+      segId = found?.seg.id || segId;
+    }
+    if (Math.abs(ms - lastSavedMS) >= PROGRESS_SAVE_INTERVAL_MS) {
+      saveProgress(activeAudioChapter.file, segId, Math.round(ms));
+      if (!fromRaf) syncMediaSessionPosition();
     }
   }
 
@@ -2418,33 +1866,33 @@
     rafId = requestAnimationFrame(tick);
   }
 
-  function saveProgress(chFile: string, segId: string, posMS: number, finished = false) {
+  function cancelPendingProgressSave() {
     if (progressSaveTimer) {
       clearTimeout(progressSaveTimer);
       progressSaveTimer = null;
     }
     pendingProgress = null;
+  }
+
+  function saveProgress(chFile: string, segId: string, posMS: number, finished = false) {
+    cancelPendingProgressSave();
     lastSavedMS = posMS;
     inFlightProgressSaves++;
-    offline
-      .saveProgress(mountedSlug || slug, {
-        chapter_file: chFile,
-        sentence_id: segId,
-        position_ms: posMS,
-        finished,
-      })
-      .then((saved) => {
+    void saveAudioProgress(
+      mountedSlug,
+      { chapterFile: chFile, sentenceId: segId, positionMs: posMS, finished },
+      (saved) => {
         if (
           saved?.updated_at &&
           (!lastProgressUpdatedAt || Date.parse(saved.updated_at) > Date.parse(lastProgressUpdatedAt))
         ) {
           lastProgressUpdatedAt = saved.updated_at;
         }
-      })
-      .catch(() => {})
-      .finally(() => {
+      },
+      () => {
         inFlightProgressSaves = Math.max(0, inFlightProgressSaves - 1);
-      });
+      }
+    );
   }
 
   function scheduleProgressSave(chFile: string, segId: string, posMS: number, delayMs = 650) {
@@ -2456,6 +1904,14 @@
       pendingProgress = null;
       if (p) saveProgress(p.chFile, p.segId, p.posMS);
     }, delayMs);
+  }
+
+  function cancelPendingProgress() {
+    if (progressSaveTimer) {
+      clearTimeout(progressSaveTimer);
+      progressSaveTimer = null;
+    }
+    pendingProgress = null;
   }
 
   function flushPendingProgress() {
@@ -2476,8 +1932,8 @@
     // Ensure segId actually belongs to the currently viewed spine section (never reuse stale ID from another chapter)
     let effectiveSegId = segId;
     if (effectiveSegId && spineIndex >= 0) {
-      const m = /^p(\d+)-s\d+/.exec(effectiveSegId);
-      if (m && parseInt(m[1], 10) !== spineIndex) {
+      const parsedSpine = parseSpineFromSegId(effectiveSegId);
+      if (parsedSpine >= 0 && parsedSpine !== spineIndex) {
         effectiveSegId = '';
       }
     }
@@ -2501,7 +1957,7 @@
           null;
         if (nextAligned && isChapterPlayable(nextAligned.file)) {
           if (nextAligned.spine_indices?.length) goToChapter(nextAligned, true);
-          loadAndPlayChapter(nextAligned.file, 0);
+          prepareOrPlayChapter(nextAligned.file, 0, { autoPlay: true });
           onNotify(`No audio for ${ch.title} — playing ${nextAligned.title}`);
         } else {
           onNotify(`No narration audio for ${ch.title}`);
@@ -2512,7 +1968,6 @@
         onNotify('Offline — this chapter’s audio isn’t saved on this device.', true);
         return;
       }
-      // Chapter-first progressive synthesis!
       triggerPriorityChapterRender(ch, effectiveSegId);
       return;
     }
@@ -2528,14 +1983,14 @@
       seekGuard = { segId: hit.seg.id, until: Date.now() + 500 };
       highlightActiveSpan(hit.seg.id, hit.seg.spine_index, true);
       visibleSegId = hit.seg.id;
-      loadAndPlayChapter(hit.chapter.file, startMS);
+      prepareOrPlayChapter(hit.chapter.file, startMS, { autoPlay: true });
       return;
     }
     if (!ch) {
       onNotify('Navigate to a chapter page to start listening', true);
       return;
     }
-    loadAndPlayChapter(ch.file, 0);
+    prepareOrPlayChapter(ch.file, 0, { autoPlay: true });
   }
 
   async function triggerPriorityChapterRender(ch: ChapterStatus, targetSegId: string) {
@@ -2548,7 +2003,7 @@
       return;
     }
     try {
-      const job = await api.startRender(slug, [ch.index], true);
+      const job = await api.startRender(mountedSlug, [ch.index], true);
       synthState = { chapterIndex: ch.index, title: ch.title, percent: 0, jobId: job.id };
       pendingPlay = { chapterIndex: ch.index, segId: targetSegId, renderRest: renderRestAfter };
       onNotify(`Generating audio for chapter ${ch.index} — it will start playing when ready`);
@@ -2557,16 +2012,23 @@
     }
   }
 
-  function loadAndPlayChapter(chFile: string, startMS: number, gapless = false) {
-    if (!audioEl) {
+  function prepareOrPlayChapter(
+    chFile: string,
+    startMS = 0,
+    opts?: { autoPlay?: boolean; gapless?: boolean }
+  ) {
+    const autoPlay = opts?.autoPlay ?? true;
+    const gapless = opts?.gapless ?? false;
+    if (autoPlay && !audioEl) {
       isClipTransitioning = false;
       return;
     }
+    const fname = audioFilenameForChapter(chFile, startMS);
     // Fast synchronous path (keeps iOS user gesture & background onended playback alive!)
-    const syncResolved = getSyncAudioUrl(chFile, startMS);
+    const syncResolved = fname ? trackCache.resolveTrackSync(fname, localAudioFiles) : null;
     if (syncResolved) {
       audioLoadSeq++;
-      applyAudioElement(chFile, syncResolved, startMS, true, false, gapless);
+      applyAudioElement(chFile, syncResolved, startMS, autoPlay, false, gapless);
       return;
     }
     // Async IndexedDB blob lookup path (only hit when jumping to a non-preloaded offline chapter)
@@ -2576,32 +2038,12 @@
         if (seq !== audioLoadSeq) return;
         if (!resolved) {
           isClipTransitioning = false;
-          onNotify('Offline — audio for this chapter is not saved on this device.', true);
+          if (autoPlay) {
+            onNotify('Offline — audio for this chapter is not saved on this device.', true);
+          }
           return;
         }
-        applyAudioElement(chFile, resolved, startMS, true, false, gapless);
-      })
-      .catch(() => {
-        if (seq === audioLoadSeq) isClipTransitioning = false;
-      });
-  }
-
-  function prepareAudioChapter(chFile: string, startMS = 0) {
-    const syncResolved = getSyncAudioUrl(chFile, startMS);
-    if (syncResolved) {
-      audioLoadSeq++;
-      applyAudioElement(chFile, syncResolved, startMS, false, false);
-      return;
-    }
-    const seq = ++audioLoadSeq;
-    resolveChapterAudioUrl(chFile, startMS)
-      .then((resolved) => {
-        if (seq !== audioLoadSeq) return;
-        if (!resolved) {
-          isClipTransitioning = false;
-          return;
-        }
-        applyAudioElement(chFile, resolved, startMS, false, false);
+        applyAudioElement(chFile, resolved, startMS, autoPlay, false, gapless);
       })
       .catch(() => {
         if (seq === audioLoadSeq) isClipTransitioning = false;
@@ -2625,14 +2067,14 @@
           const startMS = seekStartMSForSeg(visibleHit.chapter, visibleHit.seg, isImported);
           seekGuard = { segId: visibleHit.seg.id, until: Date.now() + 500 };
           highlightActiveSpan(visibleHit.seg.id, visibleHit.seg.spine_index, true);
-          loadAndPlayChapter(visibleHit.chapter.file, startMS);
+          prepareOrPlayChapter(visibleHit.chapter.file, startMS, { autoPlay: true });
           return;
         }
       }
       audioEl.volume = 1;
-      armPlayBusy();
+      playBusyTracker.arm();
       audioEl.play().catch((err: any) => {
-        clearPlayBusy();
+        playBusyTracker.clear();
         if (err?.name !== 'AbortError') {
           onNotify(err?.message || 'Could not start audio playback', true);
         }
@@ -2644,6 +2086,7 @@
 
   function seekToSec(sec: number, debounceSave = false, deferCrossTrack = false) {
     if (!audioEl || loading || !positionRestored) return;
+    isBookFinished = false;
     const clamped = Math.max(0, Math.min(sec, durationSec || sec));
     const ms = Math.round(clamped * 1000);
     const wantPlay = playing || (isScrubbing && wasPlayingBeforeScrub);
@@ -2660,10 +2103,9 @@
           } else {
             pendingTrackSeekSec = targetTrackSec;
           }
-          syncMediaSessionPosition();
+          syncMediaSessionPosition(true);
         } else if (!deferCrossTrack) {
-          if (wantPlay) loadAndPlayChapter(activeAudioChapter.file, ms);
-          else prepareAudioChapter(activeAudioChapter.file, ms);
+          prepareOrPlayChapter(activeAudioChapter.file, ms, { autoPlay: wantPlay });
         }
         const sid = hit?.id || activeSegId || visibleSegId;
         if (debounceSave) {
@@ -2677,7 +2119,7 @@
     audioEl.currentTime = clamped;
     currentSec = clamped;
     const hit = syncSentenceForTime(ms, true);
-    syncMediaSessionPosition();
+    syncMediaSessionPosition(true);
     if (activeAudioChapter) {
       const sid = hit?.id || activeSegId || visibleSegId;
       if (debounceSave) {
@@ -2703,7 +2145,7 @@
     }
     if (playing) {
       if (alignByFile.has(next.file) && isChapterPlayable(next.file)) {
-        loadAndPlayChapter(next.file, 0);
+        prepareOrPlayChapter(next.file, 0, { autoPlay: true });
       } else {
         audioEl?.pause();
         if (isImported) {
@@ -2717,10 +2159,9 @@
     }
   }
 
-  // Annotations & Quick Fix handlers
   async function removeAnnotationById(id: string, label: string) {
     try {
-      const res = await offline.deleteAnnotation(slug, id);
+      const res = await offline.deleteAnnotation(mountedSlug, id);
       annotations = annotations.filter((a) => a.id !== id);
       selectedSeg = null;
       if (label !== 'highlight') {
@@ -2753,7 +2194,7 @@
     const quote = quoteOverride || getSpanText(sid) || visibleQuote || sid;
     const chFile = segLookup.get(sid)?.chapter.file || visibleChapter?.file || audioChapterFile || '';
     try {
-      const { row, offlineQueued } = await offline.createAnnotation(slug, {
+      const { row, offlineQueued } = await offline.createAnnotation(mountedSlug, {
         kind,
         chapter_file: chFile,
         sentence_id: sid,
@@ -2805,11 +2246,11 @@
     noteSaving = true;
     try {
       if (target.existingId) {
-        const res = await offline.updateAnnotation(slug, target.existingId, { note: text });
+        const res = await offline.updateAnnotation(mountedSlug, target.existingId, { note: text });
         await reloadAnnotations();
         onNotify(res.offlineQueued ? 'Saved note (will sync when online)' : 'Saved note');
       } else {
-        const { row, offlineQueued } = await offline.createAnnotation(slug, {
+        const { row, offlineQueued } = await offline.createAnnotation(mountedSlug, {
           kind: 'highlight',
           chapter_file: target.chapterFile,
           sentence_id: target.id,
@@ -2835,18 +2276,17 @@
       if (audioEl && !audioEl.paused) {
         audioEl.pause();
       }
+      cancelPendingProgressSave();
       const chFile = activeAudioChapter?.file || visibleChapter?.file || '';
       const segId = activeSegId || visibleSegId || '';
       const posMs = activeAudioChapter ? Math.round(getCurrentChapterMs()) : 0;
       if (chFile) {
-        await offline
-          .saveProgress(mountedSlug || slug, {
-            chapter_file: chFile,
-            sentence_id: segId,
-            position_ms: posMs,
-            finished: isBookFinished,
-          })
-          .catch(() => {});
+        await saveAudioProgress(mountedSlug, {
+          chapterFile: chFile,
+          sentenceId: segId,
+          positionMs: posMs,
+          finished: isBookFinished,
+        });
       }
       onSwitchToPlayer();
     } finally {
@@ -2855,13 +2295,13 @@
   }
 
   function openQuickFix(segId: string, text: string, spineIndex?: number, chapterFileOverride?: string) {
+    const parsedSpine = parseSpineFromSegId(segId);
     const spIdx =
       typeof spineIndex === 'number'
         ? spineIndex
-        : (() => {
-            const m = /^p(\d+)-s\d+/.exec(segId);
-            return m ? parseInt(m[1], 10) : visibleSpineIndex;
-          })();
+        : parsedSpine >= 0
+          ? parsedSpine
+          : visibleSpineIndex;
     const ch =
       (chapterFileOverride ? detail?.chapters.find((c) => c.file === chapterFileOverride) : null) ||
       chapterForLoc(spIdx, segId) ||
@@ -2887,10 +2327,9 @@
   }
 
   function jumpToAnnotation(a: AnnotationRow) {
-    const spMatch = /^p(\d+)-s\d+/.exec(a.sentence_id);
-    const spIdx = spMatch ? parseInt(spMatch[1], 10) : -1;
+    const spIdx = parseSpineFromSegId(a.sentence_id);
     if (spIdx >= 0) {
-      goToSpineOrSeg(spIdx, a.sentence_id);
+      goToQueue.goTo(spIdx, a.sentence_id);
     }
     const hit = segLookup.get(a.sentence_id);
     if (hit && isChapterPlayable(hit.chapter.file)) {
@@ -2898,63 +2337,26 @@
       currentSec = startMS / 1000;
       seekGuard = { segId: hit.seg.id, until: Date.now() + 500 };
       highlightActiveSpan(hit.seg.id, hit.seg.spine_index, false);
-      if (playing) loadAndPlayChapter(hit.chapter.file, startMS);
-      else prepareAudioChapter(hit.chapter.file, startMS);
+      prepareOrPlayChapter(hit.chapter.file, startMS, { autoPlay: playing });
     }
   }
 
-  // Media Session API for iPhone lock screen, AirPods, CarPlay Bluetooth
-  function syncMediaSessionPosition() {
-    if (!('mediaSession' in navigator) || !audioEl) return;
+  function syncMediaSessionPosition(force = false) {
+    if (!audioEl) return;
     const usesClips = Boolean(activeAudioChapter && chapterUsesClipOffsets(activeAudioChapter));
     const dur = usesClips
       ? durationSec || (activeAudioChapter ? activeAudioChapter.duration_ms / 1000 : 0)
       : Number.isFinite(audioEl.duration) && audioEl.duration > 0
         ? audioEl.duration
         : durationSec;
-    if (!Number.isFinite(dur) || dur <= 0) return;
-    const pos = Math.max(0, Math.min(usesClips ? currentSec : audioEl.currentTime || 0, dur));
-    try {
-      navigator.mediaSession.setPositionState?.({
-        duration: dur,
-        playbackRate: audioEl.playbackRate || prefs.playbackRate || 1.0,
-        position: pos,
-      });
-    } catch {}
+    const pos = usesClips ? currentSec : audioEl.currentTime || 0;
+    mediaSession.syncPosition(dur, pos, audioEl.playbackRate || prefs.playbackRate || 1.0, force);
   }
 
   function setupMediaSession() {
-    if (!('mediaSession' in navigator)) return;
-    const ms = navigator.mediaSession;
-    const nowSec = () => getCurrentChapterMs() / 1000;
-    ms.setActionHandler('play', () => togglePlay());
-    ms.setActionHandler('pause', () => audioEl?.pause());
-    ms.setActionHandler('seekbackward', (d) => seekToSec(nowSec() - (d?.seekOffset || SKIP_BACK_SECONDS)));
-    ms.setActionHandler('seekforward', (d) => seekToSec(nowSec() + (d?.seekOffset || SKIP_FORWARD_SECONDS)));
-    try {
-      ms.setActionHandler('seekto', (d) => {
-        if (typeof d?.seekTime === 'number' && Number.isFinite(d.seekTime)) {
-          seekToSec(d.seekTime);
-        }
-      });
-    } catch {}
-    ms.setActionHandler('previoustrack', () => stepChapter(-1));
-    ms.setActionHandler('nexttrack', () => stepChapter(1));
+    mediaSession.register();
     updateMediaSession();
-    syncMediaSessionPosition();
-  }
-
-  function teardownMediaSession() {
-    if (!('mediaSession' in navigator)) return;
-    const ms = navigator.mediaSession;
-    for (const action of ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack'] as const) {
-      try {
-        ms.setActionHandler(action, null);
-      } catch {}
-    }
-    try {
-      ms.metadata = null;
-    } catch {}
+    syncMediaSessionPosition(true);
   }
 
   const nativeShare = preferNativeShare();
@@ -2963,7 +2365,7 @@
   async function handleShareFromReader(includeChapter: boolean) {
     const ch = includeChapter ? visibleChapter : null;
     const payload = buildBookSharePayload({
-      slug,
+      slug: mountedSlug,
       title: readerBookTitle() || detail?.summary.title || 'Book',
       author: detail?.summary.author,
       chapterFile: ch?.file,
@@ -2988,34 +2390,14 @@
   }
 
   function updateMediaSession() {
-    if (!('mediaSession' in navigator) || !detail) return;
+    if (!detail) return;
     const displayTitle = readerBookTitle() || detail.summary.title;
-    const coverUrl =
-      coverBlobUrl ||
-      (!offline.isOffline && detail.summary.cover_path
-        ? `${window.location.origin}/api/books/${encodeURIComponent(slug)}/cover`
-        : undefined);
-    navigator.mediaSession.metadata = new MediaMetadata({
+    mediaSession.updateMetadata({
+      book: detail.summary,
       title: activeAudioChapter?.title || visibleChapter?.title || displayTitle,
       artist: detail.summary.author || 'Varrovox',
       album: displayTitle,
-      artwork: coverUrl ? [{ src: coverUrl, sizes: '512x512', type: 'image/jpeg' }] : [],
     });
-  }
-
-  function isTextOrRangeTarget(target: EventTarget | null): boolean {
-    if (!target || typeof (target as HTMLElement).tagName !== 'string') return false;
-    const el = target as HTMLElement;
-    const tag = el.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-      return true;
-    }
-    if (el.isContentEditable) return true;
-    return Boolean(
-      el.closest?.(
-        'input, textarea, select, [contenteditable="true"], [role="switch"], [role="radio"], [role="slider"], [role="textbox"], [role="combobox"], [role="spinbutton"]'
-      )
-    );
   }
 
   function findButtonOrLinkTarget(target: EventTarget | null): HTMLElement | null {
@@ -3039,10 +2421,6 @@
     return out;
   }
 
-  function hasNativeModalOpen(): boolean {
-    return typeof document !== 'undefined' && Boolean(document.querySelector('dialog[open]'));
-  }
-
   function hasAnyOverlayOpen(): boolean {
     return (
       tocOpen ||
@@ -3055,7 +2433,7 @@
       fixOpen ||
       noteOpen ||
       removeOfflineConfirmOpen ||
-      hasNativeModalOpen()
+      hasOpenDialog()
     );
   }
 
@@ -3070,23 +2448,8 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
+    // All reader overlays are native <dialog> modals and own their own Escape/focus handling.
     if (hasAnyOverlayOpen()) {
-      if (e.code === 'Escape') {
-        // Native <dialog> handles Escape on its own topmost layer.
-        if (hasNativeModalOpen()) return;
-        e.preventDefault();
-        if (fixOpen) {
-          fixOpen = false;
-        } else if (searchOpen) {
-          closeSearch();
-        } else if (tocOpen) {
-          tocOpen = false;
-        } else if (settingsOpen) {
-          settingsOpen = false;
-        } else if (annOpen) {
-          annOpen = false;
-        }
-      }
       return;
     }
 
@@ -3128,7 +2491,6 @@
       moreOpen = false;
       settingsOpen = false;
       searchOpen = true;
-      setTimeout(() => searchFormEl?.querySelector<HTMLInputElement>('input')?.focus(), 20);
       return;
     }
 
@@ -3173,9 +2535,8 @@
   class={['reader-shell', themeClass, { 'chrome-hidden': isChromeHidden }]}
   data-theme={prefs.theme}
 >
-  <h1 class="r-sr-only">{readerBookTitle() || slug}</h1>
+  <h1 class="sr-only">{readerBookTitle() || mountedSlug}</h1>
 
-  <!-- Top Reader Bar -->
   <header bind:this={topBarEl} class="r-top" inert={isChromeHidden}>
     <div class="r-top-left">
       <IconButton icon="arrow-left" label="Back to book" onclick={onBack} />
@@ -3187,6 +2548,7 @@
           moreOpen = false;
           settingsOpen = false;
           tocOpen = !tocOpen;
+          if (tocOpen) tocScrollTrigger++;
         }}
       />
       {#if canGoBack}
@@ -3195,7 +2557,7 @@
           label="Return to previous location"
           onclick={() => {
             viewEl?.history?.back?.();
-            setTimeout(() => (canGoBack = Boolean(viewEl?.history?.canGoBack)), 80);
+            canGoBack = Boolean(viewEl?.history?.canGoBack);
           }}
         />
       {/if}
@@ -3207,7 +2569,7 @@
           <Icon name="wifi-off" size="sm" label="Offline" />
         </span>
       {/if}
-      <span class="r-book">{readerBookTitle() || slug}</span>
+      <span class="r-book">{readerBookTitle() || mountedSlug}</span>
       {#if visibleChapter}
         <span class="r-ch"> · {visibleChapter.title}</span>
       {/if}
@@ -3227,9 +2589,6 @@
           settingsOpen = false;
           tocOpen = false;
           searchOpen = !searchOpen;
-          if (searchOpen) {
-            setTimeout(() => searchFormEl?.querySelector<HTMLInputElement>('input')?.focus(), 20);
-          }
         }}
       />
       <button
@@ -3265,7 +2624,6 @@
     </div>
   </header>
 
-  <!-- Main Foliate Viewport -->
   <div bind:this={stageEl} class="r-stage" tabindex="-1">
     {#if loadError}
       <div class="r-msg">
@@ -3307,7 +2665,6 @@
       {/if}
     {/if}
 
-    <!-- Floating Sentence Action Bar (when user taps a sentence in the EPUB) -->
     {#if selectedSeg}
       {@const sel = selectedSeg}
       {@const playActionFull = selectedChapterUnrendered ? 'Generate & play' : 'Play from here'}
@@ -3466,7 +2823,7 @@
           } catch {}
         }
         audioEl.playbackRate = prefs.playbackRate;
-        syncMediaSessionPosition();
+        syncMediaSessionPosition(true);
       }
     }}
     onplay={() => {
@@ -3476,29 +2833,31 @@
       chromeHidden = false;
       readyTapToPlay = null;
       if (audioEl && sleepTimer.mode !== 'timed') audioEl.volume = 1;
+      mediaSession.setPlaybackState('playing');
       updateMediaSession();
-      syncMediaSessionPosition();
+      syncMediaSessionPosition(true);
       startTick();
       if (audioChapterFile) preloadNextChapterAudio(audioChapterFile);
     }}
     onplaying={() => {
-      clearPlayBusy();
+      playBusyTracker.clear();
     }}
     oncanplay={() => {
-      clearPlayBusy();
+      playBusyTracker.clear();
     }}
     onwaiting={() => {
-      if (playing) armPlayBusy();
+      if (playing) playBusyTracker.arm();
     }}
     onpause={() => {
       playing = false;
-      clearPlayBusy();
+      playBusyTracker.clear();
+      mediaSession.setPlaybackState('paused');
       cancelAnimationFrame(rafId);
       if (audioEl && activeAudioChapter && !isBookFinished && !isClipTransitioning) {
         const ms = getCurrentChapterMs();
         const hit = findSegmentAtTime(activeAudioChapter, ms, lastSegIdx);
         saveProgress(activeAudioChapter.file, hit?.seg.id || activeSegId || visibleSegId, ms);
-        syncMediaSessionPosition();
+        syncMediaSessionPosition(true);
       }
     }}
     ontimeupdate={() => {
@@ -3513,12 +2872,13 @@
         if (!seekGuard.segId || Date.now() >= seekGuard.until) {
           syncSentenceForTime(ms, true);
         }
-        syncMediaSessionPosition();
+        syncMediaSessionPosition(true);
       }
     }}
     onerror={() => {
       playing = false;
-      clearPlayBusy();
+      playBusyTracker.clear();
+      mediaSession.setPlaybackState('paused');
       isClipTransitioning = false;
       cancelAnimationFrame(rafId);
       if (currentLoadedSrc && !destroyed) {
@@ -3531,13 +2891,16 @@
       }
     }}
     onended={() => {
-      clearPlayBusy();
+      playBusyTracker.clear();
       if (isClipTransitioning) return;
       if (activeAudioChapter && chapterUsesClipOffsets(activeAudioChapter)) {
         const clips = getChapterClips(activeAudioChapter);
         if (currentClipIndex + 1 < clips.length) {
           isClipTransitioning = true;
-          loadAndPlayChapter(activeAudioChapter.file, clips[currentClipIndex + 1].chapter_offset_ms, true);
+          prepareOrPlayChapter(activeAudioChapter.file, clips[currentClipIndex + 1].chapter_offset_ms, {
+            autoPlay: true,
+            gapless: true,
+          });
           return;
         }
       }
@@ -3545,7 +2908,6 @@
     }}
   ></audio>
 
-  <!-- Sticky Bottom Transport Bar -->
   <footer
     bind:this={transportEl}
     class={['r-transport', { 'r-transport-quiet': showTextOnlyFooter }]}
@@ -3564,7 +2926,7 @@
           onclick={() => {
             const r = readyTapToPlay!;
             readyTapToPlay = null;
-            loadAndPlayChapter(r.chapterFile, r.startMS);
+            prepareOrPlayChapter(r.chapterFile, r.startMS, { autoPlay: true });
           }}
         >
           Tap to play
@@ -3646,7 +3008,7 @@
           <TransportControls
             variant="docked"
             {playing}
-            busy={playBusy}
+            busy={playBusyTracker.busy}
             playText={needsGenerate ? 'Generate' : ''}
             playLabel={playing ? 'Pause' : needsGenerate ? 'Generate audio and play' : 'Play'}
             backSeconds={SKIP_BACK_SECONDS}
@@ -3726,6 +3088,7 @@
               wasPlayingBeforeScrub = false;
             }}
             onScrubCancel={(restoreSec) => {
+              cancelPendingProgress();
               isScrubbing = false;
               wasPlayingBeforeScrub = false;
               if (audioEl && activeAudioChapter) {
@@ -3838,270 +3201,45 @@
     {/if}
   </footer>
 
-  <Dialog bind:open={settingsOpen} title="Appearance" placement="end" scrim="none">
-    <div class="appear-body">
-      <RadioList
-        legend="Theme"
-        layout="inline"
-        options={READER_THEME_OPTIONS}
-        value={prefs.theme}
-        onchange={(val) => (prefs.theme = val as Theme)}
-      />
-      <RadioList
-        legend="Layout"
-        layout="inline"
-        options={LAYOUT_OPTIONS}
-        value={prefs.flow}
-        onchange={(val) => (prefs.flow = val as ReaderFlow)}
-      />
-      <RadioList
-        legend="Font"
-        layout="inline"
-        options={FONT_OPTIONS}
-        value={prefs.font}
-        onchange={(val) => (prefs.font = val as FontChoice)}
-      />
-      <div class="appear-slider">
-        <div class="appear-slider-head">
-          <label for="reader-size-range" class="appear-slider-lbl">Size</label>
-          <span class="appear-slider-val" aria-hidden="true">{prefs.fontSize}%</span>
-        </div>
-        <input
-          id="reader-size-range"
-          class="neutral-range"
-          type="range"
-          min="85"
-          max="150"
-          step="5"
-          bind:value={prefs.fontSize}
-          aria-valuetext={`${prefs.fontSize} percent`}
-          style={`--pct: ${fontSizePct}%`}
-        />
-      </div>
-      <div class="appear-slider">
-        <div class="appear-slider-head">
-          <label for="reader-lh-range" class="appear-slider-lbl">Line spacing</label>
-          <span class="appear-slider-val" aria-hidden="true">{prefs.lineHeight.toFixed(1)}</span>
-        </div>
-        <input
-          id="reader-lh-range"
-          class="neutral-range"
-          type="range"
-          min="1.3"
-          max="2.1"
-          step="0.1"
-          bind:value={prefs.lineHeight}
-          aria-valuetext={`${prefs.lineHeight.toFixed(1)}`}
-          style={`--pct: ${lineHeightPct}%`}
-        />
-      </div>
-    </div>
-  </Dialog>
+  <ReaderSettingsSheet bind:open={settingsOpen} bind:prefs />
 
-  <Dialog bind:open={moreOpen} title="More" placement="end">
-  <div class="sheet-groups">
-    <section
-      class={['sheet-group', { 'more-mob-only': !showTextOnlyFooter }]}
-      aria-labelledby="reader-more-chapter"
-    >
-      <h3 id="reader-more-chapter" class="sheet-group-label">This chapter</h3>
-      <div class="sheet-list">
-        <ListRow
-          title="Previous chapter"
-          disabled={!hasPrevChapter}
-          onclick={() => {
-            moreOpen = false;
-            stepChapter(-1);
-          }}
-        >
-          {#snippet leading()}<Icon name="skip-back" size="md" />{/snippet}
-        </ListRow>
-        <ListRow
-          title="Next chapter"
-          disabled={!hasNextChapter}
-          onclick={() => {
-            moreOpen = false;
-            stepChapter(1);
-          }}
-        >
-          {#snippet leading()}<Icon name="skip-forward" size="md" />{/snippet}
-        </ListRow>
-        <ListRow
-          title={currentBookmark ? 'Remove bookmark' : 'Bookmark'}
-          onclick={() => {
-            moreOpen = false;
-            toggleBookmarkCurrent();
-          }}
-        >
-          {#snippet leading()}
-            <Icon name={currentBookmark ? 'bookmark-filled' : 'bookmark'} size="md" />
-          {/snippet}
-        </ListRow>
-        {#if !isImported && hasAnyAudio}
-          <ListRow
-            title="Flag audio"
-            subtitle="Mark the current sentence for pronunciation review"
-            onclick={() => {
-              moreOpen = false;
-              createQuickAnnotation('pronunciation_flag');
-            }}
-          >
-            {#snippet leading()}<Icon name="flag" size="md" />{/snippet}
-          </ListRow>
-        {/if}
-      </div>
-    </section>
-
-    {#if hasAnyAudio}
-      <section class="sheet-group" aria-labelledby="reader-more-listening">
-        <h3 id="reader-more-listening" class="sheet-group-label">Listening</h3>
-        <div class="sheet-list">
-          {#if onSwitchToPlayer}
-            <ListRow
-              title="Listen-only player"
-              subtitle="Large controls for commuting or bedtime"
-              disabled={switchingToPlayer}
-              onclick={() => {
-                moreOpen = false;
-                void switchToListenOnlyPlayer();
-              }}
-            >
-              {#snippet leading()}<Icon name="headphones" size="md" />{/snippet}
-            </ListRow>
-          {/if}
-          <div class="more-mob-only">
-            <ListRow
-              title="Playback speed"
-              meta={formatSpeed(prefs.playbackRate)}
-              metaMono
-              onclick={() => {
-                moreOpen = false;
-                speedOpen = true;
-              }}
-            >
-              {#snippet leading()}<Icon name="gauge" size="md" />{/snippet}
-            </ListRow>
-            <ListRow
-              title="Sleep timer"
-              meta={
-                sleepTimer.mode === 'timed'
-                  ? fmtClock(sleepTimer.remainingSec)
-                  : sleepTimer.mode === 'chapter'
-                    ? 'End of chapter'
-                    : 'Off'
-              }
-              metaMono={sleepTimer.mode === 'timed'}
-              onclick={() => {
-                moreOpen = false;
-                sleepOpen = true;
-              }}
-            >
-              {#snippet leading()}<Icon name="moon" size="md" />{/snippet}
-            </ListRow>
-          </div>
-          <ToggleRow
-            label="Turn pages while listening"
-            bind:checked={prefs.autoFollow}
-          />
-        </div>
-      </section>
-    {/if}
-
-    {#if isAdmin && !isImported}
-      <section class="sheet-group" aria-labelledby="reader-more-narration">
-        <h3 id="reader-more-narration" class="sheet-group-label">Narration</h3>
-        <div class="sheet-list">
-          <ToggleRow
-            label="Continue with the rest of the book"
-            hint="When generating audio for a chapter, queue the remaining chapters automatically"
-            bind:checked={renderRestAfter}
-          />
-        </div>
-      </section>
-    {/if}
-
-    {#if detail}
-      <section class="sheet-group" aria-labelledby="reader-more-share">
-        <h3 id="reader-more-share" class="sheet-group-label">Share</h3>
-        <div class="sheet-list">
-          <ListRow
-            title={nativeShare ? 'Share book' : 'Copy book link'}
-            onclick={() => {
-              moreOpen = false;
-              void handleShareFromReader(false);
-            }}
-          >
-            {#snippet leading()}<Icon name={shareIcon} size="md" />{/snippet}
-          </ListRow>
-          {#if visibleChapter?.file}
-            <ListRow
-              title={nativeShare ? 'Share this chapter' : 'Copy chapter link'}
-              subtitle={visibleChapter.title || undefined}
-              onclick={() => {
-                moreOpen = false;
-                void handleShareFromReader(true);
-              }}
-            >
-              {#snippet leading()}<Icon name={shareIcon} size="md" />{/snippet}
-            </ListRow>
-          {/if}
-        </div>
-      </section>
-    {/if}
-
-    {#if offline.supported}
-      <section bind:this={offlineSectionEl} class="sheet-group" aria-labelledby="reader-more-device">
-        <h3 id="reader-more-device" class="sheet-group-label">This device</h3>
-        <div class="sheet-list">
-          {#if offlineDownload}
-            <div class="offline-progress-row">
-              <StatusLine
-                icon="download"
-                text={offlineDownload.currentLabel || 'Saving offline…'}
-              />
-              <Button variant="ghost" onclick={() => offline.cancelDownload(slug)}>Cancel</Button>
-            </div>
-          {:else if offlineInfo}
-            {@const offlineSummary =
-              offlineInfo.status === 'complete'
-                ? `${offlineInfo.expected_chapters > 0 ? `Saved (${offlineInfo.downloaded_chapters} ch)` : 'Saved (EPUB text)'} · ${fmtBytes(offlineInfo.total_bytes)}${playingFromOffline || usingOfflineEpub ? ' · Using local copy' : ''}`
-                : `Partial (${offlineInfo.downloaded_chapters}/${offlineInfo.expected_chapters} ch) · ${fmtBytes(offlineInfo.total_bytes)}${playingFromOffline || usingOfflineEpub ? ' · Using local copy' : ''}`}
-            {#if !offline.isOffline && offlineNeedsUpdate}
-              <ListRow
-                title={offlineInfo.status === 'partial' ? 'Resume offline download' : 'Update offline copy'}
-                subtitle={offlineSummary}
-                onclick={saveCurrentBookOffline}
-              >
-                {#snippet leading()}<Icon name="refresh" size="md" />{/snippet}
-              </ListRow>
-            {/if}
-            {#if offlineError}
-              <p class="sheet-error" role="alert">{offlineError}</p>
-            {/if}
-            <ListRow
-              title="Remove offline copy"
-              subtitle={offlineSummary}
-              onclick={requestRemoveBookOffline}
-            >
-              {#snippet leading()}<Icon name="trash" size="md" />{/snippet}
-            </ListRow>
-          {:else}
-            <ListRow
-              title={offline.isOffline ? 'Reconnect to save offline' : 'Save book offline'}
-              disabled={offline.isOffline}
-              onclick={saveCurrentBookOffline}
-            >
-              {#snippet leading()}<Icon name="download" size="md" />{/snippet}
-            </ListRow>
-            {#if offlineError}
-              <p class="sheet-error" role="alert">{offlineError}</p>
-            {/if}
-          {/if}
-        </div>
-      </section>
-    {/if}
-  </div>
-</Dialog>
+  <ReaderMoreSheet
+    bind:open={moreOpen}
+    slug={mountedSlug}
+    hasDetail={Boolean(detail)}
+    {visibleChapter}
+    {showTextOnlyFooter}
+    {hasPrevChapter}
+    {hasNextChapter}
+    hasBookmark={Boolean(currentBookmark)}
+    {isAdmin}
+    {isImported}
+    {hasAnyAudio}
+    canSwitchToPlayer={Boolean(onSwitchToPlayer)}
+    {switchingToPlayer}
+    playbackRate={prefs.playbackRate}
+    sleepMode={sleepTimer.mode}
+    sleepRemainingSec={sleepTimer.remainingSec}
+    bind:autoFollow={prefs.autoFollow}
+    bind:renderRestAfter
+    {nativeShare}
+    {shareIcon}
+    {offlineInfo}
+    {offlineDownload}
+    {offlineNeedsUpdate}
+    {playingFromOffline}
+    {usingOfflineEpub}
+    bind:offlineError
+    onStepChapter={(d) => stepChapter(d)}
+    onToggleBookmark={toggleBookmarkCurrent}
+    onFlagAudio={() => createQuickAnnotation('pronunciation_flag')}
+    onSwitchToPlayer={() => void switchToListenOnlyPlayer()}
+    onOpenSpeed={() => (speedOpen = true)}
+    onOpenSleep={() => (sleepOpen = true)}
+    onShare={(inc) => void handleShareFromReader(inc)}
+    onSaveOffline={saveCurrentBookOffline}
+    onRequestRemoveOffline={requestRemoveBookOffline}
+  />
 
 <ConfirmDialog
   bind:open={removeOfflineConfirmOpen}
@@ -4122,192 +3260,55 @@
   bind:open={sleepOpen}
   mode={sleepTimer.mode}
   remainingSec={sleepTimer.remainingSec}
-  showExtend={true}
   onOff={() => sleepTimer.clear(true)}
   onMinutes={(mins) => sleepTimer.setMinutes(mins)}
   onEndOfChapter={() => sleepTimer.setEndOfChapter()}
   onExtend={(mins) => sleepTimer.extend(mins)}
 />
 
-  <!-- In-Book Full-Text Search Side / Bottom Sheet -->
-  <Dialog
+  <ReaderSearchDialog
     bind:open={searchOpen}
-    title="Search book"
-    subtitle={
-      searchHits.length > 0
-        ? `${searchHits.length} ${searchHits.length === 1 ? 'match' : 'matches'}`
-        : undefined
-    }
-    placement="end"
-    onclose={handleSearchDialogClose}
-  >
-    <form
-      bind:this={searchFormEl}
-      class="search-form"
-      onsubmit={(e) => {
-        e.preventDefault();
-        runBookSearch();
-      }}
-    >
-      <div class="search-field-wrap">
-        <Field
-          label="Search text in this book"
-          hideLabel
-          type="search"
-          leadingIcon="search"
-          placeholder="Search text in this book…"
-          enterkeyhint="search"
-          autofocus
-          bind:value={searchQuery}
-          oninput={() => {
-            if (searchError) searchError = '';
-          }}
-        />
-      </div>
-      <Button variant="primary" type="submit" disabled={searching || !searchQuery.trim()}>
-        {searching ? '…' : 'Find'}
-      </Button>
-    </form>
+    {viewEl}
+    onJump={jumpToSearchCfi}
+    {onNotify}
+  />
 
-    <div class="search-results">
-      {#if searching && searchHits.length === 0}
-        <p class="search-empty">Searching book…</p>
-      {:else if searchError}
-        <p class="sheet-error" role="alert">{searchError}</p>
-      {:else if !searching && lastSearchedQuery && lastSearchedQuery === searchQuery.trim() && searchHits.length === 0}
-        <p class="search-empty">No matches found.</p>
-      {:else}
-        {#each searchHits as hit, i (hit.cfi + ':' + i)}
-          <button type="button" class="search-hit" onclick={() => jumpToSearchHit(hit)}>
-            {#if hit.label}
-              <span class="hit-label">{hit.label}</span>
-            {/if}
-            <span class="hit-excerpt">
-              {hit.before}<mark>{hit.match}</mark>{hit.after}
-            </span>
-          </button>
-        {/each}
-      {/if}
-    </div>
-  </Dialog>
-
-  <!-- Chapters Side / Bottom Sheet -->
   <Dialog
     bind:open={tocOpen}
     title="Chapters"
     subtitle={detail ? `${detail.chapters.length} ${detail.chapters.length === 1 ? 'chapter' : 'chapters'}` : undefined}
     placement="start"
   >
-    {#if showTocFilter}
-      <div class="toc-filter">
-        <Field
-          label="Filter chapters"
-          hideLabel
-          type="search"
-          leadingIcon="search"
-          placeholder="Filter chapters"
-          enterkeyhint="search"
-          bind:value={tocQuery}
-        />
-      </div>
-    {/if}
-
-    <div bind:this={tocListEl} class="toc-rows">
-      {#if filteredTocEntries.length === 0 && normalizedTocQuery}
-        <div class="toc-empty">
-          <p class="search-empty">No chapters match “{tocQuery.trim()}”.</p>
-          <Button variant="ghost" onclick={() => (tocQuery = '')}>Clear filter</Button>
-        </div>
-      {:else}
-        {#each filteredTocEntries as { ch, origIdx: i } (ch.file)}
-          {@const chFiles = trackFilesForChapter(ch.file)}
-          {@const chSaved = chFiles.length > 0 && chFiles.every((f) => localAudioFiles.has(f))}
-          {@const chAlign = alignByFile.get(ch.file)}
-          {@const durSec = chAlign && chAlign.duration_ms > 0 ? chAlign.duration_ms / 1000 : (ch.duration_ms || 0) / 1000}
-          {@const isCurrent = visibleChapter?.file === ch.file}
-          {@const hasActiveAudio = isCurrent && audioChapterFile === ch.file && durationSec > 0}
-          <ChapterRow
-            index={ch.index}
-            title={ch.title}
-            durationText={durSec > 0 ? fmtClock(durSec) : ch.rendered ? '' : 'Text only'}
-            monoDuration={durSec > 0}
-            current={isCurrent}
-            earlier={visibleChapterIdx >= 0 && i < visibleChapterIdx}
-            stateLine={
-              isCurrent
-                ? hasActiveAudio
-                  ? playing
-                    ? `Playing · ${fmtClock(currentSec)} of ${fmtClock(durationSec)}`
-                    : `Paused at ${fmtClock(currentSec)} of ${fmtClock(durationSec)}`
-                  : 'Current chapter'
-                : ''
-            }
-            progressPct={hasActiveAudio ? Math.round((currentSec / durationSec) * 100) : 0}
-            savedLocally={chSaved}
-            unavailableText={ch.rendered && offline.isOffline && !chSaved ? 'Not saved' : ''}
-            onclick={() => {
-              tocOpen = false;
-              if (ch.spine_indices?.length) goToChapter(ch);
-              if (alignByFile.has(ch.file) && isChapterPlayable(ch.file)) {
-                if (playing) loadAndPlayChapter(ch.file, 0);
-                else prepareAudioChapter(ch.file, 0);
-              }
-            }}
-          />
-        {/each}
-      {/if}
-    </div>
+    <PlayerChaptersList items={tocItems} scrollTrigger={tocScrollTrigger} stickyFilter />
   </Dialog>
 
-  <Dialog
+  <ReaderNoteDialog
     bind:open={noteOpen}
-    title={noteTarget?.existingId ? 'Edit note' : 'Add note'}
-    dismissible={!noteSaving}
-  >
-    {#if noteTarget}
-      <div class="note-dialog-body">
-        <p class="note-dialog-quote">“{noteTarget.text}”</p>
-        <Field
-          as="textarea"
-          label="Note"
-          hideLabel
-          rows={4}
-          placeholder="Write a note about this passage…"
-          autofocus
-          disabled={noteSaving}
-          bind:value={noteDraft}
-        />
-      </div>
-    {/if}
-    {#snippet footer()}
-      <Button variant="ghost" disabled={noteSaving} onclick={() => (noteOpen = false)}>Cancel</Button>
-      <Button
-        variant="primary"
-        disabled={noteSaving || (!noteTarget?.existingId && !noteDraft.trim())}
-        onclick={() => void saveSentenceNote()}
-      >
-        {noteSaving ? 'Saving…' : 'Save note'}
-      </Button>
-    {/snippet}
-  </Dialog>
+    quote={noteTarget?.text || ''}
+    editing={Boolean(noteTarget?.existingId)}
+    bind:noteDraft
+    saving={noteSaving}
+    onSave={saveSentenceNote}
+  />
 
 {#if isAdmin && !isImported}
   <QuickFixDialog
     bind:open={fixOpen}
-    {slug}
+    slug={mountedSlug}
     lang={detail?.config.lang || 'b'}
     chapterFile={fixChapterFile}
     chapterIndex={fixChapterIndex}
     segId={fixSegId}
     displayText={fixDisplayText}
     onSaved={onHotfixSaved}
+    onRestoreFocus={() => stageEl?.focus({ preventScroll: true })}
     {onNotify}
   />
 {/if}
 
 <AnnotationsDrawer
   bind:open={annOpen}
-  {slug}
+  slug={mountedSlug}
   {annotations}
   chapters={detail?.chapters || []}
   {isAdmin}
@@ -4336,18 +3337,6 @@
     background: var(--color-bg);
     color: var(--color-ink);
     font-family: var(--font-sans);
-  }
-
-  .r-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .r-top {
@@ -4517,102 +3506,6 @@
   .swatch-blue {
     background: var(--color-hl-blue-swatch);
   }
-  .search-form {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding-bottom: var(--space-3);
-    border-bottom: var(--border-hairline) solid var(--color-line);
-  }
-  .search-field-wrap {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-  .toc-filter {
-    position: sticky;
-    top: calc(var(--space-4) * -1);
-    z-index: 1;
-    background: var(--color-surface);
-    padding: var(--space-4) 0 var(--space-3);
-    margin: calc(var(--space-4) * -1) 0 0;
-  }
-  .toc-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-2);
-    padding: var(--space-4) 0;
-  }
-  .note-dialog-body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-  }
-  .note-dialog-quote {
-    margin: 0;
-    padding-left: var(--space-3);
-    border-left: var(--border-indicator) solid var(--color-line-strong);
-    font-family: var(--font-serif);
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    color: var(--color-ink-secondary);
-    overflow-wrap: break-word;
-  }
-  .search-results {
-    display: flex;
-    flex-direction: column;
-  }
-  .search-empty {
-    margin: 0;
-    padding: var(--space-4) 0;
-    font-size: var(--text-sm);
-    color: var(--color-ink-secondary);
-  }
-  .search-hit {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    width: 100%;
-    min-height: var(--tap-min);
-    padding: var(--space-3) 0;
-    border: 0;
-    border-bottom: var(--border-hairline) solid var(--color-line);
-    background: transparent;
-    color: var(--color-ink);
-    font-family: var(--font-sans);
-    text-align: left;
-    cursor: pointer;
-    touch-action: manipulation;
-    transition: background var(--duration-press) var(--ease-out);
-  }
-  .search-hit:last-child {
-    border-bottom: 0;
-  }
-  .search-hit:active {
-    background: var(--color-surface-subtle);
-  }
-  .search-hit:focus-visible {
-    outline: var(--border-indicator) solid var(--color-ink);
-    outline-offset: var(--focus-offset);
-    border-radius: var(--radius-sm);
-  }
-  .hit-label {
-    font-size: var(--text-xs);
-    line-height: var(--leading-snug);
-    color: var(--color-ink-tertiary);
-  }
-  .hit-excerpt {
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    color: var(--color-ink);
-  }
-  .hit-excerpt mark {
-    background: var(--color-selection);
-    color: var(--color-ink);
-    font-weight: var(--weight-semibold);
-    border-radius: var(--radius-sm);
-    padding: 0 var(--space-1);
-  }
   .r-stage {
     position: relative;
     flex: 1;
@@ -4718,89 +3611,6 @@
     .reader-shell.chrome-hidden .page-edge:hover {
       opacity: var(--opacity-press);
     }
-  }
-
-  .appear-body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-  }
-  .appear-slider {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
-  .appear-slider-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
-  .appear-slider-lbl {
-    font-size: var(--text-xs);
-    font-weight: var(--weight-semibold);
-    line-height: var(--leading-snug);
-    color: var(--color-ink-secondary);
-  }
-  .appear-slider-val {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    font-variant-numeric: tabular-nums;
-    color: var(--color-ink-tertiary);
-  }
-  .neutral-range {
-    appearance: none;
-    -webkit-appearance: none;
-    width: 100%;
-    height: var(--tap-min);
-    margin: 0;
-    padding: 0;
-    background: transparent;
-    cursor: pointer;
-    touch-action: pan-y;
-  }
-  .neutral-range:focus-visible {
-    outline: var(--border-indicator) solid var(--color-ink);
-    outline-offset: var(--focus-offset);
-    border-radius: var(--radius-sm);
-  }
-  .neutral-range::-webkit-slider-runnable-track {
-    height: var(--bar-height);
-    border-radius: var(--radius-sm);
-    background: linear-gradient(
-      to right,
-      var(--color-ink) 0%,
-      var(--color-ink) var(--pct, 0%),
-      var(--color-line) var(--pct, 0%),
-      var(--color-line) 100%
-    );
-  }
-  .neutral-range::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    appearance: none;
-    width: var(--space-4);
-    height: var(--space-4);
-    margin-top: calc((var(--space-4) - var(--bar-height)) / -2);
-    border-radius: var(--radius-lg);
-    background: var(--color-ink);
-    border: var(--border-indicator) solid var(--color-surface);
-  }
-  .neutral-range::-moz-range-track {
-    height: var(--bar-height);
-    border-radius: var(--radius-sm);
-    background: var(--color-line);
-  }
-  .neutral-range::-moz-range-progress {
-    height: var(--bar-height);
-    border-radius: var(--radius-sm);
-    background: var(--color-ink);
-  }
-  .neutral-range::-moz-range-thumb {
-    width: var(--space-4);
-    height: var(--space-4);
-    border-radius: var(--radius-lg);
-    background: var(--color-ink);
-    border: var(--border-indicator) solid var(--color-surface);
   }
 
   .sel-bar {
@@ -5134,9 +3944,6 @@
     .t-textonly-title {
       display: inline;
     }
-    .more-mob-only {
-      display: none;
-    }
     .t-row {
       flex-direction: row;
       flex-wrap: wrap;
@@ -5187,7 +3994,6 @@
   @media (hover: hover) and (pointer: fine) {
     .t-aux-btn:hover,
     .swatch-btn:hover,
-    .search-hit:hover,
     .sel-btn-secondary:hover {
       background: var(--color-surface-subtle);
       color: var(--color-ink);
@@ -5208,7 +4014,6 @@
     .t-aux-btn,
     .swatch-btn,
     .sel-btn,
-    .search-hit,
     .page-edge {
       transition-duration: 0.01ms;
     }
@@ -5218,52 +4023,5 @@
     .sel-btn:active {
       transform: none;
     }
-  }
-
-  .sheet-groups {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-5);
-  }
-  .sheet-group {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
-  .sheet-group-label {
-    margin: 0;
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    line-height: var(--leading-snug);
-    color: var(--color-ink-tertiary);
-  }
-  .sheet-list {
-    display: flex;
-    flex-direction: column;
-  }
-  .offline-progress-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
-    min-height: var(--tap-min);
-    padding: var(--space-2) 0;
-  }
-  .sheet-error {
-    margin: var(--space-2) 0 0;
-    font-size: var(--text-sm);
-    line-height: var(--leading-snug);
-    color: var(--color-danger);
-  }
-
-  @media (min-width: 640px) {
-    .more-mob-only,
-    .sheet-group.more-mob-only {
-      display: none;
-    }
-  }
-  .toc-rows {
-    display: flex;
-    flex-direction: column;
   }
 </style>

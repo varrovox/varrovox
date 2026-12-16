@@ -2,10 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  ACCEPTED_EBOOK_EXTENSIONS,
-  ACCEPTED_IMPORT_EXTENSIONS,
   classifyUploadFiles,
-  formatImportNotice,
   isSupportedEbookFilename,
   stripEbookExt,
 } from '../src/lib/importFormats.ts';
@@ -33,18 +30,6 @@ test('ebook filename helpers accept all reflowable ebooks, prose docs, and PDFs'
   for (const bad of ['comic.cbz', 'manga.cbr', 'archive.zip', 'malware.exe', 'audio.m4b']) {
     assert.equal(isSupportedEbookFilename(bad), false, `expected ${bad} not an ebook`);
   }
-
-  const importSet = new Set(ACCEPTED_IMPORT_EXTENSIONS.split(','));
-  for (const ext of ACCEPTED_EBOOK_EXTENSIONS.split(',')) {
-    assert.equal(isSupportedEbookFilename(`Sample${ext}`), true, `accept list ext ${ext} must be accepted`);
-    assert.equal(importSet.has(ext), true, `accept list ext ${ext} must be in ACCEPTED_IMPORT_EXTENSIONS`);
-  }
-});
-
-test('formatImportNotice tailors messages for EPUB, convertible ebooks, and PDFs', () => {
-  assert.equal(formatImportNotice('Dune.epub'), 'Adding Dune…');
-  assert.equal(formatImportNotice('Dune.azw3'), 'Converting and adding Dune…');
-  assert.match(formatImportNotice('Brief.pdf'), /Converting PDF.*review chapters before rendering/i);
 });
 
 test('classifyUploadFiles protects audiobook drops from companion PDFs/TXT clutter', () => {

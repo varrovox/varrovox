@@ -1,100 +1,14 @@
 package library
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 )
-
-var unsafePublishCharsRe = regexp.MustCompile(`[\\/:*?"<>|\x00-\x1f]`)
-
-// SafePublishName mirrors varrovox/package.py's safe_name() so Go and Python compute
-// identical, traversal-safe directory and file names.
-func SafePublishName(s string) string {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(s), ": ", " - ")
-	cleaned = unsafePublishCharsRe.ReplaceAllString(cleaned, "-")
-	cleaned = strings.Trim(cleaned, " .")
-	if cleaned == "" || cleaned == "." || cleaned == ".." {
-		return "book"
-	}
-	return cleaned
-}
-
-// FastFingerprintFile computes the same v1 fast fingerprint (size + first/last 64KB SHA-256)
-// used by the external library scanner so published_exports and scanner records match cleanly.
-func FastFingerprintFile(filePath string) (string, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	size := st.Size()
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "v1:%d:", size)
-	const sampleBytes = 64 * 1024
-	if size <= sampleBytes*2 {
-		if _, err := io.Copy(h, f); err != nil {
-			return "", err
-		}
-		return hex.EncodeToString(h.Sum(nil)), nil
-	}
-	buf := make([]byte, sampleBytes)
-	if n, err := io.ReadFull(f, buf); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return "", err
-	} else {
-		_, _ = h.Write(buf[:n])
-	}
-	if _, err := f.Seek(size-sampleBytes, io.SeekStart); err != nil {
-		return "", err
-	}
-	if n, err := io.ReadFull(f, buf); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return "", err
-	} else {
-		_, _ = h.Write(buf[:n])
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// ProbeDirWritable checks whether dir exists and allows creating/removing a temp file.
-func ProbeDirWritable(dir string) bool {
-	if strings.TrimSpace(dir) == "" {
-		return false
-	}
-	f, err := os.CreateTemp(dir, ".varrovox-write-probe-*")
-	if err != nil {
-		return false
-	}
-	name := f.Name()
-	_ = f.Close()
-	_ = os.Remove(name)
-	return true
-}
-
-func pathStrictlyInsideDir(rootRes, targetRes string) bool {
-	rel, err := filepath.Rel(rootRes, targetRes)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-}
-
-func pathAtOrInsideDir(rootRes, targetRes string) bool {
-	rel, err := filepath.Rel(rootRes, targetRes)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
-}
 
 // ActiveM4BPublishDir resolves the active external destination for generated M4B files:
 //  1. Enabled non-ebooks library_roots row with publish_target = 1 AND currently writable
@@ -111,7 +25,7 @@ func (s *Service) ActiveM4BPublishDir() (dir string, label string, ok bool) {
 				if err != nil {
 					continue
 				}
-				if ProbeDirWritable(resolved) {
+				if fsutil.ProbeDirWritable(resolved) {
 					return resolved, r.Name, true
 				}
 			}
@@ -119,7 +33,7 @@ func (s *Service) ActiveM4BPublishDir() (dir string, label string, ok bool) {
 	}
 	if strings.TrimSpace(s.ExportM4BDir) != "" {
 		if err := os.MkdirAll(s.ExportM4BDir, 0o755); err == nil {
-			if resolved, err := filepath.EvalSymlinks(s.ExportM4BDir); err == nil && ProbeDirWritable(resolved) {
+			if resolved, err := filepath.EvalSymlinks(s.ExportM4BDir); err == nil && fsutil.ProbeDirWritable(resolved) {
 				return resolved, "Export M4B Dir", true
 			}
 		}
@@ -127,7 +41,6 @@ func (s *Service) ActiveM4BPublishDir() (dir string, label string, ok bool) {
 	return "", "", false
 }
 
-// HasActiveM4BPublishDir reports whether an external writable M4B publish destination is configured.
 func (s *Service) HasActiveM4BPublishDir() bool {
 	_, _, ok := s.ActiveM4BPublishDir()
 	return ok
@@ -195,14 +108,14 @@ func (s *Service) PublishRootForPath(absPath string) string {
 				if err != nil {
 					continue
 				}
-				if pathStrictlyInsideDir(rootRes, resolved) {
+				if fsutil.PathStrictlyInsideDir(rootRes, resolved) {
 					return rootRes
 				}
 			}
 		}
 	}
 	if strings.TrimSpace(s.ExportM4BDir) != "" {
-		if expRes, err := filepath.EvalSymlinks(s.ExportM4BDir); err == nil && pathStrictlyInsideDir(expRes, resolved) {
+		if expRes, err := filepath.EvalSymlinks(s.ExportM4BDir); err == nil && fsutil.PathStrictlyInsideDir(expRes, resolved) {
 			return expRes
 		}
 	}
@@ -261,7 +174,7 @@ func friendlyVoiceLabel(voice string) string {
 		if len(part) > 3 && part[2] == '_' {
 			part = part[3:]
 		}
-		part = SafePublishName(part)
+		part = fsutil.SafePublishName(part)
 		if part == "" || part == "book" {
 			continue
 		}
@@ -282,24 +195,6 @@ func friendlyVoiceLabel(voice string) string {
 	return "Varrovox - " + strings.Join(names, " + ")
 }
 
-// SameFileOrPath reports whether a and b refer to the exact same path or underlying file
-// (handling case-insensitive APFS/SMB volumes cleanly).
-func SameFileOrPath(a, b string) bool {
-	ca, cb := filepath.Clean(strings.TrimSpace(a)), filepath.Clean(strings.TrimSpace(b))
-	if ca == "" || cb == "" {
-		return false
-	}
-	if ca == cb {
-		return true
-	}
-	if stA, errA := os.Stat(ca); errA == nil {
-		if stB, errB := os.Stat(cb); errB == nil && os.SameFile(stA, stB) {
-			return true
-		}
-	}
-	return false
-}
-
 // ensureNearestExistingParentInside checks that the deepest existing ancestor of candidatePath
 // resolves (via EvalSymlinks) to a directory inside rootRes, preventing symlink escape during writes.
 func ensureNearestExistingParentInside(rootRes, candidatePath string) error {
@@ -316,7 +211,7 @@ func ensureNearestExistingParentInside(rootRes, candidatePath string) error {
 			if resSt, sErr := os.Stat(res); sErr != nil || !resSt.IsDir() {
 				return fmt.Errorf("publish parent %q does not resolve to a directory", cur)
 			}
-			if !pathAtOrInsideDir(rootRes, res) {
+			if !fsutil.PathAtOrInsideDir(rootRes, res) {
 				return fmt.Errorf("publish path %q escapes publish root", candidatePath)
 			}
 			return nil
@@ -345,7 +240,7 @@ func (s *Service) ResolveM4BPublishDest(slug string, probeSlugTag func(path stri
 	var seriesIdx float64
 	var year int
 	if dir, bErr := s.BookDir(slug); bErr == nil {
-		if cfg, cErr := readBookToml(filepath.Join(dir, "book.toml")); cErr == nil {
+		if cfg, cErr := ReadBookToml(filepath.Join(dir, "book.toml")); cErr == nil {
 			author = cfg.Author
 			title = cfg.Title
 			year = cfg.Year
@@ -381,20 +276,20 @@ func (s *Service) ResolveM4BPublishDest(slug string, probeSlugTag func(path stri
 		title = slug
 	}
 
-	safeAuthor := SafePublishName(author)
-	safeTitle := SafePublishName(title)
+	safeAuthor := fsutil.SafePublishName(author)
+	safeTitle := fsutil.SafePublishName(title)
 	bookFolder := safeTitle
 	if year > 0 {
-		bookFolder = SafePublishName(fmt.Sprintf("%s (%d)", title, year))
+		bookFolder = fsutil.SafePublishName(fmt.Sprintf("%s (%d)", title, year))
 	}
 	targetDir := filepath.Join(publishDir, safeAuthor, bookFolder)
 	if strings.TrimSpace(series) != "" {
-		safeSeries := SafePublishName(series)
+		safeSeries := fsutil.SafePublishName(series)
 		if seriesIdx > 0 {
 			if seriesIdx == float64(int(seriesIdx)) {
-				bookFolder = SafePublishName(fmt.Sprintf("%02d - %s", int(seriesIdx), bookFolder))
+				bookFolder = fsutil.SafePublishName(fmt.Sprintf("%02d - %s", int(seriesIdx), bookFolder))
 			} else {
-				bookFolder = SafePublishName(fmt.Sprintf("%g - %s", seriesIdx, bookFolder))
+				bookFolder = fsutil.SafePublishName(fmt.Sprintf("%g - %s", seriesIdx, bookFolder))
 			}
 		}
 		targetDir = filepath.Join(publishDir, safeAuthor, safeSeries, bookFolder)
@@ -423,7 +318,6 @@ func (s *Service) ResolveM4BPublishDest(slug string, probeSlugTag func(path stri
 		if st.IsDir() || (st.Mode()&os.ModeSymlink != 0) {
 			return false, nil
 		}
-		// Check embedded varrovox_slug provenance tag first.
 		if probeSlugTag != nil {
 			if tagSlug, pErr := probeSlugTag(candidate); pErr == nil && strings.TrimSpace(tagSlug) != "" {
 				return strings.TrimSpace(tagSlug) == slug, nil
@@ -431,8 +325,8 @@ func (s *Service) ResolveM4BPublishDest(slug string, probeSlugTag func(path stri
 		}
 		// Fallback when no tag was found (e.g. mocked worker or legacy M4B): only replace if
 		// published_exports points to this exact file AND its on-disk fingerprint is untouched.
-		if prevPubDest != "" && SameFileOrPath(candidate, prevPubDest) && prevPubFP != "" {
-			if curFP, fErr := FastFingerprintFile(candidate); fErr == nil && curFP == prevPubFP {
+		if prevPubDest != "" && fsutil.SameFileOrPath(candidate, prevPubDest) && prevPubFP != "" {
+			if curFP, fErr := fsutil.FastFingerprintFile(candidate); fErr == nil && curFP == prevPubFP {
 				return true, nil
 			}
 		}

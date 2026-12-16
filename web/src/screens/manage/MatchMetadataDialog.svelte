@@ -2,7 +2,7 @@
   import { tick, untrack } from 'svelte';
   import { api, type BookDetail, type MetadataCandidate } from '../../lib/api';
   import { pushBackLayer } from '../../lib/backStack';
-  import { focusIsLost } from '../../lib/ui/focus';
+  import { focusIsLost } from '../../lib/focus';
   import {
     buildApplyMetadataPayload,
     buildMatchReviewRows,
@@ -11,21 +11,20 @@
     formatCandidateSeries,
     type MatchFieldChecks,
   } from '../../lib/manage';
-  import { displayBookTitle } from '../../lib/shelf';
+  import { displayBookTitle, isIMEComposing } from '../../lib/format';
   import {
     Button,
     Cover,
     Dialog,
     Field,
-    Select,
     Skeleton,
     ToggleRow,
-    type SelectOption,
+    type FieldOption,
   } from '../../lib/ui';
 
   type Provider = 'all' | 'audible' | 'apple' | 'openlibrary';
 
-  const SOURCE_OPTIONS: readonly SelectOption[] = [
+  const SOURCE_OPTIONS: readonly FieldOption[] = [
     { value: 'all', label: 'All sources' },
     { value: 'audible', label: 'Audible' },
     { value: 'apple', label: 'Apple Books' },
@@ -41,6 +40,7 @@
 
   let { open = $bindable(false), detail, onApplied, onNotify }: Props = $props();
 
+  let dialogRef = $state<Dialog | null>(null);
   let scopeEl = $state<HTMLDivElement | null>(null);
   let queryWrapEl = $state<HTMLDivElement | null>(null);
   let reviewHeadingEl = $state<HTMLHeadingElement | null>(null);
@@ -72,7 +72,6 @@
     description: false,
   });
 
-  let dialogBackTick = $state(0);
   let reviewBackTick = $state(0);
   let searchSeq = 0;
   let enrichSeq = 0;
@@ -92,18 +91,6 @@
   let selectedFieldCount = $derived(
     reviewRows.filter((row) => applyFields[row.key]).length
   );
-
-  $effect(() => {
-    void dialogBackTick;
-    if (!open) return;
-    return pushBackLayer(() => {
-      if (applying) {
-        dialogBackTick++;
-        return;
-      }
-      open = false;
-    });
-  });
 
   $effect(() => {
     void reviewBackTick;
@@ -152,9 +139,12 @@
     await tick();
     const btn =
       scopeEl?.querySelector<HTMLElement>(`[data-match-result-idx="${lastResultIdx}"]`) ??
-      scopeEl?.querySelector<HTMLElement>('[data-match-result-idx]') ??
-      scopeEl?.querySelector<HTMLElement>('dialog[open] .vv-dialog-title');
-    btn?.focus({ preventScroll: true });
+      scopeEl?.querySelector<HTMLElement>('[data-match-result-idx]');
+    if (btn) {
+      btn.focus({ preventScroll: true });
+    } else {
+      dialogRef?.focusTitle();
+    }
   }
 
   function handleWindowKeydownCapture(e: KeyboardEvent) {
@@ -205,7 +195,7 @@
   }
 
   function handleSearchKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !searching) {
+    if (e.key === 'Enter' && !isIMEComposing(e) && !searching) {
       e.preventDefault();
       void runSearch();
     }
@@ -308,11 +298,13 @@
 
 <div class="mm-sheet-scope" bind:this={scopeEl}>
   <Dialog
+    bind:this={dialogRef}
     bind:open
     title="Match metadata"
     subtitle={bookDisplayTitle}
     placement="end"
-    dismissible={!applying}
+    width="wide"
+    busy={applying}
     footer={selected ? reviewFooter : undefined}
   >
     {#if selected}
@@ -409,7 +401,8 @@
 
           <div class="mm-search-row">
             <div class="mm-source-wrap">
-              <Select
+              <Field
+                as="select"
                 label="Source"
                 options={SOURCE_OPTIONS}
                 bind:value={provider}
@@ -491,7 +484,7 @@
 
 <style>
   .mm-sheet-scope {
-    --dialog-side-w: var(--dialog-side-w-wide);
+    display: contents;
   }
 
   .mm-search-pane {

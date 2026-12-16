@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 // Minimal synchronous-microtask in-memory IndexedDB shim so offlineDb.ts
@@ -105,9 +105,20 @@ function installFakeIndexedDB() {
       return req;
     },
   };
+  return {
+    clearStores() {
+      for (const s of stores.values()) {
+        s.rows.clear();
+      }
+    },
+  };
 }
 
-installFakeIndexedDB();
+const fakeIdb = installFakeIndexedDB();
+
+beforeEach(() => {
+  fakeIdb.clearStores();
+});
 
 const {
   idbDeleteSyncOpIfUnchanged,
@@ -154,6 +165,16 @@ test('idbUpdateBook performs atomic read-modify-write', async () => {
   // Returning null leaves existing row untouched
   const untouched = await idbUpdateBook('demo', () => null);
   assert.equal(untouched, null);
+  assert.equal((await idbGetBook('demo'))?.total_bytes, 250);
+
+  // Throwing inside updater aborts the transaction and leaves stored row intact
+  await assert.rejects(
+    () =>
+      idbUpdateBook('demo', () => {
+        throw new Error('updater failed');
+      }),
+    /updater failed/
+  );
   assert.equal((await idbGetBook('demo'))?.total_bytes, 250);
 });
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -38,6 +39,7 @@ func fakeJPEGBytes() []byte {
 
 func TestSearchMetadataAndAudnexusEnrichment(t *testing.T) {
 	svc := New(config.Config{CacheDir: t.TempDir()}, nil)
+	defer svc.Close()
 	svc.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			switch {
@@ -118,6 +120,7 @@ func TestSearchMetadataAndAudnexusEnrichment(t *testing.T) {
 
 func TestBestMetadataMatchSkipsNonBookMedia(t *testing.T) {
 	svc := New(config.Config{CacheDir: t.TempDir()}, nil)
+	defer svc.Close()
 	var httpCalls atomic.Int32
 	svc.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -144,6 +147,7 @@ func TestBestMetadataMatchSkipsNonBookMedia(t *testing.T) {
 
 func TestDownloadCoverImageValidation(t *testing.T) {
 	svc := New(config.Config{CacheDir: t.TempDir()}, nil)
+	defer svc.Close()
 	jpegData := fakeJPEGBytes()
 	svc.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -175,6 +179,7 @@ func TestDownloadCoverImageValidation(t *testing.T) {
 
 func TestRealWorldMatchingGaps(t *testing.T) {
 	svc := New(config.Config{CacheDir: t.TempDir()}, nil)
+	defer svc.Close()
 	svc.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			q := strings.ToLower(r.URL.Query().Get("keywords") + r.URL.Query().Get("term"))
@@ -279,6 +284,7 @@ func TestRealWorldMatchingGaps(t *testing.T) {
 
 func TestOriginalPublishYearPreferredOverReissue(t *testing.T) {
 	svc := New(config.Config{CacheDir: t.TempDir()}, nil)
+	defer svc.Close()
 	svc.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			switch {
@@ -336,6 +342,7 @@ func TestOriginalPublishYearPreferredOverReissue(t *testing.T) {
 
 func TestLookupSeriesOrderCanonicalAndMismatch(t *testing.T) {
 	svc := New(config.Config{CacheDir: t.TempDir()}, nil)
+	defer svc.Close()
 	svc.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			q := strings.ToLower(r.URL.Query().Get("keywords") + " " + r.URL.Query().Get("q"))
@@ -375,7 +382,7 @@ func TestLookupSeriesOrderCanonicalAndMismatch(t *testing.T) {
 		}),
 	}
 
-	prev, err := svc.LookupSeriesOrder(context.Background(), "Redwall", []SeriesOrderBookInput{
+	prev, err := svc.LookupSeriesOrder(context.Background(), "Redwall", []model.SeriesOrderBookInput{
 		{BookSlug: "lord-brocktree", Title: "Lord Brocktree", Author: "Brian Jacques", CurrentSequence: 1, CurrentYear: 2000},
 		{BookSlug: "redwall", Title: "Redwall", Author: "Brian Jacques", CurrentSequence: 9, CurrentYear: 2025},
 		{BookSlug: "the-long-patroll", Title: "The Long Patroll", Author: "Brian Jacques", CurrentSequence: 12, CurrentYear: 0},
@@ -401,7 +408,7 @@ func TestLookupSeriesOrderCanonicalAndMismatch(t *testing.T) {
 	}
 
 	// Sub-series mismatch should be flagged, not silently overwritten
-	enderPrev, err := svc.LookupSeriesOrder(context.Background(), "Ender's Game", []SeriesOrderBookInput{
+	enderPrev, err := svc.LookupSeriesOrder(context.Background(), "Ender's Game", []model.SeriesOrderBookInput{
 		{BookSlug: "enders-shadow", Title: "Ender's Shadow", Author: "Orson Scott Card", CurrentSequence: 1, CurrentYear: 1999},
 	})
 	if err != nil || len(enderPrev.Items) != 1 {

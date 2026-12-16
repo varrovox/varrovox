@@ -1,8 +1,6 @@
-export interface EPUBManifest {
-  version: string;
-  sizes: Record<string, number>;
-  inline: Record<string, string>;
-}
+import type { EPUBManifest } from './api/types.ts';
+
+export type { EPUBManifest };
 
 export interface RemoteEPUBLoader {
   loadText(name: string): Promise<string | null>;

@@ -1,11 +1,11 @@
 <script lang="ts">
   import { tick, type Snippet } from 'svelte';
-  import { parseRouteHash } from '../lib/readerSync';
+  import { handleNavLink, parseRouteHash } from '../lib/router';
   import { getRouteSignals } from '../lib/routeSignals';
   import { routeEntityKey } from '../lib/routeTitle';
   import { Icon, Skeleton } from '../lib/ui';
   import type { IconName } from '../lib/ui/icons';
-  import DetailState from '../screens/detail/DetailState.svelte';
+  import DetailState from './DetailState.svelte';
 
   interface Props {
     title: string;
@@ -90,13 +90,6 @@
   export function getPageEl(): HTMLDivElement | null {
     return pageEl;
   }
-
-  function handleItemClick(e: MouseEvent) {
-    if (!onOpenItem) return;
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    onOpenItem();
-  }
 </script>
 
 <div class={['mp-page', { 'mp-page-bar': hasBottomBar }]} bind:this={pageEl}>
@@ -114,7 +107,7 @@
     <p class="mp-offline">{offlineMessage}</p>
   {:else if loading && !hasData && !loadError}
     <div class="mp-loading" role="status" aria-busy="true">
-      <span class="mp-sr-only">{loadingLabel}</span>
+      <span class="sr-only">{loadingLabel}</span>
       <Skeleton variant="line" width="title" size="md" />
       <div class="mp-sk-item">
         <div class="mp-sk-thumb">
@@ -154,7 +147,7 @@
     <header class="mp-head">
       <h1 class="mp-title" tabindex="-1" bind:this={headingEl}>{title}</h1>
       {#if itemTitle && itemHref}
-        <a class="mp-item-row" href={itemHref} onclick={handleItemClick}>
+        <a class="mp-item-row" href={itemHref} onclick={(e) => handleNavLink(e, onOpenItem)}>
           {#if itemMedia}
             {@render itemMedia()}
           {/if}
@@ -312,18 +305,6 @@
     flex-direction: column;
     gap: var(--space-5);
     padding: var(--space-2) 0;
-  }
-
-  .mp-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .mp-sk-item {

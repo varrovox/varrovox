@@ -1,7 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type { SeriesOrderPreview, SeriesOrderSuggestion } from '../../lib/api';
-  import { pushBackLayer } from '../../lib/backStack';
   import {
     DEFAULT_ORGANIZE_LIST_LIMIT,
     formatOrderNumberDisplay,
@@ -37,13 +36,6 @@
     } else if (!open && wasOpen) {
       wasOpen = false;
     }
-  });
-
-  $effect(() => {
-    if (!open) return;
-    return pushBackLayer(() => {
-      open = false;
-    });
   });
 
   let summaryLine = $derived.by(() => {
@@ -109,14 +101,14 @@
   </div>
 {/snippet}
 
-<div class="sos-scope">
-  <Dialog
-    bind:open
-    title="Order found online"
-    subtitle={seriesName}
-    placement="end"
-    footer={dialogFooter}
-  >
+<Dialog
+  bind:open
+  title="Order found online"
+  subtitle={seriesName}
+  placement="end"
+  width="wide"
+  footer={dialogFooter}
+>
     {#if preview}
       <div class="sos-body">
         <p class="sos-summary">{summaryLine}</p>
@@ -188,14 +180,9 @@
         {/if}
       </div>
     {/if}
-  </Dialog>
-</div>
+</Dialog>
 
 <style>
-  .sos-scope {
-    --dialog-side-w: var(--dialog-side-w-wide);
-  }
-
   .sos-body {
     display: flex;
     flex-direction: column;

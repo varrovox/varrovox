@@ -6,20 +6,6 @@ import {
   stripEbookExt,
 } from './importFormats';
 
-export {
-  ACCEPTED_EBOOK_EXTENSIONS,
-  ACCEPTED_IMPORT_EXTENSIONS,
-  AUDIO_EXT_RE,
-  COVER_EXT_RE,
-  EBOOK_EXT_RE,
-  PDF_EXT_RE,
-  STRICT_EBOOK_EXT_RE,
-  classifyUploadFiles,
-  formatImportNotice,
-  isSupportedEbookFilename,
-  stripEbookExt,
-} from './importFormats';
-
 export interface ImportFilesCallbacks {
   onStart?: () => void;
   onProgress?: (label: string) => void;

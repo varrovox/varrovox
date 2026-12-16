@@ -2,7 +2,8 @@
   import { tick } from 'svelte';
   import { api, jobKindLabel, type BookDetail, type JobRow } from '../../lib/api';
   import { formatGenerateMissingLabel, type ManageAudioState } from '../../lib/manageAudio';
-  import { Button, ConfirmDialog, ProgressBar, ToggleRow, focusIsLost } from '../../lib/ui';
+  import { Button, ConfirmDialog, ToggleRow, focusIsLost } from '../../lib/ui';
+  import JobProgressCard from '../../components/JobProgressCard.svelte';
 
   interface Props {
     slug: string;
@@ -67,14 +68,7 @@
   // Restore focus to the Audio section heading when the active job finishes/cancels and removes Stop.
   $effect(() => {
     const hasJob = Boolean(activeJob);
-    if (hadActiveJob && !hasJob) {
-      refocusOnJobClear = false;
-      void tick().then(() => {
-        if (focusIsLost()) {
-          headingEl?.focus({ preventScroll: true });
-        }
-      });
-    } else if (refocusOnJobClear && !hasJob) {
+    if ((hadActiveJob || refocusOnJobClear) && !hasJob) {
       refocusOnJobClear = false;
       void tick().then(() => {
         if (focusIsLost()) {
@@ -85,15 +79,6 @@
     hadActiveJob = hasJob;
   });
 
-  let jobProgressPct = $derived(
-    activeJob ? Math.max(0, Math.min(100, Math.round(activeJob.progress_pct || 0))) : 0
-  );
-  let jobIndeterminate = $derived(
-    Boolean(activeJob && (activeJob.status === 'queued' || jobProgressPct <= 0))
-  );
-  let jobLabel = $derived(
-    activeJob ? activeJob.progress_msg || jobKindLabel(activeJob.kind, true) : ''
-  );
   let generateMissingButtonLabel = $derived.by(() => {
     if (isFirstTimeSetup && llmEnabled && autoPrep) {
       return voiceName.trim() ? `Auto-prep & generate with ${voiceName.trim()}` : 'Auto-prep & generate';
@@ -149,21 +134,14 @@
 
   async function confirmRegenerateAll() {
     actionError = '';
-    try {
-      if (onBeforeRender) {
-        const savedOk = await onBeforeRender();
-        if (!savedOk) return;
-      }
-      const job = await api.startRender(slug, undefined);
-      onJobCreated?.(job);
-      onRenderStarted();
-      onNotify('Generating audio for all chapters.');
-    } catch (e: unknown) {
-      const msg = e instanceof Error && e.message ? e.message : 'Could not start audio generation.';
-      actionError = msg;
-      onNotify(msg, true);
-      throw e;
+    if (onBeforeRender) {
+      const savedOk = await onBeforeRender();
+      if (!savedOk) return;
     }
+    const job = await api.startRender(slug, undefined);
+    onJobCreated?.(job);
+    onRenderStarted();
+    onNotify('Generating audio for all chapters.');
   }
 
   async function handleSyncClick() {
@@ -229,24 +207,20 @@
   {/if}
 
   {#if activeJob}
-    <div class="as-job" role="status" aria-live="polite">
-      <div class="as-job-head">
-        <span class="as-job-msg">{jobLabel}</span>
-        {#if !jobIndeterminate}
-          <span class="as-job-pct">{jobProgressPct}%</span>
-        {/if}
-      </div>
-      <ProgressBar
-        tone="neutral"
-        value={jobProgressPct}
-        indeterminate={jobIndeterminate}
-        label={jobLabel || 'Audio job progress'}
-      />
-      <div class="as-job-actions">
-        <Button variant="ghost" busy={stoppingJob} onclick={() => void handleStopJob()}>
-          {stoppingJob ? 'Stopping…' : 'Stop'}
-        </Button>
-      </div>
+    <div class="as-job">
+      <JobProgressCard
+        job={activeJob}
+        fallbackMessage={jobKindLabel(activeJob.kind, true)}
+        label="Audio job progress"
+      >
+        {#snippet actions()}
+          <div class="as-job-actions">
+            <Button variant="ghost" busy={stoppingJob} onclick={() => void handleStopJob()}>
+              {stoppingJob ? 'Stopping…' : 'Stop'}
+            </Button>
+          </div>
+        {/snippet}
+      </JobProgressCard>
     </div>
   {:else if audioState.canGenerateMissing}
     <div class="as-actions">
@@ -344,35 +318,7 @@
   }
 
   .as-job {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
     padding-top: var(--space-1);
-  }
-
-  .as-job-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
-
-  .as-job-msg {
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    line-height: var(--leading-snug);
-    color: var(--color-ink-secondary);
-    min-width: 0;
-    overflow-wrap: break-word;
-  }
-
-  .as-job-pct {
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    color: var(--color-ink-secondary);
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
   }
 
   .as-job-actions {

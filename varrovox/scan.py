@@ -6,23 +6,16 @@ Writes both human-readable `<book>/scan.txt` and complete untruncated `<book>/sc
 """
 from __future__ import annotations
 
-import json
 import re
 import sys
 from collections import defaultdict
 
-from .book import Book
-from .render import voice_for
-from .text import parse_script_blocks
+from .book import Book, atomic_write_json, atomic_write_text, emit_event, load_segments_index
+from .heteronyms import HETERONYMS
+from .phonemes import strip_links
+from .text import Lexicon, parse_script_blocks
+from .tts import track_g2p_fallbacks, voice_for
 
-HETERONYMS = set("""
-read lead leads live lives tear tears torn wind winds wound close closer closes minute bow bows row rows
-object objects present record records content desert refuse produce project separate does bass dove
-sow polish invalid use used excuse permit subject conduct contract increase perfect progress address
-estimate moderate deliberate alternate graduate associate digest compact conflict contest convert
-entrance extract insult reject upset putting putt putts putted putter putters teardown lie lies lay
-console tee tees break breaks line lines green greens spin stroke drive drives iron irons wedge
-""".split())
 REFS = re.compile(
     r"\(\d+\)|\bphoto(graph)?s?\b|\bfig(ure|\.)\s*\d|\bpage\s+\d|\bsee (above|below)\b|"
     r"\bpictured\b|\bshown (here|above|below)\b|\billustrat",
@@ -43,18 +36,9 @@ def scan(book: Book, json_output: bool = False, tts=None) -> dict:
     if tts is None:
         tts, lex = voice_for(book)
     else:
-        from .text import Lexicon
         lex = Lexicon(book.lexicon_paths(), book.meta["lang"])
-    g2p = tts.g2p_pipe.g2p
-    fallback_words: set[str] = set()
-    real_fallback = g2p.fallback
-    if real_fallback:  # record words misaki hands to espeak (not in its dictionaries)
-        g2p.fallback = lambda tk: (fallback_words.add(tk.text), real_fallback(tk))[1]
 
-    known_seg_ids: set[str] = set()
-    if book.segments_path.exists():
-        seg_doc = json.loads(book.segments_path.read_text(encoding="utf-8"))
-        known_seg_ids = {s["id"] for s in seg_doc.get("segments", [])}
+    known_seg_ids = set(load_segments_index(book).keys())
 
     unknown: dict[str, dict] = defaultdict(lambda: {"n": 0, "ps": set(), "ctx": "", "occurrences": []})
     hetero: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
@@ -64,7 +48,7 @@ def scan(book: Book, json_output: bool = False, tts=None) -> dict:
     seen_script_ids: dict[str, str] = {}
     id_issues: list[dict] = []
 
-    try:
+    with track_g2p_fallbacks(tts) as fallback_words:
         for ch in book.chapters:
             tag = ch["file"].split("-", 1)[0] or ch["file"][:2]
             ch_file = ch["file"]
@@ -90,7 +74,7 @@ def scan(book: Book, json_output: bool = False, tts=None) -> dict:
                     spoken = lex.apply(ln.text, is_heading=(blk.kind in ("heading", "subheading")))
                     fallback_words.clear()
                     tokens, _ = tts.phonemize(spoken)
-                    plain = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", spoken)
+                    plain = strip_links(spoken)
                     seen = defaultdict(int)
                     for tk in tokens:
                         w = tk.text
@@ -160,10 +144,6 @@ def scan(book: Book, json_output: bool = False, tts=None) -> dict:
                             "context": ctx,
                             "display": f"[{tag}] {ctx}",
                         })
-    finally:
-        # Always restore original g2p.fallback so warm worker g2p_pipe isn't leaked on exception
-        if real_fallback:
-            g2p.fallback = real_fallback
 
     if id_issues:
         print(
@@ -171,7 +151,6 @@ def scan(book: Book, json_output: bool = False, tts=None) -> dict:
             file=sys.stderr,
         )
 
-    # Human-readable scan.txt
     out = [
         f"# Scan: {book.meta['title']}  (voice {book.meta['voice']}, lang {book.meta['lang']}, "
         f"{len(lex.entries)} lexicon entries)",
@@ -195,9 +174,8 @@ def scan(book: Book, json_output: bool = False, tts=None) -> dict:
         out += ["", f"## Segment ID issues ({len(id_issues)})"] + [
             f"{iss['kind']:14s} {iss['id']:14s} {iss['chapter_file']}" for iss in id_issues
         ]
-    (book.dir / "scan.txt").write_text("\n".join(out) + "\n", encoding="utf-8")
+    atomic_write_text(book.dir / "scan.txt", "\n".join(out) + "\n")
 
-    # Complete untruncated machine-readable scan.json for Phase 2 Go Studio
     scan_json = {
         "version": 1,
         "title": book.meta["title"],
@@ -249,7 +227,7 @@ def scan(book: Book, json_output: bool = False, tts=None) -> dict:
         ],
         "id_issues": id_issues,
     }
-    book.scan_json_path.write_text(json.dumps(scan_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(book.scan_json_path, scan_json)
 
     summary = {
         "event": "scan_done",
@@ -263,7 +241,7 @@ def scan(book: Book, json_output: bool = False, tts=None) -> dict:
         "scan_json": str(book.scan_json_path),
     }
     if json_output:
-        print(json.dumps(summary, ensure_ascii=False), flush=True)
+        emit_event(summary)
     else:
         print(
             f"{len(unknown)} unknown words, {len(hetero)} heteronyms, {len(numeric)} numbers/acronyms, "

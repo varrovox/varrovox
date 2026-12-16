@@ -12,8 +12,9 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 )
 
 const (
@@ -21,7 +22,6 @@ const (
 	maxEPUBEntryReadBytes       = 64 << 20  // 64 MiB cap per single entry read
 )
 
-// ErrInvalidEPUBPath reports an invalid or traversal-attempting EPUB internal entry path.
 var ErrInvalidEPUBPath = errors.New("invalid epub entry path")
 
 // EPUBManifest describes the entry sizes and small bootstrap XML documents inside a book's
@@ -33,7 +33,7 @@ type EPUBManifest struct {
 }
 
 // EnsureSegmentedEPUB builds (or returns cached) an audio-free EPUB containing original assets
-// plus Milestone 1's pre-segmented `xhtml/` spine files (`<span id="pXXX-sYYYY">`) so `foliate-js`
+// plus pre-segmented `xhtml/` spine files (`<span id="pXXX-sYYYY">`) so `foliate-js`
 // can render authentic publisher layout while streaming `.m4a` chapter audio independently.
 func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 	dir, err := s.BookDir(slug)
@@ -43,7 +43,7 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 	origPath, origErr := s.ResolveOriginalEPUB(slug)
 	xhtmlDir := filepath.Join(dir, "xhtml")
 	segJSON := filepath.Join(dir, "segments.json")
-	if origErr != nil || !fileExists(origPath) || !fileExists(segJSON) {
+	if origErr != nil || !fsutil.FileExists(origPath) || !fsutil.FileExists(segJSON) {
 		return "", fmt.Errorf("book %q does not have segmented XHTML (re-extract with varrovox extract)", slug)
 	}
 
@@ -96,24 +96,31 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 	}
 	tmpName := tmp.Name()
 	zw := zip.NewWriter(tmp)
+	zwClosed := false
+	tmpClosed := false
+	committed := false
+	defer func() {
+		if !zwClosed {
+			_ = zw.Close()
+		}
+		if !tmpClosed {
+			_ = tmp.Close()
+		}
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
 
-	// 1. mimetype MUST be first and uncompressed per OCF spec
+	// 1. mimetype MUST be first and uncompressed per OCF spec.
 	mh := &zip.FileHeader{Name: "mimetype", Method: zip.Store}
 	mw, err := zw.CreateHeader(mh)
 	if err != nil {
-		zw.Close()
-		tmp.Close()
-		os.Remove(tmpName)
 		return "", err
 	}
 	if _, err := mw.Write([]byte("application/epub+zip")); err != nil {
-		zw.Close()
-		tmp.Close()
-		os.Remove(tmpName)
 		return "", err
 	}
 
-	// 2. Copy remaining entries, substituting pre-segmented XHTML where present
 	for _, f := range srcZip.File {
 		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") {
 			continue
@@ -127,57 +134,41 @@ func (s *Service) EnsureSegmentedEPUB(slug string) (string, error) {
 		}
 		w, err := zw.CreateHeader(hdr)
 		if err != nil {
-			zw.Close()
-			tmp.Close()
-			os.Remove(tmpName)
 			return "", err
 		}
 		if replPath, ok := replacements[f.Name]; ok {
 			raw, err := os.ReadFile(replPath)
 			if err != nil {
-				zw.Close()
-				tmp.Close()
-				os.Remove(tmpName)
 				return "", err
 			}
 			if _, err := w.Write(raw); err != nil {
-				zw.Close()
-				tmp.Close()
-				os.Remove(tmpName)
 				return "", err
 			}
 			continue
 		}
 		rc, err := f.Open()
 		if err != nil {
-			zw.Close()
-			tmp.Close()
-			os.Remove(tmpName)
 			return "", err
 		}
 		_, copyErr := io.Copy(w, rc)
 		rc.Close()
 		if copyErr != nil {
-			zw.Close()
-			tmp.Close()
-			os.Remove(tmpName)
 			return "", copyErr
 		}
 	}
 
+	zwClosed = true
 	if err := zw.Close(); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
 		return "", err
 	}
+	tmpClosed = true
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
 		return "", err
 	}
 	if err := os.Rename(tmpName, outPath); err != nil {
-		os.Remove(tmpName)
 		return "", err
 	}
+	committed = true
 	return outPath, nil
 }
 
@@ -223,21 +214,6 @@ func readZipFileLimited(f *zip.File, maxBytes int64) ([]byte, bool, error) {
 
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
-func decodeUTF16Bytes(raw []byte, littleEndian bool) string {
-	if len(raw)%2 == 1 {
-		raw = raw[:len(raw)-1]
-	}
-	u16 := make([]uint16, len(raw)/2)
-	for i := 0; i < len(u16); i++ {
-		if littleEndian {
-			u16[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
-		} else {
-			u16[i] = uint16(raw[2*i])<<8 | uint16(raw[2*i+1])
-		}
-	}
-	return string(utf16.Decode(u16))
-}
-
 // decodeInlineEPUBText decodes a bootstrap XML entry into a BOM-free UTF-8 string matching
 // WHATWG TextDecoder / Blob.text() semantics. Preserving a raw UTF-8 BOM in manifest.inline
 // JSON causes WebKit's DOMParser (Safari / iOS) to reject <?xml ...?> with
@@ -246,9 +222,9 @@ func decodeInlineEPUBText(raw []byte) (string, bool) {
 	var s string
 	switch {
 	case len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE:
-		s = decodeUTF16Bytes(raw[2:], true)
+		s = string(fsutil.DecodeUTF16Bytes(raw[2:], true))
 	case len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF:
-		s = decodeUTF16Bytes(raw[2:], false)
+		s = string(fsutil.DecodeUTF16Bytes(raw[2:], false))
 	default:
 		raw = bytes.TrimPrefix(raw, utf8BOM)
 		if !utf8.Valid(raw) {
@@ -261,40 +237,6 @@ func decodeInlineEPUBText(raw []byte) (string, bool) {
 		s = trimmed
 	}
 	return s, true
-}
-
-func newUTF8XMLDecoder(raw []byte) *xml.Decoder {
-	dec := xml.NewDecoder(bytes.NewReader(raw))
-	dec.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) {
-		return input, nil
-	}
-	return dec
-}
-
-func parseContainerOPFPath(containerXML []byte) string {
-	dec := newUTF8XMLDecoder(containerXML)
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return ""
-		}
-		se, ok := tok.(xml.StartElement)
-		if !ok || se.Name.Local != "rootfile" {
-			continue
-		}
-		var fullPath, mediaType string
-		for _, attr := range se.Attr {
-			switch attr.Name.Local {
-			case "full-path":
-				fullPath = strings.TrimSpace(attr.Value)
-			case "media-type":
-				mediaType = strings.TrimSpace(attr.Value)
-			}
-		}
-		if fullPath != "" && (mediaType == "" || mediaType == "application/oebps-package+xml") {
-			return fullPath
-		}
-	}
 }
 
 func resolveOPFHref(opfPath, href string) (rawResolved, unescapedResolved string) {
@@ -331,7 +273,7 @@ func parseOPFBootstrapHrefs(opfPath string, opfXML []byte) []string {
 	var items []manifestItem
 	var spineTocID string
 
-	dec := newUTF8XMLDecoder(opfXML)
+	dec := fsutil.NewLenientXMLDecoder(opfXML)
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -393,7 +335,6 @@ func parseOPFBootstrapHrefs(opfPath string, opfXML []byte) []string {
 	return out
 }
 
-// BuildEPUBManifest returns entry sizes and small bootstrap XML files from a book's segmented.epub.
 func (s *Service) BuildEPUBManifest(slug string) (*EPUBManifest, error) {
 	epubPath, err := s.EnsureSegmentedEPUB(slug)
 	if err != nil {
@@ -425,23 +366,20 @@ func (s *Service) BuildEPUBManifest(slug string) (*EPUBManifest, error) {
 		if !ok {
 			return nil
 		}
-		if existing, done := inline[name]; done {
-			return []byte(existing)
-		}
 		raw, fit, err := readZipFileLimited(f, maxBytes)
 		if err != nil || !fit {
 			return nil
 		}
-		text, ok := decodeInlineEPUBText(raw)
-		if !ok {
-			return nil
+		if _, done := inline[name]; !done {
+			if text, ok := decodeInlineEPUBText(raw); ok {
+				inline[name] = text
+			}
 		}
-		inline[name] = text
-		return []byte(text)
+		return raw
 	}
 
 	if containerRaw := tryInline("META-INF/container.xml", 64<<10); len(containerRaw) > 0 {
-		if opfPath := parseContainerOPFPath(containerRaw); opfPath != "" {
+		if opfPath := fsutil.ParseContainerOPFPath(containerRaw); opfPath != "" {
 			if opfRaw := tryInline(opfPath, maxEPUBInlineBootstrapBytes); len(opfRaw) > 0 {
 				for _, tocCandidate := range parseOPFBootstrapHrefs(opfPath, opfRaw) {
 					tryInline(tocCandidate, maxEPUBInlineBootstrapBytes)
@@ -460,7 +398,31 @@ func (s *Service) BuildEPUBManifest(slug string) (*EPUBManifest, error) {
 	}, nil
 }
 
-// ReadEPUBEntry reads a single entry from a book's segmented.epub by exact zip path.
+func readZipEntryFromPath(zipPath, entryPath string, maxBytes int64) ([]byte, error) {
+	if err := validateEPUBEntryPath(entryPath); err != nil {
+		return nil, err
+	}
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, "/") || f.Name != entryPath {
+			continue
+		}
+		data, fit, err := readZipFileLimited(f, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		if !fit {
+			return nil, fmt.Errorf("epub entry %q exceeds size limit", entryPath)
+		}
+		return data, nil
+	}
+	return nil, os.ErrNotExist
+}
+
 func (s *Service) ReadEPUBEntry(slug, entryPath string) ([]byte, string, error) {
 	if err := validateEPUBEntryPath(entryPath); err != nil {
 		return nil, "", err
@@ -473,24 +435,9 @@ func (s *Service) ReadEPUBEntry(slug, entryPath string) ([]byte, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	zr, err := zip.OpenReader(epubPath)
+	data, err := readZipEntryFromPath(epubPath, entryPath, maxEPUBEntryReadBytes)
 	if err != nil {
-		return nil, "", fmt.Errorf("open segmented.epub: %w", err)
+		return nil, "", err
 	}
-	defer zr.Close()
-
-	for _, f := range zr.File {
-		if strings.HasSuffix(f.Name, "/") || f.Name != entryPath {
-			continue
-		}
-		data, fit, err := readZipFileLimited(f, maxEPUBEntryReadBytes)
-		if err != nil {
-			return nil, "", err
-		}
-		if !fit {
-			return nil, "", fmt.Errorf("epub entry %q exceeds size limit", entryPath)
-		}
-		return data, version, nil
-	}
-	return nil, "", os.ErrNotExist
+	return data, version, nil
 }

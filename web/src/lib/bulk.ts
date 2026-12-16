@@ -1,6 +1,8 @@
 import type { BookSummary, CollectionSummary } from './api';
+import { isReadyToSyncBook, normalizeTags } from './format.ts';
 import { formatGenres, parseGenres } from './genre.ts';
-import { isReadyToSyncBook, type ShelfItem } from './shelf.ts';
+import { computeShelfCoverage } from './organize.ts';
+import type { ShelfItem } from './shelf.ts';
 
 export type BulkActionKind =
   | 'set_series'
@@ -51,8 +53,6 @@ export interface BulkShelfCoverage {
 }
 
 export const NEW_COLLECTION_OPTION = '__new__';
-
-const SUGGESTED_SHELVES = ['kids', 'family', 'fiction', 'nonfiction'] as const;
 
 export function toggleSlugSelection(selected: ReadonlySet<string>, slug: string): Set<string> {
   const next = new Set(selected);
@@ -360,9 +360,7 @@ export function buildBulkTagsBody(
   if (slugs.length === 0) {
     return { ok: false, error: 'Choose at least one book.' };
   }
-  const clean = Array.from(
-    new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean))
-  );
+  const clean = normalizeTags(tags);
   if (clean.length === 0) {
     return { ok: false, error: 'Enter a shelf name.' };
   }
@@ -410,48 +408,8 @@ export function computeBulkShelfCoverage(
   chosenBooks: readonly BookSummary[],
   allKnownTags: readonly string[]
 ): BulkShelfCoverage {
-  const total = chosenBooks.length;
-  const counts = new Map<string, number>();
-  const allSet = new Set<string>(SUGGESTED_SHELVES);
-
-  for (const raw of allKnownTags) {
-    const t = raw.trim().toLowerCase();
-    if (t) allSet.add(t);
-  }
-
-  for (const book of chosenBooks) {
-    const bookTags = new Set<string>();
-    for (const raw of book.tags || []) {
-      const t = raw.trim().toLowerCase();
-      if (t) {
-        bookTags.add(t);
-        allSet.add(t);
-      }
-    }
-    for (const t of bookTags) {
-      counts.set(t, (counts.get(t) ?? 0) + 1);
-    }
-  }
-
-  const allOnTags: string[] = [];
-  const hints: Record<string, string> = {};
-
-  if (total > 0) {
-    for (const [tag, count] of counts.entries()) {
-      if (count === total) {
-        allOnTags.push(tag);
-      } else if (count > 0) {
-        hints[tag] = `${count} of ${total} books`;
-      }
-    }
-  }
-
-  allOnTags.sort();
-  return {
-    allOnTags,
-    hints,
-    choices: Array.from(allSet).sort(),
-  };
+  const { allOnTags, hints, choices } = computeShelfCoverage(chosenBooks, allKnownTags);
+  return { allOnTags, hints, choices };
 }
 
 export function buildEditableCollectionOptions(

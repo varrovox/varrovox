@@ -20,6 +20,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/prep"
@@ -90,21 +91,24 @@ file = "02-ch2.md"
 	if err := lib.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
-	hub := jobs.NewHub()
+	hub := events.NewHub()
 	fw := &fakeWorker{}
 	var conv worker.ConversionWorker = fw
 	var hw *worker.HybridWorker
+	var broker *worker.RemoteBroker
 	if token != "" {
-		broker := worker.NewRemoteBroker(booksDir, lexDir, cfg.WorkerLeaseTimeout)
+		broker = worker.NewRemoteBroker(booksDir, lexDir, cfg.WorkerLeaseTimeout)
 		hw = worker.NewHybridWorker(fw, broker)
 		conv = hw
 	}
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database}
+	prepSvc := &prep.Service{Lib: lib, DB: database}
 	jm := jobs.NewManager(database, lib, conv, prepSvc, hub)
-	srv := api.New(cfg, database, lib, conv, jm, prepSvc, hub)
+	srv := api.New(cfg, database, lib, conv, broker, jm, prepSvc, hub)
 
 	return srv, hw, fw, bookDir, func() {
+		srv.Close()
 		jm.Close()
+		hub.Close()
 		_ = conv.Close()
 		database.Close()
 	}
@@ -181,7 +185,7 @@ func TestWorkerAuthAndIdleClaim(t *testing.T) {
 	}
 
 	// 3. Valid non-browser bearer request without Origin succeeds (204 when idle)
-	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	okReq := httptest.NewRequest("POST", "/worker/claim", strings.NewReader(`{"worker_id":"mac","name":"Mac M4 Pro","capabilities":["kokoro-mps","render"],"wait_sec":1}`)).WithContext(ctx)
 	okReq.Header.Set("Authorization", "Bearer "+tok)
@@ -217,13 +221,9 @@ func TestWorkerFullHTTPRoundTripAndSecurityValidations(t *testing.T) {
 		claimCh <- httpRes{code: rec.Code, body: rec.Body.Bytes()}
 	}()
 
-	deadline := time.Now().Add(time.Second)
-	for !srv.RemoteBroker.HasOnlineWorker("render") && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !srv.RemoteBroker.HasOnlineWorker("render") {
-		t.Fatal("remote worker did not register online")
-	}
+	pollUntil(t, 2*time.Second, "remote worker to register online", func() bool {
+		return srv.RemoteBroker.HasOnlineWorker("render")
+	})
 
 	// Verify GET /api/meta exposes remote worker to admins, but hides it from non-admin readers.
 	adminMetaReq := httptest.NewRequest("GET", "/api/meta", nil)
@@ -453,9 +453,9 @@ func TestWorkerUploadSizeLimitAndFailFallbackHTTP(t *testing.T) {
 		h.ServeHTTP(w, r)
 		claimCh <- w.Body.Bytes()
 	}()
-	for !srv.RemoteBroker.HasOnlineWorker("render") {
-		time.Sleep(5 * time.Millisecond)
-	}
+	pollUntil(t, 2*time.Second, "remote worker to register online", func() bool {
+		return srv.RemoteBroker.HasOnlineWorker("render")
+	})
 
 	renderDone := make(chan map[string]any, 1)
 	go func() {

@@ -1,5 +1,15 @@
 import type { AlignmentChapter, AlignmentClip, AlignmentTrack } from './api';
 
+export const CLIP_END_MARGIN_MS = 40;
+export const PLAYER_SPEED_MIN = 0.5;
+export const PLAYER_SPEED_MAX = 2.5;
+
+export function clampPlaybackRate(rate: number): number {
+  return Number.isFinite(rate) && rate >= PLAYER_SPEED_MIN && rate <= PLAYER_SPEED_MAX
+    ? Math.round(rate * 100) / 100
+    : 1.0;
+}
+
 export interface ResolvedClipPos {
   clip: AlignmentClip;
   clipIdx: number;
@@ -13,9 +23,6 @@ export interface TrackToChapterResult {
   pastChapterEnd: boolean;
 }
 
-/**
- * Normalize any AlignmentChapter (legacy v1 per-file or v2 clip-offset) into an ordered list of clips.
- */
 export function getChapterClips(ch: AlignmentChapter | null | undefined): AlignmentClip[] {
   if (!ch) return [];
   if (ch.clips && ch.clips.length > 0) {
@@ -43,9 +50,6 @@ export function chapterUsesClipOffsets(ch: AlignmentChapter | null | undefined):
   return Boolean(ch?.clips && ch.clips.length > 0);
 }
 
-/**
- * Map a chapter-relative timestamp (0..duration_ms) into the exact source track file + millisecond offset.
- */
 export function chapterMsToClipPos(ch: AlignmentChapter | null | undefined, localMs: number): ResolvedClipPos | null {
   const clips = getChapterClips(ch);
   if (clips.length === 0) return null;
@@ -94,6 +98,17 @@ export function trackPosToChapterMs(
     idx = found;
   }
 
+  // Per-file chapters without explicit `clips` play all the way to `<audio>.ended`
+  // so a slightly longer audio tail is never cut off at nominal `duration_ms`.
+  if (!chapterUsesClipOffsets(ch)) {
+    return {
+      localMs: Math.max(0, trackMs),
+      clipIdx: 0,
+      pastClipEnd: false,
+      pastChapterEnd: false,
+    };
+  }
+
   const clip = clips[idx];
   const clipStart = clip.track_start_ms;
   const clipEnd = clip.track_end_ms;
@@ -104,7 +119,7 @@ export function trackPosToChapterMs(
   const localMs = (clip.chapter_offset_ms || 0) + clampedRel;
 
   // Trigger boundary transition slightly before exact float jitter only when track_end_ms is explicit
-  const pastClipEnd = hasExplicitEnd && trackMs >= clipEnd - 40;
+  const pastClipEnd = hasExplicitEnd && trackMs >= clipEnd - CLIP_END_MARGIN_MS;
   const pastChapterEnd = pastClipEnd && idx === clips.length - 1;
 
   return {
@@ -115,15 +130,33 @@ export function trackPosToChapterMs(
   };
 }
 
+export function chapterMatchesTrackFile(
+  ch: AlignmentChapter | null | undefined,
+  trackFile: string
+): boolean {
+  if (!ch || !trackFile) return false;
+  return getChapterClips(ch).some((c) => c.track_file === trackFile);
+}
+
+export function isAlignmentChapterSavedLocally(
+  ch: AlignmentChapter | null | undefined,
+  savedAudioFiles: ReadonlySet<string>
+): boolean {
+  if (!ch || savedAudioFiles.size === 0) return false;
+  const clips = getChapterClips(ch);
+  if (clips.length === 0) return false;
+  return clips.every((clip) => {
+    const fname = (clip.track_file || '').split('/').pop() || '';
+    return Boolean(fname && savedAudioFiles.has(fname));
+  });
+}
+
 function isSafariBrowser(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
   return /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|FxiOS|EdgiOS|Android/i.test(ua);
 }
 
-/**
- * Determine whether a source track needs the server's lazy AAC transcode cache (`?compat=aac`).
- */
 export function needsCompatAAC(trackFile: string, trackMeta?: AlignmentTrack | null, forceSafari?: boolean): boolean {
   if (trackMeta?.needs_transcode) return true;
   const lower = (trackFile || '').toLowerCase();
@@ -133,7 +166,15 @@ export function needsCompatAAC(trackFile: string, trackMeta?: AlignmentTrack | n
   return false;
 }
 
-export function buildAudioStreamUrl(slug: string, trackFile: string, audioRev: number, compatAAC = false): string {
-  const base = `/api/books/${encodeURIComponent(slug)}/audio/${encodeURIComponent(trackFile)}?v=${audioRev}`;
-  return compatAAC ? `${base}&compat=aac` : base;
+export function buildAudioStreamUrl(
+  slug: string,
+  trackFile: string,
+  audioRev?: number,
+  compatAAC = false
+): string {
+  const base = `/api/books/${encodeURIComponent(slug)}/audio/${encodeURIComponent(trackFile)}`;
+  const params: string[] = [];
+  if (audioRev !== undefined) params.push(`v=${audioRev}`);
+  if (compatAAC) params.push('compat=aac');
+  return params.length > 0 ? `${base}?${params.join('&')}` : base;
 }

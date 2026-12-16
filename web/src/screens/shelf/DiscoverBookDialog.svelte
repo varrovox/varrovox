@@ -12,9 +12,9 @@
     type DiscoverLink,
     type JobRow,
   } from '../../lib/api';
-  import { ACCEPTED_EBOOK_EXTENSIONS, formatImportNotice, isSupportedEbookFilename } from '../../lib/importFiles';
+  import { ACCEPTED_EBOOK_EXTENSIONS, formatImportNotice, isSupportedEbookFilename } from '../../lib/importFormats';
   import { Button, Cover, Dialog, Disclosure, Field, Icon, ListRow, Skeleton } from '../../lib/ui';
-  import { measureClamp } from '../detail/clamp';
+  import ClampedDescription from '../../components/ClampedDescription.svelte';
 
   interface Props {
     item?: DiscoverItem | null;
@@ -59,23 +59,23 @@
   let cancelingRequest = $state(false);
   let noteOpen = $state(false);
   let noteText = $state('');
-  let expandedDesc = $state(false);
-  let descOverflows = $state(false);
   let failedCoverUrls = $state<Set<string>>(new Set());
   let uploadInput = $state<HTMLInputElement | null>(null);
+  let dialogRef = $state<Dialog | null>(null);
   let dialogScopeEl = $state<HTMLDivElement | null>(null);
 
   async function keepFocusInDialog() {
     await tick();
     if (!dialogOpen || !dialogScopeEl) return;
     if (document.activeElement && dialogScopeEl.contains(document.activeElement)) return;
-    const target =
-      dialogScopeEl.querySelector<HTMLElement>(
-        '.vv-dialog-foot button:not(:disabled):not([aria-disabled="true"])'
-      ) ??
-      dialogScopeEl.querySelector<HTMLElement>('.vv-dialog-title[tabindex="-1"]') ??
-      dialogScopeEl.querySelector<HTMLElement>('dialog[open]');
-    target?.focus();
+    const footBtn = dialogScopeEl.querySelector<HTMLElement>(
+      '.vv-dialog-foot button:not(:disabled):not([aria-disabled="true"])'
+    );
+    if (footBtn) {
+      footBtn.focus();
+    } else {
+      dialogRef?.focusTitle();
+    }
   }
 
   let itemKey = $derived(item?.id ?? '');
@@ -190,8 +190,6 @@
     cancelingRequest = false;
     noteOpen = false;
     noteText = '';
-    expandedDesc = false;
-    descOverflows = false;
     failedCoverUrls = new Set();
 
     if (!key || !cur) return;
@@ -439,6 +437,7 @@
 
 <div class="disc-dialog-scope" bind:this={dialogScopeEl}>
 <Dialog
+  bind:this={dialogRef}
   bind:open={dialogOpen}
   title={active?.title || 'Book preview'}
   subtitle={active ? active.author || 'Unknown author' : undefined}
@@ -520,7 +519,7 @@
 
       {#if loading}
         <div class="disc-loading" role="status" aria-busy="true">
-          <span class="disc-sr-only">Loading book details</span>
+          <span class="sr-only">Loading book details</span>
           <Skeleton variant="line" width="full" size="md" />
           <Skeleton variant="line" width="full" size="md" />
           <Skeleton variant="line" width="short" size="md" />
@@ -528,28 +527,7 @@
       {:else if detailError}
         <p class="disc-error" role="alert">{detailError}</p>
       {:else if detail?.description}
-        <p
-          class={['disc-desc', { 'disc-desc-clamped': !expandedDesc }]}
-          use:measureClamp={{
-            text: detail.description,
-            expanded: expandedDesc,
-            onChange: (over) => {
-              descOverflows = over;
-            },
-          }}
-        >
-          {detail.description}
-        </p>
-        {#if descOverflows || expandedDesc}
-          <button
-            type="button"
-            class="disc-toggle"
-            aria-expanded={expandedDesc}
-            onclick={() => (expandedDesc = !expandedDesc)}
-          >
-            {expandedDesc ? 'Show less' : 'Read more'}
-          </button>
-        {/if}
+        <ClampedDescription text={detail.description} lines={4} variant="compact" resetKey={itemKey} />
       {:else}
         <p class="disc-muted">
           {active.has_free_epub
@@ -578,7 +556,7 @@
                 <span class="disc-link-kind">
                   <span>{linkKindLabel(link.kind)}</span>
                   <Icon name="external" size="sm" />
-                  <span class="disc-sr-only">{' (opens in a new tab)'}</span>
+                  <span class="sr-only">{' (opens in a new tab)'}</span>
                 </span>
               {/snippet}
             </ListRow>
@@ -596,7 +574,7 @@
             >
               <span>check Standard Ebooks</span>
               <Icon name="external" size="sm" />
-              <span class="disc-sr-only">{' (opens in a new tab)'}</span>
+              <span class="sr-only">{' (opens in a new tab)'}</span>
             </a>
             and upload its EPUB.
           </p>
@@ -610,18 +588,6 @@
 <style>
   .disc-dialog-scope {
     display: contents;
-  }
-
-  .disc-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .disc-hero {
@@ -713,45 +679,6 @@
     color: var(--color-danger);
   }
 
-  .disc-desc {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    color: var(--color-ink);
-    max-width: var(--prose-max);
-    overflow-wrap: break-word;
-  }
-
-  .disc-desc-clamped {
-    display: -webkit-box;
-    line-clamp: 4;
-    -webkit-line-clamp: 4;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .disc-toggle {
-    align-self: flex-start;
-    min-height: var(--tap-min);
-    padding: 0;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--color-ink-secondary);
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    font-weight: var(--weight-medium);
-    cursor: pointer;
-    touch-action: manipulation;
-    transition: color var(--duration-press) var(--ease-out);
-  }
-
-  .disc-toggle:focus-visible {
-    outline: var(--border-indicator) solid var(--color-ink);
-    outline-offset: var(--focus-offset);
-  }
-
   .disc-muted {
     margin: 0;
     font-family: var(--font-sans);
@@ -838,19 +765,5 @@
     font-size: var(--text-xs);
     line-height: var(--leading-normal);
     color: var(--color-ink-secondary);
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    .disc-toggle:hover {
-      color: var(--color-ink);
-      text-decoration: underline;
-      text-underline-offset: var(--underline-offset);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .disc-toggle {
-      transition-duration: 0.01ms;
-    }
   }
 </style>

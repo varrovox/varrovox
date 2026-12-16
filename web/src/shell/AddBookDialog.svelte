@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { JobRow } from '../lib/api';
-  import { ACCEPTED_IMPORT_EXTENSIONS, uploadBookFiles } from '../lib/importFiles';
+  import { uploadBookFiles } from '../lib/importFiles';
+  import { ACCEPTED_IMPORT_EXTENSIONS } from '../lib/importFormats';
   import { Button, Dialog, Icon } from '../lib/ui';
 
   interface Props {

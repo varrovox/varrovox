@@ -5,41 +5,6 @@ import (
 	"testing"
 )
 
-func TestAuthorAndSeriesNormalization(t *testing.T) {
-	if k1, k2 := NormalizeSeriesKey("The Horus Heresy"), NormalizeSeriesKey("Horus Heresy"); k1 != k2 || k1 != "horus heresy" {
-		t.Fatalf("series norm mismatch: %q vs %q", k1, k2)
-	}
-	if k1, k2 := NormalizeAuthorKey("J.K. Rowling"), NormalizeAuthorKey("J. K. Rowling"); k1 != k2 || k1 != "jk rowling" {
-		t.Fatalf("author initial norm mismatch: %q vs %q", k1, k2)
-	}
-	if k1, k2 := NormalizeAuthorKey("C.S. Lewis"), NormalizeAuthorKey("C. S. Lewis"); k1 != k2 || k1 != "cs lewis" {
-		t.Fatalf("author C.S. Lewis norm mismatch: %q vs %q", k1, k2)
-	}
-
-	p1 := ParseAuthorList("Brown, Dan")
-	if len(p1) != 1 || p1[0].Name != "Dan Brown" || p1[0].Role != "author" {
-		t.Fatalf("expected Dan Brown, got %+v", p1)
-	}
-	p2 := ParseAuthorList("Robert Jordan, Brandon Sanderson")
-	if len(p2) != 2 || p2[0].Name != "Robert Jordan" || p2[1].Name != "Brandon Sanderson" {
-		t.Fatalf("expected 2 co-authors, got %+v", p2)
-	}
-	p3 := ParseAuthorList("Gabriel García Márquez, Gregory Rabassa - translator")
-	if len(p3) != 2 || p3[0].Role != "author" || p3[1].Name != "Gregory Rabassa" || p3[1].Role != "translator" {
-		t.Fatalf("expected author + translator, got %+v", p3)
-	}
-	p4 := ParseAuthorList("Cressida Cowell Audiobooks")
-	if len(p4) != 1 || p4[0].Name != "Cressida Cowell" {
-		t.Fatalf("expected stripped folder suffix, got %+v", p4)
-	}
-	if sn := AuthorSortName("Brandon Sanderson"); sn != "Sanderson, Brandon" {
-		t.Fatalf("unexpected sort name: %q", sn)
-	}
-	if sn := AuthorSortName("The Teaching Company"); sn != "Teaching Company" {
-		t.Fatalf("unexpected collective sort name: %q", sn)
-	}
-}
-
 func TestOrganizationCRUDMergeAndLocks(t *testing.T) {
 	d, err := Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {

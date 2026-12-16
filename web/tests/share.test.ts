@@ -6,8 +6,6 @@ import {
   buildEntitySharePayload,
   buildShelfSharePayload,
   preferNativeShare,
-  shareActionIcon,
-  shareActionLabel,
   shareLink,
 } from '../src/lib/share.ts';
 
@@ -128,11 +126,6 @@ test('preferNativeShare selects native share only on coarse-pointer devices with
   assert.equal(preferNativeShare({ navigator: withShare, matchMedia: coarse }), true);
   assert.equal(preferNativeShare({ navigator: withShare, matchMedia: fine }), false);
   assert.equal(preferNativeShare({ navigator: {}, matchMedia: coarse }), false);
-
-  assert.equal(shareActionLabel(true), 'Share');
-  assert.equal(shareActionLabel(false), 'Copy link');
-  assert.equal(shareActionIcon(true), 'share');
-  assert.equal(shareActionIcon(false), 'copy');
 });
 
 test('shareLink handles native share, user cancel, clipboard copy, legacy fallback, and errors', async () => {

@@ -6,7 +6,6 @@ import (
 	"strings"
 )
 
-// FlagKind identifies the value type of a CLI flag.
 type FlagKind int
 
 const (
@@ -154,13 +153,20 @@ func (fs *FlagSet) assign(d *flagDef, val string) error {
 	return nil
 }
 
-// Parse parses interspersed flags and positional args.
 func (fs *FlagSet) Parse(argv []string) error {
+	return fs.parse(argv, false)
+}
+
+func (fs *FlagSet) parse(argv []string, keepUnknown bool) error {
 	fs.args = nil
 	for i := 0; i < len(argv); i++ {
 		tok := argv[i]
 		if tok == "--" {
-			fs.args = append(fs.args, argv[i+1:]...)
+			if keepUnknown {
+				fs.args = append(fs.args, argv[i:]...)
+			} else {
+				fs.args = append(fs.args, argv[i+1:]...)
+			}
 			break
 		}
 		if tok == "-" || !strings.HasPrefix(tok, "-") {
@@ -178,6 +184,10 @@ func (fs *FlagSet) Parse(argv []string) error {
 		}
 		d, val, hasEq, err := fs.lookup(tok)
 		if err != nil {
+			if keepUnknown {
+				fs.args = append(fs.args, tok)
+				continue
+			}
 			return err
 		}
 		if d.Kind == FlagBool {
@@ -205,7 +215,6 @@ func (fs *FlagSet) Parse(argv []string) error {
 	return nil
 }
 
-// FormatUsage returns a neatly aligned flag help block.
 func (fs *FlagSet) FormatUsage() string {
 	var b strings.Builder
 	for _, d := range fs.defs {
@@ -231,7 +240,6 @@ func (fs *FlagSet) FormatUsage() string {
 	return b.String()
 }
 
-// GlobalOpts holds flags recognized anywhere in any command invocation.
 type GlobalOpts struct {
 	Profile        string
 	URL            string
@@ -250,75 +258,20 @@ type GlobalOpts struct {
 // the parsed GlobalOpts plus the remaining tokens in their original order.
 func extractGlobalFlags(argv []string) (GlobalOpts, []string, error) {
 	var g GlobalOpts
-	var rest []string
-
-	valueFlags := map[string]*string{
-		"profile":          &g.Profile,
-		"url":              &g.URL,
-		"token":            &g.Token,
-		"cf-client-id":     &g.CFClientID,
-		"cf-client-secret": &g.CFClientSecret,
-		"fields":           &g.Fields,
+	fs := NewFlagSet("global")
+	fs.String(&g.Profile, "profile", "", "", "")
+	fs.String(&g.URL, "url", "", "", "")
+	fs.String(&g.Token, "token", "", "", "")
+	fs.String(&g.CFClientID, "cf-client-id", "", "", "")
+	fs.String(&g.CFClientSecret, "cf-client-secret", "", "", "")
+	fs.String(&g.Fields, "fields", "", "", "")
+	fs.Bool(&g.JSON, "json", "", false, "")
+	fs.Bool(&g.Table, "table", "", false, "")
+	fs.Bool(&g.DryRun, "dry-run", "", false, "")
+	fs.Bool(&g.Quiet, "quiet", "q", false, "")
+	fs.Bool(&g.Help, "help", "h", false, "")
+	if err := fs.parse(argv, true); err != nil {
+		return g, nil, err
 	}
-	boolFlags := map[string]*bool{
-		"json":    &g.JSON,
-		"table":   &g.Table,
-		"dry-run": &g.DryRun,
-		"quiet":   &g.Quiet,
-		"help":    &g.Help,
-	}
-
-	for i := 0; i < len(argv); i++ {
-		tok := argv[i]
-		if tok == "--" {
-			rest = append(rest, argv[i:]...)
-			break
-		}
-		if tok == "-h" {
-			g.Help = true
-			continue
-		}
-		if tok == "-q" {
-			g.Quiet = true
-			continue
-		}
-		if !strings.HasPrefix(tok, "--") || tok == "--" {
-			rest = append(rest, tok)
-			continue
-		}
-		raw := tok[2:]
-		name := raw
-		val := ""
-		hasEq := false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			val = raw[eq+1:]
-			hasEq = true
-		}
-		if bp, ok := boolFlags[name]; ok {
-			if hasEq {
-				b, err := strconv.ParseBool(val)
-				if err != nil {
-					return g, nil, &CLIError{Code: ExitUsage, Message: fmt.Sprintf("invalid boolean %q for --%s", val, name)}
-				}
-				*bp = b
-			} else {
-				*bp = true
-			}
-			continue
-		}
-		if sp, ok := valueFlags[name]; ok {
-			if !hasEq {
-				if i+1 >= len(argv) {
-					return g, nil, &CLIError{Code: ExitUsage, Message: fmt.Sprintf("flag --%s requires a value", name)}
-				}
-				i++
-				val = argv[i]
-			}
-			*sp = val
-			continue
-		}
-		rest = append(rest, tok)
-	}
-	return g, rest, nil
+	return g, fs.Args(), nil
 }

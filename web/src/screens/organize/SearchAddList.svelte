@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isIMEComposing } from '../../lib/format';
   import { DEFAULT_ORGANIZE_LIST_LIMIT } from '../../lib/organize';
   import { Button, Cover, Field, StackCover } from '../../lib/ui';
 
@@ -52,10 +53,6 @@
   export function focusSearch() {
     rootEl?.querySelector<HTMLElement>('input')?.focus({ preventScroll: true });
   }
-
-  export function getListEl(): HTMLDivElement | null {
-    return rootEl;
-  }
 </script>
 
 <div class="sal-root" bind:this={rootEl}>
@@ -68,7 +65,7 @@
     readonly={disabled}
     bind:value={query}
     onkeydown={(e) => {
-      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      if (e.key === 'Enter' && !isIMEComposing(e)) {
         e.preventDefault();
       }
     }}

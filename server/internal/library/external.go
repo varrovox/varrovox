@@ -1,28 +1,15 @@
 package library
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/BurntSushi/toml"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
-
-// DefaultPauseConfig returns the standard TTS narration pause defaults so unextracted
-// external books never serialize all-zero pauses when edited in Book Settings.
-func DefaultPauseConfig() PauseConfig {
-	return PauseConfig{
-		Heading:      1.0,
-		Subheading:   0.8,
-		Paragraph:    0.5,
-		Section:      1.4,
-		ChapterStart: 0.5,
-		ChapterEnd:   2.0,
-	}
-}
 
 // ExternalChapterFile returns the canonical chapter filename key shared between
 // scanner.BuildChapterMetaFromTracks and library.BuildExternalAlignment so progress % matches.
@@ -36,11 +23,11 @@ func UpdateBookSourceEPUBPath(booksDir, slug, newPath string) error {
 	if booksDir == "" || slug == "" || newPath == "" {
 		return nil
 	}
-	if err := ValidateSlug(slug); err != nil {
+	if err := fsutil.ValidateSlug(slug); err != nil {
 		return err
 	}
 	tomlPath := filepath.Join(booksDir, slug, "book.toml")
-	cur, err := readBookToml(tomlPath)
+	cur, err := ReadBookToml(tomlPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -51,11 +38,7 @@ func UpdateBookSourceEPUBPath(booksDir, slug, newPath string) error {
 		return nil
 	}
 	cur.SourceEPUB = newPath
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(cur); err != nil {
-		return err
-	}
-	return atomicWriteFile(tomlPath, buf.Bytes())
+	return writeBookToml(tomlPath, cur)
 }
 
 // IsPathInsideEnabledRoot resolves symlinks on both absPath and every enabled library root
@@ -84,11 +67,7 @@ func (s *Service) IsPathInsideEnabledRoot(absPath string) (bool, error) {
 		if err != nil {
 			continue
 		}
-		rel, err := filepath.Rel(rootRes, resolved)
-		if err != nil {
-			continue
-		}
-		if rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		if fsutil.PathStrictlyInsideDir(rootRes, resolved) {
 			return true, nil
 		}
 	}
@@ -109,17 +88,17 @@ func (s *Service) ResolveOriginalEPUB(slug string) (string, error) {
 		return "", err
 	}
 	local := filepath.Join(dir, "original.epub")
-	if fileExists(local) {
+	if fsutil.FileExists(local) {
 		return local, nil
 	}
 	if s.DB != nil {
-		if src, err := s.DB.GetBookSource(slug, "epub"); err == nil && src != nil && !src.Missing && src.SourcePath != "" && IsEPUBExt(src.SourcePath) {
+		if src, err := s.DB.GetBookSource(slug, "epub"); err == nil && src != nil && !src.Missing && src.SourcePath != "" && fsutil.IsEPUBExt(src.SourcePath) {
 			if ok, _ := s.IsPathInsideEnabledRoot(src.SourcePath); ok {
 				return src.SourcePath, nil
 			}
 		}
 	}
-	if cfg, err := readBookToml(filepath.Join(dir, "book.toml")); err == nil && strings.TrimSpace(cfg.SourceEPUB) != "" && IsEPUBExt(cfg.SourceEPUB) {
+	if cfg, err := ReadBookToml(filepath.Join(dir, "book.toml")); err == nil && strings.TrimSpace(cfg.SourceEPUB) != "" && fsutil.IsEPUBExt(cfg.SourceEPUB) {
 		if ok, _ := s.IsPathInsideEnabledRoot(cfg.SourceEPUB); ok {
 			return cfg.SourceEPUB, nil
 		}
@@ -134,7 +113,7 @@ func (s *Service) ResolveSourceEbook(slug string) (string, error) {
 		return ep, nil
 	}
 	if s.DB != nil {
-		if src, err := s.DB.GetBookSource(slug, "epub"); err == nil && src != nil && !src.Missing && src.SourcePath != "" && IsExternalEbookExt(src.SourcePath) {
+		if src, err := s.DB.GetBookSource(slug, "epub"); err == nil && src != nil && !src.Missing && src.SourcePath != "" && fsutil.IsExternalEbookExt(src.SourcePath) {
 			if ok, _ := s.IsPathInsideEnabledRoot(src.SourcePath); ok {
 				return src.SourcePath, nil
 			}
@@ -149,9 +128,9 @@ func (s *Service) ResolveCoverPath(slug, coverPath string) (string, error) {
 	if coverPath == "" {
 		return "", os.ErrNotExist
 	}
-	if strings.HasPrefix(coverPath, "@cache/covers/") {
-		name := strings.TrimPrefix(coverPath, "@cache/covers/")
-		if err := ValidateSlug(name); err != nil {
+	if strings.HasPrefix(coverPath, model.CacheCoverPrefix) {
+		name := strings.TrimPrefix(coverPath, model.CacheCoverPrefix)
+		if err := fsutil.ValidateSlug(name); err != nil {
 			return "", err
 		}
 		cacheDir := s.CacheDir
@@ -162,11 +141,11 @@ func (s *Service) ResolveCoverPath(slug, coverPath string) (string, error) {
 			return "", os.ErrNotExist
 		}
 		coversRoot := filepath.Join(cacheDir, "covers")
-		if !isSafeSubpath(coversRoot, name) {
+		if !fsutil.IsSafeSubpath(coversRoot, name) {
 			return "", os.ErrNotExist
 		}
 		full := filepath.Join(coversRoot, name)
-		if !fileExists(full) {
+		if !fsutil.FileExists(full) {
 			return "", os.ErrNotExist
 		}
 		return full, nil
@@ -175,11 +154,11 @@ func (s *Service) ResolveCoverPath(slug, coverPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !isSafeSubpath(dir, coverPath) {
+	if !fsutil.IsSafeSubpath(dir, coverPath) {
 		return "", os.ErrNotExist
 	}
 	full := filepath.Join(dir, coverPath)
-	if !fileExists(full) {
+	if !fsutil.FileExists(full) {
 		return "", os.ErrNotExist
 	}
 	return full, nil
@@ -338,7 +317,7 @@ func (s *Service) ResetExternalBookState(slug string) (*BookDetail, error) {
 	// If the external ebook source is not a native .epub (.azw3/.mobi/.fb2), clear cached hashes
 	// from the deleted converted original.epub so re-preparing recomputes fresh hashes for KoSync.
 	clearConvertedHashes := false
-	if src, _ := s.DB.GetBookSource(slug, "epub"); src != nil && !IsEPUBExt(src.SourcePath) {
+	if src, _ := s.DB.GetBookSource(slug, "epub"); src != nil && !fsutil.IsEPUBExt(src.SourcePath) {
 		clearConvertedHashes = true
 		row.EpubSHA256 = ""
 		row.EpubMD5 = ""

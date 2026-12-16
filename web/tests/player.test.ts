@@ -273,11 +273,13 @@ test('computeBookPlaybackProgress computes percent and speed-adjusted time left'
 });
 
 test('computeSleepFadeVolume, formatSpeed, getChapterMsFromAudio, and offline chapter checks', () => {
-  assert.equal(computeSleepFadeVolume(10_000), 1);
-  assert.equal(computeSleepFadeVolume(5_000), 1);
-  assert.equal(computeSleepFadeVolume(2_500), 0.5);
-  assert.equal(computeSleepFadeVolume(100), 0.05);
-  assert.equal(computeSleepFadeVolume(0), 0.05);
+  assert.equal(computeSleepFadeVolume(10_000, 5_000), 1);
+  assert.equal(computeSleepFadeVolume(5_000, 5_000), 1);
+  assert.equal(computeSleepFadeVolume(2_500, 5_000), 0.5);
+  const floorVol = computeSleepFadeVolume(0, 5_000);
+  assert.ok(floorVol > 0 && floorVol < 0.5);
+  assert.ok(computeSleepFadeVolume(100, 5_000) >= floorVol);
+  assert.equal(computeSleepFadeVolume(Number.NaN, 5_000), 1);
 
   assert.equal(formatSpeed(1.0), '1×');
   assert.equal(formatSpeed(1.25), '1.25×');

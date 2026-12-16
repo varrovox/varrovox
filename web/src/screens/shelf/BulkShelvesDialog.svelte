@@ -1,14 +1,9 @@
 <script lang="ts">
-  import { tick } from 'svelte';
   import { api, type BookSummary } from '../../lib/api';
-  import { pushBackLayer } from '../../lib/backStack';
-  import {
-    buildBulkTagsBody,
-    computeBulkShelfCoverage,
-    formatBulkSheetTitle,
-  } from '../../lib/bulk';
-  import { Button, Dialog, focusFirstInvalidField } from '../../lib/ui';
-  import ShelfPicker from '../../shell/ShelfPicker.svelte';
+  import { buildBulkTagsBody, computeBulkShelfCoverage } from '../../lib/bulk';
+  import { Button } from '../../lib/ui';
+  import ShelfPicker from '../../components/ShelfPicker.svelte';
+  import BulkDialogFrame from './BulkDialogFrame.svelte';
 
   interface Props {
     open?: boolean;
@@ -35,8 +30,7 @@
   let customTag = $state('');
   let busyTag = $state('');
   let error = $state('');
-  let bodyEl = $state<HTMLDivElement | null>(null);
-  let backTick = $state(0);
+  let frameRef = $state<BulkDialogFrame | null>(null);
   // Session-level coverage overrides so switches update immediately on success even while
   // the background library refresh is in flight (reset whenever the dialog reopens).
   let tagOverrides = $state<Record<string, 'all' | 'none'>>({});
@@ -44,28 +38,14 @@
   let didChange = false;
   let closedViaDone = false;
 
-  $effect(() => {
-    if (open) {
-      customTag = '';
-      busyTag = '';
-      error = '';
-      tagOverrides = {};
-      didChange = false;
-      closedViaDone = false;
-    }
-  });
-
-  $effect(() => {
-    void backTick;
-    if (!open) return;
-    return pushBackLayer(() => {
-      if (busyTag) {
-        backTick++;
-        return;
-      }
-      open = false;
-    });
-  });
+  function resetForm() {
+    customTag = '';
+    busyTag = '';
+    error = '';
+    tagOverrides = {};
+    didChange = false;
+    closedViaDone = false;
+  }
 
   let effectiveBooks = $derived.by(() => {
     const entries = Object.entries(tagOverrides);
@@ -90,8 +70,7 @@
     const built = buildBulkTagsBody(slugs, action, [tag]);
     if (!built.ok) {
       error = built.error;
-      await tick();
-      focusFirstInvalidField(bodyEl, 'input');
+      await frameRef?.focusInvalid('input');
       return;
     }
     const cleanTag = built.body.tags![0];
@@ -137,47 +116,30 @@
   }
 </script>
 
-<Dialog
+<BulkDialogFrame
+  bind:this={frameRef}
   bind:open
   title="Shelves"
-  subtitle={formatBulkSheetTitle(slugs.length)}
-  dismissible={!busyTag}
-  onclose={handleDialogClose}
+  count={slugs.length}
+  busy={Boolean(busyTag)}
+  onOpenReset={resetForm}
+  onClose={handleDialogClose}
 >
-  <div class="bs-body" bind:this={bodyEl}>
-    <p class="bs-hint">
-      Switches apply right away. A shelf is on only when every chosen book is on it.
-    </p>
-    <ShelfPicker
-      selectedTags={coverage.allOnTags}
-      allTags={coverage.choices}
-      tagHints={coverage.hints}
-      bind:customTag
-      {busyTag}
-      {error}
-      onToggleTag={(tag, enabled) => void applyTag(tag, enabled, tag)}
-      onAddTag={(tag) => void applyTag(tag, true, '__custom__')}
-    />
-  </div>
+  <p class="bd-hint">
+    Switches apply right away. A shelf is on only when every chosen book is on it.
+  </p>
+  <ShelfPicker
+    selectedTags={coverage.allOnTags}
+    allTags={coverage.choices}
+    tagHints={coverage.hints}
+    bind:customTag
+    {busyTag}
+    {error}
+    onToggleTag={(tag, enabled) => void applyTag(tag, enabled, tag)}
+    onAddTag={(tag) => void applyTag(tag, true, '__custom__')}
+  />
 
   {#snippet footer()}
     <Button variant="primary" disabled={Boolean(busyTag)} onclick={handleDone}>Done</Button>
   {/snippet}
-</Dialog>
-
-<style>
-  .bs-body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-  }
-
-  .bs-hint {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    color: var(--color-ink-secondary);
-    max-width: var(--prose-max);
-  }
-</style>
+</BulkDialogFrame>

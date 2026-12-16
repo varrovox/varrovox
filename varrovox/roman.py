@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-LINK = re.compile(r"\[[^\]]+\]\([^)]*\)")
+from .phonemes import apply_outside_links, normalize_lexicon_key
 
 _ROMAN_VALID = re.compile(
     r"^(?:M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))$"
@@ -202,7 +202,6 @@ def _valid_structural_num(tok: str, label: str) -> int | None:
 
 
 def _normalize_structural_seq(label: str, seq: str) -> str | None:
-    # Split into tokens & separators while validating every Roman token in the sequence
     parts = re.split(r"(\s*[–—-]\s*|\s*,\s*(?:(?:and|or|to|through)\s+)?|\s+(?:and|or|to|through)\s+)", seq)
     out: list[str] = []
     for idx, part in enumerate(parts):
@@ -224,9 +223,8 @@ def _normalize_plain(text: str, is_heading: bool, skip_keys: set[str], *, is_ful
         return text
 
     def skipped(phrase: str) -> bool:
-        return bool(skip_keys) and phrase.lower().replace("’", "'") in skip_keys
+        return bool(skip_keys) and normalize_lexicon_key(phrase) in skip_keys
 
-    # 1. Standalone heading numeral ("IV.", "I.", "XII: The Beginning", "II — Aftermath")
     if is_heading:
         stripped = text.strip()
         if is_full_heading:
@@ -247,7 +245,6 @@ def _normalize_plain(text: str, is_heading: bool, skip_keys: set[str], *, is_ful
                     trail_ws = text[len(text.rstrip()):]
                     text = f"{lead_ws}{val}{m.group('sep')}{stripped[m.end():]}{trail_ws}"
 
-    # 2. Structural labels ("Part IV", "Parts I and II", "Level I:", "World War II", "app. XIII")
     def sub_label(m: re.Match) -> str:
         full = m.group(0)
         if skipped(full):
@@ -266,7 +263,6 @@ def _normalize_plain(text: str, is_heading: bool, skip_keys: set[str], *, is_ful
 
     text = _LABEL_ROMAN_RE.sub(sub_label, text)
 
-    # 3. Royal / papal / noble title + name + regnal numeral ("King Henry VIII", "Queen Elizabeth I", "Pope John Paul II")
     def sub_title_monarch(m: re.Match) -> str:
         full = m.group(0)
         tok = m.group("num")
@@ -282,7 +278,6 @@ def _normalize_plain(text: str, is_heading: bool, skip_keys: set[str], *, is_ful
 
     text = _TITLE_MONARCH_RE.sub(sub_title_monarch, text)
 
-    # 4. Known historical monarchs / popes ("Henry VIII", "Philip II", "Ptolemy III", "Louis XIV's")
     def sub_known_monarch(m: re.Match) -> str:
         full = m.group(0)
         tok = m.group("num")
@@ -296,7 +291,6 @@ def _normalize_plain(text: str, is_heading: bool, skip_keys: set[str], *, is_ful
 
     text = _KNOWN_MONARCH_RE.sub(sub_known_monarch, text)
 
-    # 5. "<ProperName> <Roman 2..23> of ..." ("Catherine II of Russia", "Nekos II of Egypt", "Agis III of Sparta")
     def sub_name_of(m: re.Match) -> str:
         full = m.group(0)
         tok = m.group("num")
@@ -309,7 +303,6 @@ def _normalize_plain(text: str, is_heading: bool, skip_keys: set[str], *, is_ful
 
     text = _NAME_OF_MONARCH_RE.sub(sub_name_of, text)
 
-    # 6. Generational person suffix ("Davis Love III", "Michael Clark II")
     def sub_person_gen(m: re.Match) -> str:
         full = m.group(0)
         tok = m.group("num")
@@ -352,16 +345,12 @@ def normalize_roman_numerals(
     skips = skip_keys or set()
     if "[" not in text:
         return _normalize_plain(text, is_heading=is_heading, skip_keys=skips)
-    out, last = [], 0
-    for m in LINK.finditer(text):
-        seg = text[last:m.start()]
-        out.append(_normalize_plain(
-            seg,
-            is_heading=(is_heading and last == 0),
-            skip_keys=skips,
-            is_full_heading=False,
-        ))
-        out.append(m.group(0))
-        last = m.end()
-    out.append(_normalize_plain(text[last:], is_heading=False, skip_keys=skips))
-    return "".join(out)
+    first = True
+
+    def _sub(seg: str) -> str:
+        nonlocal first
+        heading_here = is_heading and first
+        first = False
+        return _normalize_plain(seg, is_heading=heading_here, skip_keys=skips, is_full_heading=False)
+
+    return apply_outside_links(text, _sub)

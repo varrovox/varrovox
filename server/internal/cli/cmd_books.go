@@ -2,16 +2,15 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 
-	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/model"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 type compactBook struct {
@@ -42,7 +41,7 @@ type compactBook struct {
 	UpdatedAt        string   `json:"updated_at,omitempty"`
 }
 
-func derivedAudioState(b db.BookRow) string {
+func derivedAudioState(b model.BookRow) string {
 	if b.AudioSource == "imported" {
 		return "imported"
 	}
@@ -52,7 +51,7 @@ func derivedAudioState(b db.BookRow) string {
 	return "tts"
 }
 
-func toCompactBook(b db.BookRow) compactBook {
+func toCompactBook(b model.BookRow) compactBook {
 	tags := b.Tags
 	if tags == nil {
 		tags = []string{}
@@ -68,7 +67,7 @@ func toCompactBook(b db.BookRow) compactBook {
 		SeriesIndex:      b.SeriesIndex,
 		Year:             b.Year,
 		Genre:            b.Genre,
-		Genres:           db.ParseGenres(b.Genre),
+		Genres:           textnorm.ParseGenres(b.Genre),
 		AudioSource:      derivedAudioState(b),
 		Origin:           b.Origin,
 		HasEPUB:          b.HasEPUB,
@@ -195,7 +194,7 @@ func (a *App) cmdBooksList(ctx context.Context, args []string) error {
 		return err
 	}
 	var resp struct {
-		Books []db.BookRow `json:"books"`
+		Books []model.BookRow `json:"books"`
 	}
 	endpoint := "/api/books"
 	if missingOnly {
@@ -212,11 +211,11 @@ func (a *App) cmdBooksList(ctx context.Context, args []string) error {
 	tl := strings.ToLower(strings.TrimSpace(tag))
 	asl := strings.ToLower(strings.TrimSpace(audioSource))
 
-	filtered := make([]db.BookRow, 0, len(resp.Books))
+	filtered := make([]model.BookRow, 0, len(resp.Books))
 	for _, b := range resp.Books {
 		if ql != "" {
 			hay := strings.ToLower(strings.Join([]string{
-				b.Slug, b.Title, b.Subtitle, b.Author, b.Series, b.SeriesSlug, b.Narrator, b.Genre, strings.Join(db.ParseGenres(b.Genre), " "), b.ISBN, strings.Join(b.Tags, " "),
+				b.Slug, b.Title, b.Subtitle, b.Author, b.Series, b.SeriesSlug, b.Narrator, b.Genre, strings.Join(textnorm.ParseGenres(b.Genre), " "), b.ISBN, strings.Join(b.Tags, " "),
 			}, " "))
 			if !strings.Contains(hay, ql) {
 				continue
@@ -228,10 +227,10 @@ func (a *App) cmdBooksList(ctx context.Context, args []string) error {
 		if sl != "" && !strings.Contains(strings.ToLower(b.Series), sl) && strings.ToLower(b.SeriesSlug) != sl {
 			continue
 		}
-		if noGenre && !db.IsJunkGenre(b.Genre) {
+		if noGenre && !textnorm.IsJunkGenre(b.Genre) {
 			continue
 		}
-		if gl != "" && !db.BookMatchesGenre(b.Genre, gl) {
+		if gl != "" && !textnorm.BookMatchesGenre(b.Genre, gl) {
 			continue
 		}
 		if tl != "" {
@@ -260,10 +259,8 @@ func (a *App) cmdBooksList(ctx context.Context, args []string) error {
 				continue
 			}
 		}
-		if readyOnly {
-			if !b.HasEPUB || !b.HasExternalAudio || b.HasAlignment || b.Missing || b.Hidden {
-				continue
-			}
+		if readyOnly && !model.IsBookReadyToSync(b) {
+			continue
 		}
 		if extractedOnly && !b.EpubExtracted {
 			continue
@@ -371,7 +368,7 @@ func (a *App) cmdBooksImport(ctx context.Context, args []string) error {
 	fs.String(&slug, "slug", "", "", "Optional book slug override")
 	fs.Bool(&wait, "wait", "", false, "Wait for extraction job to finish")
 	if a.Global.Help {
-		fmt.Fprintf(a.Out, "Usage: vv books import <ebook-path> [--slug <slug>] [--wait]\n\nSupported formats: .epub, .azw3, .kf8, .mobi, .fb2, .docx, .md, .txt, .html, .rtf, .pdf\n\nFlags:\n%s", fs.FormatUsage())
+		fmt.Fprintf(a.Out, "Usage: vv books import <ebook-path> [--slug <slug>] [--wait]\n\nSupported formats: %s\n\nFlags:\n%s", fsutil.SupportedUploadEbookHint, fs.FormatUsage())
 		return nil
 	}
 	if err := fs.Parse(args); err != nil {
@@ -381,15 +378,18 @@ func (a *App) cmdBooksImport(ctx context.Context, args []string) error {
 	if len(pos) != 1 {
 		return &CLIError{Code: ExitUsage, Message: "usage: vv books import <ebook-path>"}
 	}
-	c, _, err := a.client()
-	if err != nil {
-		return err
-	}
 	fields := map[string]string{}
 	if slug != "" {
 		fields["slug"] = slug
 	}
-	var job db.JobRow
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/import", map[string]any{"file": pos[0], "fields": fields})
+	}
+	c, _, err := a.client()
+	if err != nil {
+		return err
+	}
+	var job model.JobRow
 	if err := c.UploadMultipartFile(ctx, "/api/books/import", "file", pos[0], fields, &job); err != nil {
 		return err
 	}
@@ -417,6 +417,16 @@ func (a *App) cmdBooksImportAudio(ctx context.Context, args []string) error {
 	if len(files) == 0 {
 		return &CLIError{Code: ExitUsage, Message: "usage: vv books import-audio <file...>"}
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/import-audio", map[string]any{
+			"files":    files,
+			"slug":     slug,
+			"title":    title,
+			"author":   author,
+			"narrator": narrator,
+			"force":    force,
+		})
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
@@ -433,7 +443,7 @@ func (a *App) cmdBooksImportAudio(ctx context.Context, args []string) error {
 		"narrator":  narrator,
 		"force":     force,
 	}
-	var job db.JobRow
+	var job model.JobRow
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/import-audio", req, &job); err != nil {
 		return err
 	}
@@ -455,6 +465,9 @@ func (a *App) cmdBooksPrepare(ctx context.Context, args []string) error {
 	if len(pos) != 1 {
 		return &CLIError{Code: ExitUsage, Message: "usage: vv books prepare <slug>"}
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/prepare", nil)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
@@ -462,7 +475,7 @@ func (a *App) cmdBooksPrepare(ctx context.Context, args []string) error {
 	var res struct {
 		Ready bool       `json:"ready"`
 		Slug  string     `json:"slug"`
-		Job   *db.JobRow `json:"job"`
+		Job   *model.JobRow `json:"job"`
 	}
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(pos[0])+"/prepare", nil, &res); err != nil {
 		return err
@@ -524,7 +537,7 @@ func (a *App) cmdBooksUpdate(ctx context.Context, args []string) error {
 		return err
 	}
 
-	var patch library.BookConfigPatch
+	var patch model.BookConfigPatch
 	if fs.Changed("title") {
 		patch.Title = &title
 	}
@@ -585,7 +598,7 @@ func (a *App) cmdBooksUpdate(ctx context.Context, args []string) error {
 		patch.Tags = &tags
 	} else if len(addTags) > 0 || len(removeTags) > 0 {
 		var cur struct {
-			Summary db.BookRow `json:"summary"`
+			Summary model.BookRow `json:"summary"`
 		}
 		if err := c.DoJSON(ctx, http.MethodGet, "/api/books/"+url.PathEscape(slug), nil, &cur); err != nil {
 			return err
@@ -664,14 +677,14 @@ func (a *App) cmdBooksSetSeries(ctx context.Context, args []string) error {
 		return &CLIError{Code: ExitUsage, Message: "usage: vv books set-series <slug> [flags]"}
 	}
 	slug := pos[0]
-	var entries []db.BookSeriesInput
+	var entries []model.BookSeriesInput
 	if clear {
-		entries = []db.BookSeriesInput{}
+		entries = []model.BookSeriesInput{}
 	} else {
 		if seriesName == "" && seriesSlug == "" {
 			return &CLIError{Code: ExitUsage, Message: "specify --series <name>, --series-slug <slug>, or --clear"}
 		}
-		entries = []db.BookSeriesInput{{
+		entries = []model.BookSeriesInput{{
 			SeriesName:    seriesName,
 			SeriesSlug:    seriesSlug,
 			Sequence:      seq,
@@ -885,7 +898,7 @@ func (a *App) cmdBooksLink(ctx context.Context, args []string) error {
 	case len(pos) == 2:
 		// Auto-detect which book is EPUB vs audio-only.
 		var d1, d2 struct {
-			Summary db.BookRow `json:"summary"`
+			Summary model.BookRow `json:"summary"`
 		}
 		if err := c.DoJSON(ctx, http.MethodGet, "/api/books/"+url.PathEscape(pos[0]), nil, &d1); err != nil {
 			return err
@@ -906,6 +919,9 @@ func (a *App) cmdBooksLink(ctx context.Context, args []string) error {
 	default:
 		return &CLIError{Code: ExitUsage, Message: "usage: vv books link <slug> <target-slug>"}
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(primarySlug)+"/link", req)
+	}
 	var res map[string]any
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/"+url.PathEscape(primarySlug)+"/link", req, &res); err != nil {
 		return err
@@ -923,6 +939,9 @@ func (a *App) cmdBooksUnlink(ctx context.Context, args []string) error {
 			return nil
 		}
 		return &CLIError{Code: ExitUsage, Message: "usage: vv books unlink <slug>"}
+	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(args[0])+"/unlink", nil)
 	}
 	c, _, err := a.client()
 	if err != nil {
@@ -949,6 +968,9 @@ func (a *App) cmdBooksHide(ctx context.Context, args []string, hide bool) error 
 			return nil
 		}
 		return &CLIError{Code: ExitUsage, Message: fmt.Sprintf("usage: vv books %s <slug>", verb)}
+	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(args[0])+"/"+verb, nil)
 	}
 	c, _, err := a.client()
 	if err != nil {
@@ -979,7 +1001,7 @@ func (a *App) cmdBooksDelete(ctx context.Context, args []string) error {
 	}
 	if a.Global.DryRun {
 		var cur struct {
-			Summary db.BookRow `json:"summary"`
+			Summary model.BookRow `json:"summary"`
 		}
 		if err := c.DoJSON(ctx, http.MethodGet, "/api/books/"+url.PathEscape(slug), nil, &cur); err != nil {
 			return err
@@ -1017,12 +1039,15 @@ func (a *App) cmdBooksSync(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/sync", nil)
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
 	}
 	var res struct {
-		Books []db.BookRow `json:"books"`
+		Books []model.BookRow `json:"books"`
 	}
 	if err := c.DoJSON(ctx, http.MethodPost, "/api/books/sync", nil, &res); err != nil {
 		return err
@@ -1046,12 +1071,15 @@ func (a *App) cmdBooksCover(ctx context.Context, args []string) error {
 		return &CLIError{Code: ExitUsage, Message: "usage: vv books cover <slug> (<image-path> | <url>)"}
 	}
 	slug, src := args[0], args[1]
+	p := "/api/books/" + url.PathEscape(slug) + "/cover"
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, p, map[string]string{"source": src})
+	}
 	c, _, err := a.client()
 	if err != nil {
 		return err
 	}
 	var res map[string]any
-	p := "/api/books/" + url.PathEscape(slug) + "/cover"
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
 		if err := c.DoJSON(ctx, http.MethodPost, p, map[string]string{"url": src}, &res); err != nil {
 			return err
@@ -1074,6 +1102,9 @@ func (a *App) cmdBooksFetchSummary(ctx context.Context, args []string) error {
 			return nil
 		}
 		return &CLIError{Code: ExitUsage, Message: "usage: vv books fetch-summary <slug>"}
+	}
+	if a.Global.DryRun {
+		return a.emitDryRun(http.MethodPost, "/api/books/"+url.PathEscape(args[0])+"/fetch-summary", nil)
 	}
 	c, _, err := a.client()
 	if err != nil {
@@ -1113,7 +1144,7 @@ func (a *App) cmdBooksAnnotations(ctx context.Context, args []string) error {
 		return writeRaw(a.Out, raw)
 	}
 	var res struct {
-		Annotations []db.AnnotationRow `json:"annotations"`
+		Annotations []model.AnnotationRow `json:"annotations"`
 	}
 	if err := c.DoJSON(ctx, http.MethodGet, "/api/books/"+url.PathEscape(pos[0])+"/annotations", nil, &res); err != nil {
 		return err
@@ -1125,13 +1156,4 @@ func (a *App) cmdBooksAnnotations(ctx context.Context, args []string) error {
 		}
 		return a.emitTable([]string{"ID", "KIND", "CHAPTER", "SEGMENT", "NOTE"}, rows)
 	})
-}
-
-func parseJSONOrNumber(s string) (float64, error) {
-	return strconv.ParseFloat(strings.TrimSpace(s), 64)
-}
-
-func prettyJSON(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
 }

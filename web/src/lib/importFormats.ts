@@ -1,15 +1,23 @@
+export const ACCEPTED_AUDIO_EXTENSIONS =
+  '.m4b,.m4a,.mp3,.opus,.flac,.ogg,.oga,.wav,.aac,.wma';
+
+export const ACCEPTED_COVER_EXTENSIONS = '.jpg,.jpeg,.png,.webp';
+
+export const ACCEPTED_AUDIO_AND_COVER_EXTENSIONS =
+  `${ACCEPTED_AUDIO_EXTENSIONS},${ACCEPTED_COVER_EXTENSIONS}`;
+
 export const ACCEPTED_EBOOK_EXTENSIONS =
   '.epub,.azw3,.kf8,.mobi,.fb2,.docx,.md,.markdown,.txt,.html,.htm,.rtf,.pdf';
 
 export const ACCEPTED_IMPORT_EXTENSIONS =
-  `${ACCEPTED_EBOOK_EXTENSIONS},.m4b,.m4a,.mp3,.opus,.flac,.ogg,.oga,.wav,.aac,.wma,.jpg,.jpeg,.png,.webp`;
+  `${ACCEPTED_EBOOK_EXTENSIONS},${ACCEPTED_AUDIO_EXTENSIONS},${ACCEPTED_COVER_EXTENSIONS}`;
 
-export const EBOOK_EXT_RE = /\.(epub|azw3|kf8|mobi|fb2|docx|md|markdown|txt|html?|rtf|pdf)$/i;
-export const STRICT_EBOOK_EXT_RE = /\.(epub|azw3|kf8|mobi|fb2)$/i;
-export const PDF_EXT_RE = /\.pdf$/i;
+const EBOOK_EXT_RE = /\.(epub|azw3|kf8|mobi|fb2|docx|md|markdown|txt|html?|rtf|pdf)$/i;
+const STRICT_EBOOK_EXT_RE = /\.(epub|azw3|kf8|mobi|fb2)$/i;
+const PDF_EXT_RE = /\.pdf$/i;
 export const AUDIO_EXT_RE = /\.(m4b|m4a|mp3|opus|flac|ogg|oga|wav|aac|wma)$/i;
-export const COVER_EXT_RE = /\.(jpe?g|png|webp)$/i;
-export const AUDIO_FOLDER_CLUTTER_RE =
+const COVER_EXT_RE = /\.(jpe?g|png|webp)$/i;
+const AUDIO_FOLDER_CLUTTER_RE =
   /(?:^|[\s._-])(?:read\s*me|info|notes?|licen[cs]e|changelog|booklet|supplemental|companion|bonus|tracklist|contents|liner[\s._-]*notes|credits|maps?)(?:$|[\s._-])|\.(?:nfo)$/i;
 
 export interface UploadFileLike {

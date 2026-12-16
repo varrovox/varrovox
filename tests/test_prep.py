@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -9,14 +10,16 @@ from pathlib import Path
 from unittest import mock
 
 from varrovox.book import Book
+from varrovox.heteronyms import HETERONYM_SENSES
 from varrovox.phonemes import ipa_to_misaki, validate_misaki
 from varrovox.prep import (
-    HETERONYM_SENSES,
+    detect_backmatter_chapters,
+    prep_book,
+)
+from varrovox.prep_lexicon import (
     IPADictionary,
     WikiIPALookup,
     build_ipa_dict_db,
-    detect_backmatter_chapters,
-    prep_book,
 )
 
 
@@ -102,23 +105,18 @@ class TestLocalPrep(unittest.TestCase):
         )
         ipadict_uk_txt = "claus\t/ˈklɔːz/, /ˈklaʊz/\no'hair\t/əʊˈhɛə/\n"
 
-        def fake_get(url: str, **_kwargs):
-            resp = mock.MagicMock()
-            resp.raise_for_status.return_value = None
+        def fake_get(url: str, **_kwargs) -> str:
             if "eng_latn_us_broad.tsv" in url:
-                resp.text = wikipron_us_tsv
-            elif "en_UK.txt" in url:
-                resp.text = ipadict_uk_txt
-            else:
-                resp.text = ""
-            return resp
+                return wikipron_us_tsv
+            if "en_UK.txt" in url:
+                return ipadict_uk_txt
+            return ""
 
         with tempfile.TemporaryDirectory() as tmp:
             dict_dir = Path(tmp)
-            d = IPADictionary(dict_dir, offline=False)
+            d = IPADictionary(dict_dir, offline=False, fetcher=fake_get)
             try:
-                with mock.patch("requests.get", side_effect=fake_get):
-                    self.assertTrue(d.ensure_ready())
+                self.assertTrue(d.ensure_ready())
                 # Exact case wins over lowercase; multi-word entries skipped
                 self.assertEqual(d.lookup("Polish")["a"][0], "ˈpoʊlɪʃ")
                 self.assertEqual(d.lookup("polish")["a"][0], "ˈpɑlɪʃ")
@@ -425,12 +423,10 @@ class TestLocalPrep(unittest.TestCase):
         # alt separators, lead-only scoping, and SQLite caching.
         wiki_calls: list[str] = []
 
-        def fake_get(url: str, **_kwargs):
+        def fake_get(url: str, **_kwargs) -> str:
             wiki_calls.append(url)
-            resp = mock.MagicMock()
-            resp.raise_for_status.return_value = None
             if "en.wikipedia.org" in url:
-                resp.json.return_value = {
+                payload = {
                     "query": {
                         "redirects": [
                             {"from": "Zancle", "to": "Messina"},
@@ -475,7 +471,7 @@ class TestLocalPrep(unittest.TestCase):
                     }
                 }
             else:
-                resp.json.return_value = {
+                payload = {
                     "query": {
                         "pages": [
                             {
@@ -485,14 +481,15 @@ class TestLocalPrep(unittest.TestCase):
                         ],
                     }
                 }
-            return resp
+            return json.dumps(payload)
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "wiki_ipa_cache.sqlite"
-            wl = WikiIPALookup(db_path, offline=False)
+            wl = WikiIPALookup(db_path, offline=False, fetcher=fake_get)
             words = ["Croesus", "Themistocles", "Paeonia", "Sicyon", "Zancle", "Sicyonians", "Multiword", "AltWord", "CommaWord", "Abdera", "Unknownia"]
-            with mock.patch("requests.get", side_effect=fake_get):
-                first = wl.lookup_many(words)
+            first = wl.lookup_many(words)
+            calls_after_first = len(wiki_calls)
+            self.assertGreaterEqual(calls_after_first, 2)
 
             # Valid Wikipedia & Wiktionary hits parsed accurately
             self.assertEqual(first["Croesus"]["source"], "wikipedia")
@@ -510,12 +507,18 @@ class TestLocalPrep(unittest.TestCase):
             for rejected in ("Zancle", "Sicyonians", "Multiword", "Abdera", "Unknownia"):
                 self.assertNotIn(rejected, first, f"{rejected} should not be resolved")
 
-            # Second lookup (offline) reads hits and misses directly from SQLite cache with zero network calls
-            wl_offline = WikiIPALookup(db_path, offline=True)
-            second = wl_offline.lookup_many(["Croesus", "Paeonia", "Unknownia"])
+            # Repeated online lookup serves both hits and cached misses from SQLite with zero network calls
+            wl_cached = WikiIPALookup(db_path, offline=False, fetcher=fake_get)
+            second = wl_cached.lookup_many(["Croesus", "Paeonia", "Unknownia"])
+            self.assertEqual(len(wiki_calls), calls_after_first)
             self.assertEqual(second["Croesus"]["ipa"]["b"], "ˈkriːsəs")
             self.assertEqual(second["Paeonia"]["ipa"]["b"], "piːˈəʊ.ni.ə")
             self.assertNotIn("Unknownia", second)
+
+            # Offline lookup reads cached entries without network access
+            wl_offline = WikiIPALookup(db_path, offline=True)
+            third = wl_offline.lookup_many(["Croesus", "Paeonia", "Unknownia"])
+            self.assertEqual(third, second)
 
         # Legacy v1 cache (user_version=0) with poisoned redirect row auto-purges on open
         with tempfile.TemporaryDirectory() as tmp:
@@ -557,7 +560,10 @@ class TestLocalPrep(unittest.TestCase):
                     "occurrences": [{"chapter_file": "01.md", "sentence_id": "p001-s0001", "context": "Cyprians sailed"}],
                 }],
             )
-            with mock.patch("varrovox.prep.LocalNeuralG2P", side_effect=AssertionError("G2P must stay off by default")):
+            with (
+                mock.patch.dict(os.environ, {"VARROVOX_LOCAL_PREP_G2P_MODEL": "", "E2A_LOCAL_PREP_G2P_MODEL": ""}, clear=False),
+                mock.patch("varrovox.prep.LocalNeuralG2P", side_effect=AssertionError("G2P must stay off by default")),
+            ):
                 res = prep_book(
                     book,
                     offline=True,

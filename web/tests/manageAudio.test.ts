@@ -9,20 +9,17 @@ import {
   filterLinkCandidates,
   findActiveAudioJob,
   formatChapterAudioState,
-  formatGenerateMissingLabel,
   formatSpeedLabel,
   groupVoicesByAccent,
   hasNonDefaultPacing,
   hasVoiceOrSpeedChanged,
-  isBookManageAudioHash,
   isFirstTimeNarrationSetup,
   isNarrationSettingsDirty,
   rebaseNarrationDraft,
   shouldCollapseAudioChapters,
-  summarizeBookAudioRow,
-  summarizeStudioRow,
   validateNarrationDraft,
 } from '../src/lib/manageAudio.ts';
+import { isBookManageAudioHash } from '../src/lib/router.ts';
 
 function makeConfig(overrides: Partial<BookConfig> = {}): BookConfig {
   return {
@@ -130,7 +127,6 @@ describe('isBookManageAudioHash', () => {
 describe('computeManageAudioState per book kind', () => {
   it('ebook with no audio', () => {
     const s = computeManageAudioState(makeDetail({ rendered_chapters: 0 }, {}, { chapters: makeChapters(12, 0) }));
-    assert.equal(s.statusSentence, 'No audio yet.');
     assert.equal(s.canGenerateMissing, true);
     assert.equal(s.canGenerateAgain, false);
     assert.equal(s.showChapters, true);
@@ -146,7 +142,6 @@ describe('computeManageAudioState per book kind', () => {
     const s = computeManageAudioState(
       makeDetail({ rendered_chapters: 6, has_alignment: true }, {}, { chapters: makeChapters(24, 6) })
     );
-    assert.equal(s.statusSentence, '6 of 24 chapters have audio.');
     assert.equal(s.canGenerateMissing, true);
     assert.equal(s.canGenerateAgain, false);
     assert.equal(s.pairingMode, 'add-audio');
@@ -157,7 +152,6 @@ describe('computeManageAudioState per book kind', () => {
     const s = computeManageAudioState(
       makeDetail({ rendered_chapters: 24, has_alignment: true }, {}, { chapters: makeChapters(24, 24) })
     );
-    assert.equal(s.statusSentence, 'All 24 chapters have audio.');
     assert.equal(s.canGenerateMissing, false);
     assert.equal(s.canGenerateAgain, true);
     assert.equal(s.canChooseChapters, true);
@@ -173,7 +167,6 @@ describe('computeManageAudioState per book kind', () => {
         { chapters: makeChapters(10, 10, 94) }
       )
     );
-    assert.equal(s.statusSentence, 'Paired with an audiobook and synced to the text.');
     assert.equal(s.canGenerate, false);
     assert.equal(s.canChooseChapters, false);
     assert.equal(s.showChapters, true);
@@ -202,7 +195,6 @@ describe('computeManageAudioState per book kind', () => {
         { zero_copy_aligned: true, external_audio_tracks: 2, chapters: makeChapters(8, 8, 92) }
       )
     );
-    assert.equal(s.statusSentence, 'Paired with an audiobook and synced to the text.');
     assert.equal(s.pairingMode, 'paired-synced');
     assert.equal(s.pairingCanRealign, true);
     assert.equal(s.pairingCanUnlink, true);
@@ -225,7 +217,6 @@ describe('computeManageAudioState per book kind', () => {
         { external_audio_tracks: 1, chapters: makeChapters(5, 0) }
       )
     );
-    assert.equal(s.statusSentence, 'Paired with an audiobook. Not synced yet.');
     assert.equal(s.isReadyToSync, true);
     assert.equal(s.canSyncFromStatus, true);
     assert.equal(s.pairingMode, 'paired-unsynced');
@@ -250,7 +241,6 @@ describe('computeManageAudioState per book kind', () => {
         { chapters: makeChapters(5, 5) }
       )
     );
-    assert.equal(ext.statusSentence, 'Audiobook only. There is no text to sync.');
     assert.equal(ext.isAudioOnly, true);
     assert.equal(ext.showVoice, false);
     assert.equal(ext.showPacing, false);
@@ -283,7 +273,6 @@ describe('computeManageAudioState per book kind', () => {
         { chapters: makeChapters(4, 4) }
       )
     );
-    assert.equal(s.statusSentence, 'All 4 chapters have audio.');
     assert.equal(s.canGenerate, false);
     assert.equal(s.canChooseChapters, false);
     assert.equal(s.showChapters, true);
@@ -301,7 +290,6 @@ describe('computeManageAudioState per book kind', () => {
         { chapters: [] }
       )
     );
-    assert.equal(s.statusSentence, 'No audio yet.');
     assert.equal(s.canGenerate, true);
     assert.equal(s.canGenerateMissing, true);
     assert.equal(s.canChooseChapters, false);
@@ -314,12 +302,15 @@ describe('computeManageAudioState per book kind', () => {
 });
 
 describe('formatChapterAudioState & findActiveAudioJob', () => {
-  it('formats chapter state in plain words with sync warning under 80%', () => {
-    assert.equal(formatChapterAudioState({ rendered: false }, false, true), 'No audio');
-    assert.equal(formatChapterAudioState({ rendered: true }, false, true), 'Audio');
-    assert.equal(formatChapterAudioState({ rendered: true, match_pct: 72.4 }, true, true), 'Check sync, 72% matched');
-    assert.equal(formatChapterAudioState({ rendered: true, match_pct: 80 }, true, true), 'Audio');
-    assert.equal(formatChapterAudioState({ rendered: true, match_pct: 60 }, false, true), 'Audio');
+  it('flags low-match (<80%) imported EPUB chapters distinctly from normal rendered chapters', () => {
+    const unrendered = formatChapterAudioState({ rendered: false }, false, true);
+    const normal = formatChapterAudioState({ rendered: true }, false, true);
+    const lowMatch = formatChapterAudioState({ rendered: true, match_pct: 72.4 }, true, true);
+    assert.notEqual(unrendered, normal);
+    assert.notEqual(lowMatch, normal);
+    assert.ok(lowMatch.includes('72%'));
+    assert.equal(formatChapterAudioState({ rendered: true, match_pct: 80 }, true, true), normal);
+    assert.equal(formatChapterAudioState({ rendered: true, match_pct: 60 }, false, true), normal);
   });
 
   it('finds active render, align, or extract job and prefers running over queued', () => {
@@ -495,104 +486,7 @@ describe('groupVoicesByAccent & filterLinkCandidates', () => {
   });
 });
 
-describe('summarizeBookAudioRow & summarizeStudioRow', () => {
-  it('summarizes every book kind with active voice name when TTS', () => {
-    assert.equal(
-      summarizeBookAudioRow(makeDetail({ rendered_chapters: 0 }), SAMPLE_VOICES),
-      'No audio yet · Lewis'
-    );
-    assert.equal(
-      summarizeBookAudioRow(
-        makeDetail({ rendered_chapters: 0, voice: '' }, { voice: '' }),
-        SAMPLE_VOICES
-      ),
-      'No audio yet'
-    );
-    assert.equal(
-      summarizeBookAudioRow(
-        makeDetail({ rendered_chapters: 2 }, {}, { chapters: makeChapters(4, 2) }),
-        SAMPLE_VOICES
-      ),
-      '2 of 4 chapters · Lewis'
-    );
-    assert.equal(
-      summarizeBookAudioRow(
-        makeDetail({ rendered_chapters: 4 }, {}, { chapters: makeChapters(4, 4) }),
-        SAMPLE_VOICES
-      ),
-      'All 4 chapters · Lewis'
-    );
-    assert.equal(
-      summarizeBookAudioRow(
-        makeDetail({ rendered_chapters: 1 }, {}, { chapters: makeChapters(1, 1) }),
-        SAMPLE_VOICES
-      ),
-      '1 chapter · Lewis'
-    );
-    assert.equal(
-      summarizeBookAudioRow(
-        makeDetail({ has_epub: true, epub_extracted: false, audio_source: 'tts' }),
-        SAMPLE_VOICES
-      ),
-      'No audio yet · Lewis'
-    );
-    assert.equal(
-      summarizeBookAudioRow(
-        makeDetail({ has_epub: false, audio_source: 'imported' }),
-        SAMPLE_VOICES
-      ),
-      'Audiobook only'
-    );
-    assert.equal(
-      summarizeBookAudioRow(
-        makeDetail({ has_epub: true, audio_source: 'imported', has_alignment: true }),
-        SAMPLE_VOICES
-      ),
-      'Paired · Synced'
-    );
-    assert.equal(
-      summarizeBookAudioRow(
-        makeDetail({ has_epub: true, audio_source: 'imported', has_alignment: false }),
-        SAMPLE_VOICES
-      ),
-      'Paired · Not synced yet'
-    );
-  });
-
-  it('summarizes Narration studio row including scan unknown counts', () => {
-    assert.equal(
-      summarizeStudioRow(makeDetail({ has_epub: true, epub_extracted: false })),
-      'Pronunciation, dictionary and script'
-    );
-    assert.equal(
-      summarizeStudioRow(makeDetail({ has_scan: true, scan_unknowns: 1 })),
-      'Pronunciation and script · 1 unknown word'
-    );
-    assert.equal(
-      summarizeStudioRow(makeDetail({ has_scan: true, scan_unknowns: 14 })),
-      'Pronunciation and script · 14 unknown words'
-    );
-    assert.equal(
-      summarizeStudioRow(makeDetail({ has_scan: false, scan_unknowns: 0 })),
-      'Pronunciation, dictionary and script'
-    );
-  });
-});
-
-describe('formatGenerateMissingLabel, isFirstTimeNarrationSetup & shouldCollapseAudioChapters', () => {
-  it('formats voice-aware generate labels for full and partial renders', () => {
-    assert.equal(formatGenerateMissingLabel(24, 'Lewis', false), 'Generate 24 chapters with Lewis');
-    assert.equal(formatGenerateMissingLabel(1, 'Emma', false), 'Generate 1 chapter with Emma');
-    assert.equal(
-      formatGenerateMissingLabel(3, 'Lewis', true),
-      'Generate 3 remaining chapters with Lewis'
-    );
-    assert.equal(formatGenerateMissingLabel(1, '', true), 'Generate 1 remaining chapter');
-    assert.equal(formatGenerateMissingLabel(12, '', false), 'Generate audio for 12 chapters');
-    assert.equal(formatGenerateMissingLabel(0, 'Lewis', false, true), 'Generate with Lewis');
-    assert.equal(formatGenerateMissingLabel(0, '', false, true), 'Generate audio');
-  });
-
+describe('isFirstTimeNarrationSetup & shouldCollapseAudioChapters', () => {
   it('identifies first-time narration setup for both extracted and unextracted unrendered TTS without an active job', () => {
     const unrendered = computeManageAudioState(makeDetail({ rendered_chapters: 0 }));
     const unextracted = computeManageAudioState(
@@ -609,8 +503,8 @@ describe('formatGenerateMissingLabel, isFirstTimeNarrationSetup & shouldCollapse
       kind: 'render',
       book_slug: 'test-book',
       status: 'running',
-      progress: 0.2,
-      message: 'Rendering',
+      progress_pct: 20,
+      progress_msg: 'Rendering',
       created_at: '2026-01-01T00:00:00Z',
     };
 

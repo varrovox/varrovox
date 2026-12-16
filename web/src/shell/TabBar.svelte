@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Icon } from '../lib/ui';
-  import type { ShelfTab } from '../lib/readerSync';
+  import { handleNavLink, type ShelfTab } from '../lib/router';
   import { NAV_SECTIONS } from './TopBar.svelte';
 
   interface Props {
@@ -9,12 +9,6 @@
   }
 
   let { activeSection, onNavigate }: Props = $props();
-
-  function handleNavClick(e: MouseEvent, path: string) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    onNavigate(path);
-  }
 </script>
 
 <nav class="qs-tabbar" aria-label="Primary">
@@ -25,7 +19,7 @@
           href={section.href}
           class="qs-tab-link"
           aria-current={activeSection === section.id ? 'page' : undefined}
-          onclick={(e) => handleNavClick(e, section.path)}
+          onclick={(e) => handleNavLink(e, () => onNavigate(section.path))}
         >
           <Icon name={section.icon} size="lg" />
           <span class="qs-tab-label">{section.label}</span>

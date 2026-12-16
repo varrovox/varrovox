@@ -1,3 +1,5 @@
+import { PLAYER_SPEED_MAX, PLAYER_SPEED_MIN } from './audioClips.ts';
+
 export type ReaderTheme = 'auto' | 'light' | 'sepia' | 'ink';
 export type ReaderFlow = 'paginated' | 'scrolled';
 export type ReaderFontChoice = 'serif' | 'sans' | 'publisher';
@@ -76,8 +78,8 @@ export function normalizeReaderPrefs(raw: unknown): ReaderPrefs {
   const playbackRate =
     typeof obj.playbackRate === 'number' &&
     Number.isFinite(obj.playbackRate) &&
-    obj.playbackRate >= 0.5 &&
-    obj.playbackRate <= 2.5
+    obj.playbackRate >= PLAYER_SPEED_MIN &&
+    obj.playbackRate <= PLAYER_SPEED_MAX
       ? obj.playbackRate
       : base.playbackRate;
   return {

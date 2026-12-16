@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 // SharedLexiconRecommendation describes an unenabled shared lexicon that matches a book's text.
@@ -44,7 +46,7 @@ var (
 
 // IsBackmatterChapter returns true when a chapter title looks like frontmatter or scholarly apparatus.
 func IsBackmatterChapter(title string) bool {
-	t := strings.TrimSpace(multiSpaceRe.ReplaceAllString(title, " "))
+	t := textnorm.CleanWhitespace(title)
 	t = strings.TrimRight(t, ".:")
 	if t == "" {
 		return false
@@ -120,7 +122,7 @@ func (s *Service) RecommendSharedLexicons(slug string) ([]SharedLexiconRecommend
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := readBookToml(filepath.Join(dir, "book.toml"))
+	cfg, err := ReadBookToml(filepath.Join(dir, "book.toml"))
 	if err != nil {
 		return nil, err
 	}
@@ -223,14 +225,8 @@ func (s *Service) RecommendSharedLexicons(slug string) ([]SharedLexiconRecommend
 			}
 			normW := normLexApostrophe(w)
 			cnt := 0
-			if isSimpleLexWord(normW) && !strings.Contains(normW, ".") {
-				if entry.Case {
-					cnt = csCounts[normW]
-				} else {
-					cnt = ciCounts[strings.ToLower(normW)]
-				}
-			} else if isSimpleLexWord(normW) && strings.HasSuffix(normW, ".") {
-				// Dotted abbreviations like "Jr.", "cf.", "cc."
+			if isSimpleLexWord(normW) && (!strings.Contains(normW, ".") || strings.HasSuffix(normW, ".")) {
+				// Single words and dotted abbreviations like "Jr.", "cf.", "cc."
 				if entry.Case {
 					cnt = csCounts[normW]
 				} else {

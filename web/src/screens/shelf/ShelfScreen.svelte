@@ -2,7 +2,6 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import {
     api,
-    bookCoverUrl,
     type ActiveImportState,
     type AuthorSummary,
     type BookSummary,
@@ -11,7 +10,27 @@
     type JobRow,
     type SeriesSummary,
   } from '../../lib/api';
-  import { pushBackLayer } from '../../lib/backStack';
+  import { createCopyFeedback } from '../../lib/clipboard.svelte';
+  import { covers } from '../../lib/covers.svelte';
+  import {
+    displayBookTitle,
+    fmtSeq,
+    loadDensity,
+    saveDensity,
+    type ShelfDensity,
+  } from '../../lib/format';
+  import {
+    computeAvailableGenres,
+    countUncategorizedGenreBooks,
+    normalizeGenreKey,
+    UNCATEGORIZED_GENRE,
+  } from '../../lib/genre';
+  import {
+    createWindowedPagination,
+    LIST_PAGE_SIZE,
+    useSearchBackLayer,
+  } from '../../lib/listScreen.svelte';
+  import { handleNavLink } from '../../lib/router';
   import {
     areAllShowingChosen,
     buildBulkClearSeriesBody,
@@ -30,15 +49,9 @@
     toggleSlugSelection,
     toggleStackSelection,
   } from '../../lib/bulk';
-  import { readNavStamp, viewStateCache } from '../../lib/navMemory';
+  import { viewStateCache } from '../../lib/navMemory';
   import { offline } from '../../lib/offline.svelte';
-  import {
-    buildShelfSharePayload,
-    preferNativeShare,
-    shareActionIcon,
-    shareActionLabel,
-    shareLink,
-  } from '../../lib/share';
+  import { buildShelfSharePayload } from '../../lib/share';
   import {
     createRouteUrlSync,
     flushPendingRouteUrlSync,
@@ -48,44 +61,35 @@
   import {
     buildShelfItems,
     COLLAPSE_STORAGE,
-    computeAvailableGenres,
     computeAvailableTags,
     computeBookTileStatus,
     computeFormatCounts,
     computeReadCounts,
     computeStackTileInfo,
     countActiveFilters,
-    countUncategorizedGenreBooks,
-    DENSITY_STORAGE,
     describeActiveFilters,
-    displayBookTitle,
     filterAndSortBooks,
     findResumeBook,
     findSearchEntityMatches,
     findUpNextSeries,
-    fmtSeq,
-    LEGACY_SORT_KEY_STORAGE,
     pickSampleCovers,
     SORT_KEY_STORAGE,
     SORT_OPTIONS,
     sortShortLabel,
-    UNCATEGORIZED_GENRE,
     type FormatFilter,
     type ReadFilter,
-    type ShelfDensity,
     type SortKey,
   } from '../../lib/shelf';
-  import { normalizeGenreKey } from '../../lib/genre';
   import {
     Button,
     ConfirmDialog,
-    Field,
     Icon,
-    IconButton,
     ListRow,
     Skeleton,
     focusIsLost,
+    hasOpenDialog,
   } from '../../lib/ui';
+  import SearchInput from '../../components/SearchInput.svelte';
   import SaveBar from '../../shell/SaveBar.svelte';
   import BulkActionsSheet, { type BulkActionChoice } from './BulkActionsSheet.svelte';
   import BulkAuthorDialog from './BulkAuthorDialog.svelte';
@@ -94,20 +98,18 @@
   import BulkSeriesDialog from './BulkSeriesDialog.svelte';
   import BulkShelvesDialog from './BulkShelvesDialog.svelte';
   import DiscoverBookDialog from './DiscoverBookDialog.svelte';
-  import BookTile from './BookTile.svelte';
+  import BookTile from '../../components/BookTile.svelte';
+  import StackTile from '../../components/StackTile.svelte';
   import ContinueStrip from './ContinueStrip.svelte';
   import DiscoverSection from './DiscoverSection.svelte';
-  import StackTile from './StackTile.svelte';
   import ViewOptionsSheet from './ViewOptionsSheet.svelte';
 
-  const PAGE_SIZE = 60;
   const DISCOVER_PREVIEW_LIMIT = 6;
   const SKELETON_SLOTS = [1, 2, 3, 4, 5, 6] as const;
 
   function loadSort(): SortKey {
     try {
-      const saved = (localStorage.getItem(SORT_KEY_STORAGE) ??
-        localStorage.getItem(LEGACY_SORT_KEY_STORAGE)) as SortKey | null;
+      const saved = localStorage.getItem(SORT_KEY_STORAGE) as SortKey | null;
       if (saved && SORT_OPTIONS.some((o) => o.value === saved)) return saved;
     } catch {}
     return 'recent';
@@ -120,14 +122,6 @@
       if (saved === '1' || saved === 'true') return true;
     } catch {}
     return true;
-  }
-
-  function loadDensity(): ShelfDensity {
-    try {
-      const saved = localStorage.getItem(DENSITY_STORAGE);
-      if (saved === 'comfortable' || saved === 'compact') return saved;
-    } catch {}
-    return 'compact';
   }
 
   interface Props {
@@ -238,6 +232,16 @@
   let activeSeries = $state(
     initialView ? initialView.activeSeries : initialUrlFilters.activeSeries
   );
+  let currentFilterState = $derived({
+    query,
+    formatFilter,
+    readFilter,
+    offlineOnly,
+    activeGenre,
+    activeTag,
+    activeAuthor,
+    activeSeries,
+  });
   let sortBy = $state<SortKey>(loadSort());
   let collapseSeries = $state<boolean>(loadCollapseSeries());
   let density = $state<ShelfDensity>(loadDensity());
@@ -259,9 +263,7 @@
   let pendingEnrichMsg = '';
   let pendingSyncMsg = '';
   let pendingSyncIsErr = false;
-  let visibleCount = $state(Math.max(PAGE_SIZE, initialView?.visibleCount ?? PAGE_SIZE));
-  let loadMoreEl = $state<HTMLDivElement | null>(null);
-  let searchWrapEl = $state<HTMLDivElement | null>(null);
+  let searchRef = $state<SearchInput | null>(null);
   let desktopHeadingEl = $state<HTMLHeadingElement | null>(null);
   let mobileHeadingEl = $state<HTMLHeadingElement | null>(null);
   let saveBarWrapEl = $state<HTMLDivElement | null>(null);
@@ -269,65 +271,27 @@
   let dragging = $state(false);
   let dragDepth = 0;
 
-  let failedCovers = $state<Set<string>>(new Set());
-  let offlineCoverUrls = $state<Record<string, string>>({});
-  let destroyed = false;
-  const pendingCoverLoads = new Set<string>();
-  const failedOfflineCovers = new Set<string>();
-
-  let copied = $state(false);
-  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
-  const nativeShare = preferNativeShare();
-  const shareLabel = shareActionLabel(nativeShare);
-  const shareIcon = shareActionIcon(nativeShare);
-
-  function clearCopiedTimer() {
-    if (copiedTimer) {
-      clearTimeout(copiedTimer);
-      copiedTimer = null;
-    }
-  }
+  const shareFeedback = createCopyFeedback({
+    onNotify: (msg, isErr) => onNotify(msg, isErr),
+  });
 
   async function handleShareView() {
     flushPendingRouteUrlSync();
-    const path = formatShelfPath({
-      query,
-      formatFilter,
-      readFilter,
-      offlineOnly,
-      activeGenre,
-      activeTag,
-      activeAuthor,
-      activeSeries,
-    });
+    const path = formatShelfPath(currentFilterState);
     const payload = buildShelfSharePayload({
       path,
       query,
       filterLabels: activeFilterParts,
     });
-    const res = await shareLink(payload, { preferNative: nativeShare });
-    if (destroyed) return;
-    if (res.outcome === 'copied') {
-      copied = true;
-      clearCopiedTimer();
-      copiedTimer = setTimeout(() => {
-        copiedTimer = null;
-        copied = false;
-      }, 2000);
-      onNotify('Link copied');
-    } else if (res.outcome === 'error') {
-      onNotify(res.error || 'Could not copy link', true);
-    }
+    await shareFeedback.share(payload);
   }
 
-  // Catalogue discovery state (identical two-stage search, debounce, abort handling as legacy)
   let discoverItems = $state<DiscoverItem[]>([]);
   let discoverLoading = $state(false);
   let discoverMoreLoading = $state(false);
   let discoverQuery = $state('');
   let discoverError = $state('');
   let discoverOpenLibraryFailed = $state(false);
-  let failedDiscoverCovers = $state<Set<string>>(new Set());
   let selectedDiscover = $state<DiscoverItem | null>(null);
   let showAllFree = $state(initialView?.showAllFree ?? false);
   let showAllMore = $state(initialView?.showAllMore ?? false);
@@ -350,7 +314,6 @@
     return set;
   });
 
-  // Persist user view preferences
   $effect(() => {
     try {
       localStorage.setItem(SORT_KEY_STORAGE, sortBy);
@@ -362,66 +325,32 @@
     } catch {}
   });
   $effect(() => {
-    try {
-      localStorage.setItem(DENSITY_STORAGE, density);
-    } catch {}
+    saveDensity(density);
   });
 
-  // Back-button layers for search, view options, and preview modal
-  let searchActive = $derived(query.length > 0);
-  $effect(() => {
-    if (!searchActive) return;
-    return pushBackLayer(() => {
-      if (initialNavPos != null && readNavStamp(window.history.state) !== initialNavPos) return;
+  // Declared before urlSync so the search back layer pushes before URL sync writes to it.
+  useSearchBackLayer({
+    navPos: initialNavPos,
+    isActive: () => query.length > 0,
+    onClear: () => {
       query = '';
-      const input = searchWrapEl?.querySelector('input');
-      if (input instanceof HTMLElement) input.blur();
-    });
+      searchRef?.blur();
+    },
   });
 
-  // Keep search query & filters in the hash URL for sharing and reloads
-  // (declared after searchActive so the search back layer pushes before URL sync writes to it).
   const urlSync = createRouteUrlSync({
     navPos: initialNavPos,
-    getPath: () =>
-      formatShelfPath({
-        query,
-        formatFilter,
-        readFilter,
-        offlineOnly,
-        activeGenre,
-        activeTag,
-        activeAuthor,
-        activeSeries,
-      }),
+    getPath: () => formatShelfPath(currentFilterState),
     onSynced: (path) => onUrlSynced?.(path),
   });
   let prevUrlQuery = untrack(() => query.trim());
   let prevUrlNonQueryKey = untrack(() =>
-    formatShelfPath({
-      query: '',
-      formatFilter,
-      readFilter,
-      offlineOnly,
-      activeGenre,
-      activeTag,
-      activeAuthor,
-      activeSeries,
-    })
+    formatShelfPath({ ...currentFilterState, query: '' })
   );
   let urlSyncInitialized = false;
   $effect(() => {
     const trimmedQuery = query.trim();
-    const nonQueryKey = formatShelfPath({
-      query: '',
-      formatFilter,
-      readFilter,
-      offlineOnly,
-      activeGenre,
-      activeTag,
-      activeAuthor,
-      activeSeries,
-    });
+    const nonQueryKey = formatShelfPath({ ...currentFilterState, query: '' });
     if (
       urlSyncInitialized &&
       trimmedQuery === prevUrlQuery &&
@@ -435,15 +364,6 @@
     prevUrlQuery = trimmedQuery;
     prevUrlNonQueryKey = nonQueryKey;
     urlSync.sync({ immediate });
-  });
-  $effect(() => {
-    if (!viewOptionsOpen) return;
-    return pushBackLayer(() => (viewOptionsOpen = false));
-  });
-  let discoverPreviewOpen = $derived(selectedDiscover !== null);
-  $effect(() => {
-    if (!discoverPreviewOpen) return;
-    return pushBackLayer(() => (selectedDiscover = null));
   });
 
   let activeEnrichJob = $derived(
@@ -509,7 +429,7 @@
     const targets: Array<HTMLElement | null | undefined> = [
       desktopHeadingEl,
       mobileHeadingEl,
-      searchWrapEl?.querySelector<HTMLElement>('input'),
+      searchRef?.getInput(),
     ];
     for (const el of targets) {
       if (el && el.offsetParent !== null) {
@@ -627,7 +547,7 @@
   function handleWindowKeydown(e: KeyboardEvent) {
     if (!isChoosing || e.key !== 'Escape') return;
     if (e.defaultPrevented || e.isComposing) return;
-    if (document.querySelector('dialog[open]')) return;
+    if (hasOpenDialog()) return;
     // Escape in the search field belongs to the field. Ending here would drop the whole choice.
     const target = e.target instanceof Element ? e.target : null;
     if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
@@ -635,7 +555,6 @@
     exitChoosing();
   }
 
-  // Derived filter counts & auto-reset effects
   let availableGenres = $derived(computeAvailableGenres(books));
   let uncategorizedGenreCount = $derived(countUncategorizedGenreBooks(books));
   let availableTags = $derived(computeAvailableTags(books));
@@ -680,24 +599,8 @@
     if (formatFilter === 'ai' && formatCounts.ai === 0) formatFilter = 'all';
   });
 
-  // Filtering, sorting, collapsing, Continue, Up Next, and search entity matches
-  let activeFilterCount = $derived(
-    countActiveFilters({
-      formatFilter,
-      readFilter,
-      offlineOnly,
-      activeGenre,
-      activeTag,
-      activeAuthor,
-      activeSeries,
-    })
-  );
-  let activeFilterParts = $derived(
-    describeActiveFilters(
-      { formatFilter, readFilter, offlineOnly, activeGenre, activeTag, activeAuthor, activeSeries },
-      availableGenres
-    )
-  );
+  let activeFilterCount = $derived(countActiveFilters(currentFilterState));
+  let activeFilterParts = $derived(describeActiveFilters(currentFilterState, availableGenres));
   let hasNonSearchFilter = $derived(activeFilterCount > 0);
   let isFiltered = $derived(Boolean(query.trim() || hasNonSearchFilter));
 
@@ -714,12 +617,7 @@
   );
 
   let filteredAndSorted = $derived(
-    filterAndSortBooks(
-      books,
-      { query, formatFilter, readFilter, offlineOnly, activeGenre, activeTag, activeAuthor, activeSeries },
-      sortBy,
-      offline.savedBooks
-    )
+    filterAndSortBooks(books, currentFilterState, sortBy, offline.savedBooks)
   );
 
   let shouldCollapse = $derived(collapseSeries && !query.trim() && !activeSeries);
@@ -822,168 +720,31 @@
       searchEntityMatches.authors.length > 0
   );
 
-  // Windowed pagination (60 at a time + IntersectionObserver)
-  let prevQuery = untrack(() => query);
-  let prevActiveGenre = untrack(() => activeGenre);
-  let prevActiveTag = untrack(() => activeTag);
-  let prevFormatFilter = untrack(() => formatFilter);
-  let prevActiveAuthor = untrack(() => activeAuthor);
-  let prevActiveSeries = untrack(() => activeSeries);
-  let prevOfflineOnly = untrack(() => offlineOnly);
-  let prevReadFilter = untrack(() => readFilter);
-  let prevSortBy = untrack(() => sortBy);
-  let prevCollapseSeries = untrack(() => collapseSeries);
-  $effect(() => {
-    if (
-      query !== prevQuery ||
-      activeGenre !== prevActiveGenre ||
-      activeTag !== prevActiveTag ||
-      formatFilter !== prevFormatFilter ||
-      activeAuthor !== prevActiveAuthor ||
-      activeSeries !== prevActiveSeries ||
-      offlineOnly !== prevOfflineOnly ||
-      readFilter !== prevReadFilter ||
-      sortBy !== prevSortBy ||
-      collapseSeries !== prevCollapseSeries
-    ) {
-      prevQuery = query;
-      prevActiveGenre = activeGenre;
-      prevActiveTag = activeTag;
-      prevFormatFilter = formatFilter;
-      prevActiveAuthor = activeAuthor;
-      prevActiveSeries = activeSeries;
-      prevOfflineOnly = offlineOnly;
-      prevReadFilter = readFilter;
-      prevSortBy = sortBy;
-      prevCollapseSeries = collapseSeries;
-      visibleCount = PAGE_SIZE;
-    }
+  const pagination = createWindowedPagination({
+    pageSize: LIST_PAGE_SIZE,
+    initialVisibleCount: initialView?.visibleCount,
+    getTotalCount: () => shelfItems.length,
+    getResetKey: () =>
+      [...Object.values(currentFilterState), sortBy, collapseSeries].join('\0'),
   });
 
   $effect(() => {
     if (navPos == null) return;
     viewStateCache.set(navPos, {
-      query,
-      formatFilter,
-      readFilter,
-      offlineOnly,
-      activeGenre,
-      activeTag,
-      activeAuthor,
-      activeSeries,
-      visibleCount,
+      ...currentFilterState,
+      visibleCount: pagination.visibleCount,
       showAllFree,
       showAllMore,
     } satisfies ShelfViewState);
   });
 
-  let visibleShelfItems = $derived(shelfItems.slice(0, visibleCount));
-  let hasMoreItems = $derived(shelfItems.length > visibleCount);
-
-  $effect(() => {
-    const sentinel = loadMoreEl;
-    void visibleCount;
-    if (!sentinel || !hasMoreItems || typeof IntersectionObserver === 'undefined') return;
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          visibleCount = Math.min(shelfItems.length, visibleCount + PAGE_SIZE);
-        }
-      },
-      { rootMargin: '400px 0px' }
-    );
-    obs.observe(sentinel);
-    return () => obs.disconnect();
-  });
-
-  // Offline cover blob loading & cleanup
-  $effect(() => {
-    const saved = offline.savedBooks;
-    const isOffline = offline.isOffline;
-    const failed = failedCovers;
-
-    untrack(() => {
-      let pruned: Record<string, string> | null = null;
-      for (const [slug, url] of Object.entries(offlineCoverUrls)) {
-        if (!saved[slug] || !saved[slug].has_cover) {
-          URL.revokeObjectURL(url);
-          if (!pruned) pruned = { ...offlineCoverUrls };
-          delete pruned[slug];
-          failedOfflineCovers.delete(slug);
-        }
-      }
-      if (pruned) {
-        offlineCoverUrls = pruned;
-      }
-
-      if (!isOffline && failed.size === 0) return;
-
-      for (const [slug, info] of Object.entries(saved)) {
-        if (!info?.has_cover) continue;
-        if (offlineCoverUrls[slug] || pendingCoverLoads.has(slug) || failedOfflineCovers.has(slug)) continue;
-        if (isOffline || failed.has(slug)) {
-          pendingCoverLoads.add(slug);
-          offline
-            .getCoverBlob(slug)
-            .then((blob) => {
-              if (destroyed || !blob || !offline.savedBooks[slug] || offlineCoverUrls[slug]) return;
-              const url = URL.createObjectURL(blob);
-              offlineCoverUrls = { ...offlineCoverUrls, [slug]: url };
-            })
-            .finally(() => {
-              pendingCoverLoads.delete(slug);
-            });
-        }
-      }
-    });
-  });
+  let visibleShelfItems = $derived(shelfItems.slice(0, pagination.visibleCount));
+  let hasMoreItems = $derived(pagination.hasMore);
 
   onDestroy(() => {
-    destroyed = true;
-    clearCopiedTimer();
     urlSync.destroy();
-    for (const url of Object.values(offlineCoverUrls)) {
-      URL.revokeObjectURL(url);
-    }
   });
 
-  function coverSrcFor(book: BookSummary): string | null {
-    if (offlineCoverUrls[book.slug]) return offlineCoverUrls[book.slug];
-    if (offline.isOffline) return null;
-    if (!book.cover_path || failedCovers.has(book.slug)) return null;
-    return bookCoverUrl(book.slug, book.updated_at, book.cover_path);
-  }
-
-  function coverSrcForSlug(slug: string | undefined): string | null {
-    if (!slug) return null;
-    const book = booksBySlug.get(slug);
-    if (book) return coverSrcFor(book);
-    if (offlineCoverUrls[slug]) return offlineCoverUrls[slug];
-    if (offline.isOffline || failedCovers.has(slug)) return null;
-    return bookCoverUrl(slug);
-  }
-
-  function markCoverFailed(slug: string) {
-    if (offlineCoverUrls[slug]) {
-      URL.revokeObjectURL(offlineCoverUrls[slug]);
-      const next = { ...offlineCoverUrls };
-      delete next[slug];
-      offlineCoverUrls = next;
-      failedOfflineCovers.add(slug);
-      return;
-    }
-    if (failedCovers.has(slug)) return;
-    const next = new Set(failedCovers);
-    next.add(slug);
-    failedCovers = next;
-  }
-
-  /** Retry covers that failed to load (called by App after a library rescan). */
-  export function resetCovers() {
-    failedCovers = new Set();
-  }
-
-  // Two-stage Catalogue Discovery
   let booksVersion = $derived(`${books.length}:${books.map((b) => b.slug).join(',')}`);
   let shouldDiscover = $derived(
     !isChoosing && discoverEnabled && !offline.isOffline && !offlineOnly && query.trim().length >= 2
@@ -1040,7 +801,6 @@
           if (ac.signal.aborted || fullDone) return;
           discoverItems = gtRes.items || [];
           discoverQuery = q;
-          failedDiscoverCovers = new Set();
           if (discoverItems.length > 0) {
             discoverLoading = false;
           }
@@ -1055,7 +815,6 @@
           discoverItems = res.items || [];
           discoverQuery = q;
           discoverOpenLibraryFailed = Boolean(res.openlibrary_failed);
-          failedDiscoverCovers = new Set();
         })
         .catch((e: any) => {
           if (ac.signal.aborted || e?.name === 'AbortError') return;
@@ -1106,13 +865,6 @@
     }
   }
 
-  function markDiscoverCoverFailed(id: string) {
-    if (failedDiscoverCovers.has(id)) return;
-    const next = new Set(failedDiscoverCovers);
-    next.add(id);
-    failedDiscoverCovers = next;
-  }
-
   function handleDiscoverRequestChanged(itemId: string, requested: boolean, requestId?: string) {
     discoverItems = discoverItems.map((it) =>
       it.id === itemId ? { ...it, requested_by_me: requested, my_request_id: requestId || '' } : it
@@ -1156,12 +908,6 @@
     }
     return `${books.length} ${bookWord}`;
   });
-
-  function handleEntityLink(e: MouseEvent, fn: () => void) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    fn();
-  }
 </script>
 
 <svelte:window
@@ -1204,7 +950,6 @@
 {/if}
 
 <div class={['shelf-screen', { 'shelf-screen-choosing': isChoosing }]}>
-  <!-- Single 44px controls row on phones; desktop toolbar row with Library · count -->
   <div class="shelf-controls">
     <div class="shelf-desktop-head">
       <h1 class="shelf-heading" tabindex="-1" bind:this={desktopHeadingEl}>Library</h1>
@@ -1213,22 +958,14 @@
       {/if}
     </div>
 
-    <div class={['shelf-search', { 'shelf-search-has-value': Boolean(query) }]} bind:this={searchWrapEl}>
-      <Field
+    <div class="shelf-search">
+      <SearchInput
+        bind:this={searchRef}
         label="Search library"
-        hideLabel
-        type="search"
-        inputmode="search"
-        enterkeyhint="search"
-        leadingIcon="search"
         placeholder="Search library"
+        focusOnClear={false}
         bind:value={query}
       />
-      {#if query}
-        <span class="shelf-search-clear">
-          <IconButton icon="x" label="Clear search" variant="ghost" onclick={() => (query = '')} />
-        </span>
-      {/if}
     </div>
 
     <div class="shelf-view-trigger">
@@ -1264,10 +1001,10 @@
   {#if !isChoosing && resumeBook && resumeBook.progress && !isFiltered}
     <ContinueStrip
       book={resumeBook}
-      coverSrc={coverSrcFor(resumeBook)}
+      coverSrc={covers.forBook(resumeBook)}
       {onOpenBook}
       onResumeBook={(slug) => onResumeBook(slug)}
-      onCoverError={markCoverFailed}
+      onCoverError={(slug) => covers.markFailed(slug)}
     />
   {/if}
 
@@ -1285,7 +1022,7 @@
         <a
           href={`#/series/${encodeURIComponent(upNextSeries.slug)}`}
           class="up-next-series"
-          onclick={(e) => handleEntityLink(e, () => onOpenSeries?.(upNextSeries.slug))}
+          onclick={(e) => handleNavLink(e, () => onOpenSeries?.(upNextSeries.slug))}
         >
           {upNextSeries.name}
         </a>
@@ -1293,7 +1030,7 @@
         <a
           href={`#/books/${encodeURIComponent(nextSlug)}`}
           class="up-next-book"
-          onclick={(e) => handleEntityLink(e, () => onOpenBook(nextSlug))}
+          onclick={(e) => handleNavLink(e, () => onOpenBook(nextSlug))}
         >
           {nextSeq}{nextTitle}
         </a>
@@ -1311,7 +1048,7 @@
           title={s.name}
           meta={`Series · ${s.book_count} ${s.book_count === 1 ? 'book' : 'books'}`}
           href={`#/series/${encodeURIComponent(s.slug)}`}
-          onclick={(e) => handleEntityLink(e, () => onOpenSeries?.(s.slug))}
+          onclick={(e) => handleNavLink(e, () => onOpenSeries?.(s.slug))}
         >
           {#snippet leading()}<Icon name="series" size="md" />{/snippet}
         </ListRow>
@@ -1322,7 +1059,7 @@
           title={c.name}
           meta={`${kindLabel} · ${c.book_count} ${c.book_count === 1 ? 'book' : 'books'}`}
           href={`#/collections/${encodeURIComponent(c.slug)}`}
-          onclick={(e) => handleEntityLink(e, () => onOpenCollection?.(c.slug))}
+          onclick={(e) => handleNavLink(e, () => onOpenCollection?.(c.slug))}
         >
           {#snippet leading()}<Icon name="collections" size="md" />{/snippet}
         </ListRow>
@@ -1332,7 +1069,7 @@
           title={a.name}
           meta={`Author · ${a.book_count} ${a.book_count === 1 ? 'book' : 'books'}`}
           href={`#/authors/${encodeURIComponent(a.slug)}`}
-          onclick={(e) => handleEntityLink(e, () => onOpenAuthor?.(a.slug))}
+          onclick={(e) => handleNavLink(e, () => onOpenAuthor?.(a.slug))}
         >
           {#snippet leading()}<Icon name="authors" size="md" />{/snippet}
         </ListRow>
@@ -1378,10 +1115,10 @@
             {#if isFiltered && !isChoosing}
               <Button
                 variant="ghost"
-                icon={copied ? 'check' : shareIcon}
+                icon={shareFeedback.copied ? 'check' : shareFeedback.shareIcon}
                 onclick={() => void handleShareView()}
               >
-                {copied ? 'Copied' : shareLabel}
+                {shareFeedback.copied ? 'Copied' : shareFeedback.shareLabel}
               </Button>
             {/if}
             {#if isChoosing && showingSlugs.length > 0}
@@ -1394,19 +1131,7 @@
       {/if}
     </div>
 
-    <ConfirmDialog
-  bind:open={syncConfirmOpen}
-  title={syncConfirmTitle}
-  message={syncConfirmMessage}
-  confirmLabel={syncConfirmSlugs.length === 1 ? 'Start sync' : 'Sync all'}
-  onconfirm={confirmBulkSync}
-  onafterconfirm={handleAfterBulkSync}
-  oncancel={() => {
-    if (syncConfirmSource === 'bulk') void restoreOrganizeFocus();
-  }}
-/>
-
-{#if isChoosing}
+    {#if isChoosing}
       <div class="shelf-choose-bar" bind:this={saveBarWrapEl}>
         <SaveBar
           ariaLabel="Organize chosen books"
@@ -1476,7 +1201,7 @@
         {#each visibleShelfItems as item (item.key)}
           {#if item.kind === 'series'}
             {@const s = item.series}
-            {@const covers = pickSampleCovers(s.sample_covers, item.books)}
+            {@const sampleCovers = pickSampleCovers(s.sample_covers, item.books)}
             {@const hasPage = Boolean(onOpenSeries && seriesList.some((x) => x.slug === s.slug))}
             {@const memberSlugs = item.books.map((b) => b.slug)}
             {@const stackSel = isChoosing ? computeStackSelection(selectedSlugs, memberSlugs) : null}
@@ -1485,8 +1210,8 @@
               title={s.name}
               info={computeStackTileInfo(item)}
               {density}
-              primaryCoverSrc={coverSrcForSlug(covers[0])}
-              secondaryCoverSrc={coverSrcForSlug(covers[1])}
+              primaryCoverSrc={covers.forSlug(sampleCovers[0], booksBySlug)}
+              secondaryCoverSrc={covers.forSlug(sampleCovers[1], booksBySlug)}
               href={hasPage ? `#/series/${encodeURIComponent(s.slug)}` : null}
               choosing={isChoosing}
               chosenCount={stackSel?.chosen ?? 0}
@@ -1500,15 +1225,15 @@
                 }
               }}
               onPrimaryCoverError={() => {
-                if (covers[0]) markCoverFailed(covers[0]);
+                if (sampleCovers[0]) covers.markFailed(sampleCovers[0]);
               }}
               onSecondaryCoverError={() => {
-                if (covers[1]) markCoverFailed(covers[1]);
+                if (sampleCovers[1]) covers.markFailed(sampleCovers[1]);
               }}
             />
           {:else if item.kind === 'collection'}
             {@const col = item.collection}
-            {@const covers = pickSampleCovers(col.sample_covers, item.books)}
+            {@const sampleCovers = pickSampleCovers(col.sample_covers, item.books)}
             {@const memberSlugs = item.books.map((b) => b.slug)}
             {@const stackSel = isChoosing ? computeStackSelection(selectedSlugs, memberSlugs) : null}
             <StackTile
@@ -1516,8 +1241,8 @@
               title={col.name}
               info={computeStackTileInfo(item)}
               {density}
-              primaryCoverSrc={coverSrcForSlug(covers[0])}
-              secondaryCoverSrc={coverSrcForSlug(covers[1])}
+              primaryCoverSrc={covers.forSlug(sampleCovers[0], booksBySlug)}
+              secondaryCoverSrc={covers.forSlug(sampleCovers[1], booksBySlug)}
               href={`#/collections/${encodeURIComponent(col.slug)}`}
               choosing={isChoosing}
               chosenCount={stackSel?.chosen ?? 0}
@@ -1525,10 +1250,10 @@
               onToggleChoose={() => toggleChooseStack(memberSlugs)}
               onOpen={() => onOpenCollection?.(col.slug)}
               onPrimaryCoverError={() => {
-                if (covers[0]) markCoverFailed(covers[0]);
+                if (sampleCovers[0]) covers.markFailed(sampleCovers[0]);
               }}
               onSecondaryCoverError={() => {
-                if (covers[1]) markCoverFailed(covers[1]);
+                if (sampleCovers[1]) covers.markFailed(sampleCovers[1]);
               }}
             />
           {:else}
@@ -1542,28 +1267,25 @@
             })}
             <BookTile
               {book}
-              coverSrc={coverSrcFor(book)}
+              coverSrc={covers.forBook(book)}
               {status}
               {density}
               choosing={isChoosing}
               chosen={isChoosing && selectedSlugs.has(book.slug)}
               onToggleChoose={toggleChooseBook}
               {onOpenBook}
-              onCoverError={markCoverFailed}
+              onCoverError={(slug) => covers.markFailed(slug)}
             />
           {/if}
         {/each}
       </div>
 
       {#if hasMoreItems}
-        <div class="load-more-row" bind:this={loadMoreEl}>
+        <div class="load-more-row" bind:this={pagination.loadMoreEl}>
           <span class="load-more-label">
             Showing {visibleShelfItems.length} of {shelfItems.length} {shouldCollapse ? 'items' : 'books'}
           </span>
-          <Button
-            variant="secondary"
-            onclick={() => (visibleCount = Math.min(shelfItems.length, visibleCount + PAGE_SIZE))}
-          >
+          <Button variant="secondary" onclick={() => pagination.loadMore()}>
             Load more
           </Button>
         </div>
@@ -1584,7 +1306,6 @@
         openLibraryFailed={discoverOpenLibraryFailed}
         {isAdmin}
         {activeGutenbergImports}
-        failedCovers={failedDiscoverCovers}
         {showAllFree}
         {showAllMore}
         previewLimit={DISCOVER_PREVIEW_LIMIT}
@@ -1592,7 +1313,6 @@
         onToggleShowAllMore={() => (showAllMore = !showAllMore)}
         onPreview={(item) => (selectedDiscover = item)}
         onImportGutenberg={quickImportGutenberg}
-        onCoverError={markDiscoverCoverFailed}
       />
     </div>
   {/if}
@@ -1703,6 +1423,18 @@
     oncancel={() => void restoreOrganizeFocus()}
   />
 
+  <ConfirmDialog
+    bind:open={syncConfirmOpen}
+    title={syncConfirmTitle}
+    message={syncConfirmMessage}
+    confirmLabel={syncConfirmSlugs.length === 1 ? 'Start sync' : 'Sync all'}
+    onconfirm={confirmBulkSync}
+    onafterconfirm={handleAfterBulkSync}
+    oncancel={() => {
+      if (syncConfirmSource === 'bulk') void restoreOrganizeFocus();
+    }}
+  />
+
   <!-- Mounted after destination dialogs so handoff pushes the destination Back layer first -->
   <BulkActionsSheet
     bind:open={actionsSheetOpen}
@@ -1770,37 +1502,14 @@
   }
 
   .shelf-search {
-    position: relative;
     flex: 1;
     min-width: 0;
-  }
-
-  .shelf-search-clear {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: inline-flex;
-  }
-
-  .shelf-search :global(.vv-control::-webkit-search-cancel-button),
-  .shelf-search :global(.vv-control::-webkit-search-decoration) {
-    -webkit-appearance: none;
-    appearance: none;
-  }
-
-  .shelf-search :global(.vv-control:focus-visible) {
-    border-color: var(--color-line);
-  }
-
-  .shelf-search-has-value :global(.vv-control) {
-    padding-right: var(--space-10);
   }
 
   .shelf-view-trigger {
     flex-shrink: 0;
   }
 
-  /* Offline banner */
   .offline-notice {
     display: flex;
     flex-wrap: wrap;
@@ -1828,7 +1537,6 @@
     flex-shrink: 0;
   }
 
-  /* Up next quiet row */
   .up-next-row {
     display: flex;
     align-items: center;
@@ -1869,13 +1577,11 @@
     flex-shrink: 0;
   }
 
-  /* Search entity matches */
   .entity-section {
     border-top: var(--border-hairline) solid var(--color-line);
     border-bottom: var(--border-hairline) solid var(--color-line);
   }
 
-  /* Main shelf heading & grid */
   .shelf-section {
     padding-top: var(--space-4);
   }
@@ -1940,7 +1646,6 @@
     max-width: none;
   }
 
-  /* Phone grid: Compact (3 across, default) or Comfortable (2 across) */
   .shelf-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2032,7 +1737,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Drag-and-drop overlay */
   .drop-overlay {
     position: fixed;
     inset: 0;

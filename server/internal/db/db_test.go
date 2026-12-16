@@ -82,17 +82,21 @@ func TestProgressNanoPrecisionAndFutureClamp(t *testing.T) {
 
 func TestDeleteBookDataAndDeleteUserCascade(t *testing.T) {
 	d := openTestDB(t)
-	u1, err := d.EnsureUser("bob@example.com", "Bob", "reader", []string{"kids"}, false)
-	if err != nil {
+	if _, err := d.EnsureUser("bob@example.com", "Bob", "reader", []string{"kids"}, false); err != nil {
 		t.Fatalf("ensure user: %v", err)
 	}
-	// Second EnsureUser within 5m should throttle last_seen_at writes
+	// Backdate last_seen_at directly in SQLite while the in-memory throttle window is still fresh:
+	// a repeat EnsureUser within 5m must NOT issue an UPDATE to overwrite last_seen_at.
+	const backdated = "2020-01-01T00:00:00Z"
+	if _, err := d.sql.Exec(`UPDATE users SET last_seen_at = ? WHERE id = ?`, backdated, "bob@example.com"); err != nil {
+		t.Fatalf("backdate last_seen_at: %v", err)
+	}
 	u2, err := d.EnsureUser("bob@example.com", "Bob", "reader", []string{"kids"}, false)
 	if err != nil {
 		t.Fatalf("ensure user repeat: %v", err)
 	}
-	if u2.LastSeenAt != u1.LastSeenAt {
-		t.Fatalf("expected repeat EnsureUser within 5m to keep LastSeenAt=%q, got %q", u1.LastSeenAt, u2.LastSeenAt)
+	if u2.LastSeenAt != backdated {
+		t.Fatalf("expected repeat EnsureUser within 5m to skip last_seen_at write (want %q), got %q", backdated, u2.LastSeenAt)
 	}
 
 	if err := d.UpsertBook(BookRow{Slug: "book-a", Title: "Book A", Voice: "bm_lewis", Lang: "b", Speed: 1.0}); err != nil {

@@ -1,5 +1,5 @@
 import type { AuthorSummary, BookSummary, CollectionSummary, SeriesSummary } from './api';
-import type { AppRoute } from './readerSync';
+import type { AppRoute } from './router';
 
 const APP_TITLE = 'Varrovox';
 

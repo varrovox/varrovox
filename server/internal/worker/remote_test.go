@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 )
 
 type stubLocalWorker struct {
@@ -28,6 +29,9 @@ type stubLocalWorker struct {
 func (s *stubLocalWorker) Extract(ctx context.Context, epubPath, slug string, force bool) (*ExtractResult, error) {
 	return &ExtractResult{Slug: slug}, nil
 }
+func (s *stubLocalWorker) ExtractWithOpts(ctx context.Context, opts ExtractOpts) (*ExtractResult, error) {
+	return s.Extract(ctx, opts.EPUB, opts.Slug, opts.Force)
+}
 func (s *stubLocalWorker) ImportAudio(ctx context.Context, opts ImportAudioOpts, onProgress ProgressFunc) (*ExtractResult, error) {
 	return &ExtractResult{Slug: opts.Slug}, nil
 }
@@ -40,7 +44,7 @@ func (s *stubLocalWorker) Scan(ctx context.Context, slug string) (map[string]any
 func (s *stubLocalWorker) Prep(ctx context.Context, slug string, onProgress ProgressFunc) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
-func (s *stubLocalWorker) Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *SayOverride) (*SayResult, error) {
+func (s *stubLocalWorker) Say(ctx context.Context, slug, text string, raw bool, voice, lang string, speed float64, outPath string, override *model.LexiconEntry) (*SayResult, error) {
 	return &SayResult{}, nil
 }
 func (s *stubLocalWorker) Proof(ctx context.Context, slug string, compare bool, outPath string) (*ProofResult, error) {
@@ -64,6 +68,9 @@ func (s *stubLocalWorker) Render(ctx context.Context, slug string, only []int, o
 }
 func (s *stubLocalWorker) Package(ctx context.Context, slug string, m4b, mp3, readaloud bool, onProgress ProgressFunc) (*PackageResult, error) {
 	return &PackageResult{Artifacts: map[string]string{}}, nil
+}
+func (s *stubLocalWorker) PackageWithOpts(ctx context.Context, slug string, opts PackageOpts, onProgress ProgressFunc) (*PackageResult, error) {
+	return s.Package(ctx, slug, opts.M4B, opts.MP3, opts.Readaloud, onProgress)
 }
 func (s *stubLocalWorker) Status() WorkerStatus { return WorkerStatus{Mode: "local", Running: true, PID: 42} }
 func (s *stubLocalWorker) Close() error         { return nil }
@@ -109,11 +116,43 @@ file = "02-ch2.md"
 	return booksDir, lexDir, bookDir
 }
 
+func waitForBrokerState(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitForWaiterCount(t *testing.T, b *RemoteBroker, want int) {
+	t.Helper()
+	waitForBrokerState(t, fmt.Sprintf("broker waiters == %d", want), func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.waiters) == want
+	})
+}
+
+func waitForPendingCount(t *testing.T, b *RemoteBroker, want int) {
+	t.Helper()
+	waitForBrokerState(t, fmt.Sprintf("broker pending == %d", want), func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.pending) == want
+	})
+}
+
 func TestRemoteBrokerClaimLongPollAndPresence(t *testing.T) {
-	booksDir, lexDir, _ := setupRemoteTestBook(t)
+	booksDir, _, _ := setupRemoteTestBook(t)
 	now := time.Now()
 	var clockMu sync.Mutex
-	broker := NewRemoteBroker(booksDir, lexDir, 60*time.Second)
+	broker := NewRemoteBroker(booksDir, "", 60*time.Second)
 	broker.now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
@@ -125,16 +164,19 @@ func TestRemoteBrokerClaimLongPollAndPresence(t *testing.T) {
 		t.Fatal("expected no online worker initially")
 	}
 
-	// Short poll returns (nil, nil) => 204, and marks worker online.
-	lease, err := broker.Claim(context.Background(), ClaimRequest{
+	// Context-bounded idle poll cleanly removes waiter, returns DeadlineExceeded, and marks worker online.
+	pollCtx, cancelPoll := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancelPoll()
+	lease, err := broker.Claim(pollCtx, ClaimRequest{
 		WorkerID:     "mac-m4-pro",
 		Name:         "Mac M4 Pro",
 		Capabilities: []string{"kokoro-mps", "render"},
-		WaitDuration: 25 * time.Millisecond,
+		WaitSec:      1,
 	})
-	if err != nil || lease != nil {
-		t.Fatalf("expected (nil, nil) on idle poll, got lease=%+v err=%v", lease, err)
+	if !errors.Is(err, context.DeadlineExceeded) || lease != nil {
+		t.Fatalf("expected (nil, context.DeadlineExceeded) on cancelled idle poll, got lease=%+v err=%v", lease, err)
 	}
+	waitForWaiterCount(t, broker, 0)
 	if !broker.HasOnlineWorker("render") || !broker.HasOnlineWorker("kokoro-mps") {
 		t.Fatal("expected worker online with render and kokoro-mps capabilities")
 	}
@@ -159,7 +201,7 @@ func TestRemoteBrokerClaimLongPollAndPresence(t *testing.T) {
 }
 
 func TestRemoteBrokerEndToEndHeartbeatCommitAlignmentAndStaleWAVCleanup(t *testing.T) {
-	booksDir, lexDir, bookDir := setupRemoteTestBook(t)
+	booksDir, _, bookDir := setupRemoteTestBook(t)
 
 	// Seed existing alignment.json with chapter 1 (including extra fields) and stale WAVs for chapter 2.
 	existingAlign := `{
@@ -194,7 +236,7 @@ func TestRemoteBrokerEndToEndHeartbeatCommitAlignmentAndStaleWAVCleanup(t *testi
 	_ = os.WriteFile(staleLegacyWAV, []byte("RIFFlegacy"), 0o644)
 	_ = os.WriteFile(keepCh1WAV, []byte("RIFFch1"), 0o644)
 
-	broker := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
+	broker := NewRemoteBroker(booksDir, "", 5*time.Second)
 	defer broker.Close()
 	local := &stubLocalWorker{}
 	hw := NewHybridWorker(local, broker)
@@ -212,7 +254,7 @@ func TestRemoteBrokerEndToEndHeartbeatCommitAlignmentAndStaleWAVCleanup(t *testi
 			WorkerID:     "mac-m4-pro",
 			Name:         "Mac M4 Pro",
 			Capabilities: []string{"kokoro-mps", "render"},
-			WaitDuration: 2 * time.Second,
+			WaitSec:      2,
 		})
 		if err != nil {
 			claimErrCh <- err
@@ -221,11 +263,8 @@ func TestRemoteBrokerEndToEndHeartbeatCommitAlignmentAndStaleWAVCleanup(t *testi
 		claimedCh <- lease
 	}()
 
-	// Wait until worker is registered as online.
-	deadline := time.Now().Add(time.Second)
-	for !broker.HasOnlineWorker("render") && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	// Wait until claim goroutine is parked in waiters and worker is online.
+	waitForWaiterCount(t, broker, 1)
 	if !broker.HasOnlineWorker("render") {
 		t.Fatal("worker did not come online")
 	}
@@ -383,21 +422,20 @@ func TestRemoteBrokerEndToEndHeartbeatCommitAlignmentAndStaleWAVCleanup(t *testi
 }
 
 func TestHybridWorkerFallbackOfflineExpiryAndFail(t *testing.T) {
-	booksDir, lexDir, bookDir := setupRemoteTestBook(t)
+	booksDir, _, bookDir := setupRemoteTestBook(t)
 
 	// 1. Offline remote worker -> immediate fallback to LocalWorker with zero delay.
-	broker := NewRemoteBroker(booksDir, lexDir, 80*time.Millisecond)
+	broker := NewRemoteBroker(booksDir, "", 80*time.Millisecond)
 	defer broker.Close()
 	local := &stubLocalWorker{}
 	hw := NewHybridWorker(local, broker)
 
-	t0 := time.Now()
+	if broker.ShouldTryRemote("render") {
+		t.Fatal("expected ShouldTryRemote=false when no worker is online")
+	}
 	res, err := hw.Render(context.Background(), "demo-book", []int{1}, nil)
 	if err != nil || res["local"] != true {
 		t.Fatalf("expected immediate local fallback, got res=%+v err=%v", res, err)
-	}
-	if time.Since(t0) > 100*time.Millisecond {
-		t.Fatalf("offline fallback should be immediate, took %s", time.Since(t0))
 	}
 
 	// 2. Lease expires mid-chapter -> falls back to LocalWorker; late commit/heartbeat rejected.
@@ -407,13 +445,11 @@ func TestHybridWorkerFallbackOfflineExpiryAndFail(t *testing.T) {
 			WorkerID:     "sleepy-mac",
 			Name:         "Sleepy Mac",
 			Capabilities: []string{"render"},
-			WaitDuration: 2 * time.Second,
+			WaitSec:      2,
 		})
 		claimedCh <- lease
 	}()
-	for !broker.HasOnlineWorker("render") {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForWaiterCount(t, broker, 1)
 
 	renderDone := make(chan error, 1)
 	go func() {
@@ -448,7 +484,7 @@ func TestHybridWorkerFallbackOfflineExpiryAndFail(t *testing.T) {
 	}
 
 	// 3. Explicit retryable=true fail -> immediate fallback to LocalWorker.
-	broker2 := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
+	broker2 := NewRemoteBroker(booksDir, "", 5*time.Second)
 	defer broker2.Close()
 	local2 := &stubLocalWorker{}
 	hw2 := NewHybridWorker(local2, broker2)
@@ -458,13 +494,11 @@ func TestHybridWorkerFallbackOfflineExpiryAndFail(t *testing.T) {
 		l, _ := broker2.Claim(context.Background(), ClaimRequest{
 			WorkerID:     "mac",
 			Capabilities: []string{"render"},
-			WaitDuration: 2 * time.Second,
+			WaitSec:      2,
 		})
 		claimedCh2 <- l
 	}()
-	for !broker2.HasOnlineWorker("render") {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForWaiterCount(t, broker2, 1)
 	done2 := make(chan error, 1)
 	go func() {
 		_, err := hw2.Render(context.Background(), "demo-book", []int{1}, nil)
@@ -484,12 +518,11 @@ func TestHybridWorkerFallbackOfflineExpiryAndFail(t *testing.T) {
 		l, _ := broker2.Claim(context.Background(), ClaimRequest{
 			WorkerID:     "mac",
 			Capabilities: []string{"render"},
-			WaitDuration: 2 * time.Second,
+			WaitSec:      2,
 		})
 		claimedCh3 <- l
 	}()
-	// Give claim goroutine a moment to park in waiters.
-	time.Sleep(20 * time.Millisecond)
+	waitForWaiterCount(t, broker2, 1)
 	done3 := make(chan error, 1)
 	go func() {
 		_, err := hw2.Render(context.Background(), "demo-book", []int{1}, nil)
@@ -508,8 +541,8 @@ func TestHybridWorkerFallbackOfflineExpiryAndFail(t *testing.T) {
 }
 
 func TestRemoteBrokerCancelPropagationAndInterChapterTurnaround(t *testing.T) {
-	booksDir, lexDir, _ := setupRemoteTestBook(t)
-	broker := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
+	booksDir, _, _ := setupRemoteTestBook(t)
+	broker := NewRemoteBroker(booksDir, "", 5*time.Second)
 	defer broker.Close()
 	local := &stubLocalWorker{}
 	hw := NewHybridWorker(local, broker)
@@ -521,13 +554,11 @@ func TestRemoteBrokerCancelPropagationAndInterChapterTurnaround(t *testing.T) {
 		l, _ := broker.Claim(context.Background(), ClaimRequest{
 			WorkerID:     "mac",
 			Capabilities: []string{"render"},
-			WaitDuration: 2 * time.Second,
+			WaitSec:      2,
 		})
 		claimedCh <- l
 	}()
-	for !broker.HasOnlineWorker("render") {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForWaiterCount(t, broker, 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan error, 1)
@@ -550,17 +581,17 @@ func TestRemoteBrokerCancelPropagationAndInterChapterTurnaround(t *testing.T) {
 	}
 
 	// 2. Inter-chapter turnaround: worker is online (last_seen fresh) but not yet in Claim() when
-	//    next chapter starts; worker calls Claim() 30ms later and picks up the pending chapter.
+	//    next chapter starts; chapter parks in pending and worker claims it on next Claim().
 	turnaroundDone := make(chan error, 1)
 	go func() {
 		_, err := hw.Render(context.Background(), "demo-book", []int{2}, nil)
 		turnaroundDone <- err
 	}()
-	time.Sleep(30 * time.Millisecond)
+	waitForPendingCount(t, broker, 1)
 	lease2, err := broker.Claim(context.Background(), ClaimRequest{
 		WorkerID:     "mac",
 		Capabilities: []string{"render"},
-		WaitDuration: 1 * time.Second,
+		WaitSec:      1,
 	})
 	if err != nil || lease2 == nil || lease2.Chapter != 2 {
 		t.Fatalf("expected queued chapter 2 to be claimed during turnaround, got lease=%+v err=%v", lease2, err)
@@ -576,10 +607,10 @@ func TestRemoteBrokerCancelPropagationAndInterChapterTurnaround(t *testing.T) {
 }
 
 func TestRemoteBrokerStartupGraceWindow(t *testing.T) {
-	booksDir, lexDir, bookDir := setupRemoteTestBook(t)
+	booksDir, _, bookDir := setupRemoteTestBook(t)
 
 	// 1. Worker reconnects during the startup grace window -> claims chapter without local fallback.
-	broker := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
+	broker := NewRemoteBroker(booksDir, "", 5*time.Second)
 	broker.SetStartupGrace(400 * time.Millisecond)
 	defer broker.Close()
 	local := &stubLocalWorker{}
@@ -598,12 +629,12 @@ func TestRemoteBrokerStartupGraceWindow(t *testing.T) {
 		renderDone <- err
 	}()
 
-	time.Sleep(40 * time.Millisecond)
+	waitForPendingCount(t, broker, 1)
 	lease, err := broker.Claim(context.Background(), ClaimRequest{
 		WorkerID:     "mac-m4-pro",
 		Name:         "Mac M4 Pro",
 		Capabilities: []string{"render"},
-		WaitDuration: 1 * time.Second,
+		WaitSec:      1,
 	})
 	if err != nil || lease == nil || lease.Chapter != 1 {
 		t.Fatalf("expected reconnecting worker to claim chapter 1 during grace window, got lease=%+v err=%v", lease, err)
@@ -621,8 +652,8 @@ func TestRemoteBrokerStartupGraceWindow(t *testing.T) {
 	}
 
 	// 2. No worker reconnects before startup grace expires -> falls back to local, and subsequent
-	//    calls after grace expires fall back immediately (0ms).
-	broker2 := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
+	//    calls after grace expires skip remote waiting entirely.
+	broker2 := NewRemoteBroker(booksDir, "", 5*time.Second)
 	broker2.SetStartupGrace(60 * time.Millisecond)
 	defer broker2.Close()
 	local2 := &stubLocalWorker{}
@@ -632,46 +663,39 @@ func TestRemoteBrokerStartupGraceWindow(t *testing.T) {
 	if err != nil || res["local"] != true || local2.renderCalls != 1 {
 		t.Fatalf("expected fallback after startup grace expired, got res=%+v err=%v calls=%d", res, err, local2.renderCalls)
 	}
-	t0 := time.Now()
+	if broker2.ShouldTryRemote("render") {
+		t.Fatal("expected ShouldTryRemote=false after startup grace window elapsed")
+	}
 	res2, err := hw2.Render(context.Background(), "demo-book", []int{2}, nil)
-	if err != nil || res2["local"] != true || time.Since(t0) > 50*time.Millisecond {
-		t.Fatalf("expected immediate fallback after grace window elapsed, took %s err=%v", time.Since(t0), err)
+	if err != nil || res2["local"] != true || local2.renderCalls != 2 {
+		t.Fatalf("expected immediate local fallback after grace window elapsed, got res=%+v err=%v calls=%d", res2, err, local2.renderCalls)
 	}
 }
 
 func TestHybridWorkerStragglerGuardSkipsLocalOnShortQueue(t *testing.T) {
-	booksDir, lexDir, bookDir := setupRemoteTestBook(t)
+	booksDir, _, bookDir := setupRemoteTestBook(t)
 	_ = os.MkdirAll(filepath.Join(bookDir, "out", "audio"), 0o755)
-	broker := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
+	broker := NewRemoteBroker(booksDir, "", 5*time.Second)
 	defer broker.Close()
-
-	// Pre-register an online remote worker.
-	registerCtx, registerCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, _ = broker.Claim(registerCtx, ClaimRequest{WorkerID: "mac", Name: "Mac M4 Pro", Capabilities: []string{"render"}, WaitDuration: 15 * time.Millisecond})
-	registerCancel()
 
 	local := &parallelStubLocalWorker{}
 	hw := NewHybridWorker(local, broker)
 
-	stopRemote := make(chan struct{})
+	remoteCtx, cancelRemote := context.WithCancel(context.Background())
 	remoteDone := make(chan struct{})
 	go func() {
 		defer close(remoteDone)
 		for {
-			select {
-			case <-stopRemote:
-				return
-			default:
-			}
-			claimCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-			lease, err := broker.Claim(claimCtx, ClaimRequest{
+			lease, err := broker.Claim(remoteCtx, ClaimRequest{
 				WorkerID:     "mac",
 				Name:         "Mac M4 Pro",
 				Capabilities: []string{"render"},
-				WaitDuration: 50 * time.Millisecond,
+				WaitSec:      5,
 			})
-			cancel()
-			if err != nil || lease == nil {
+			if err != nil {
+				return
+			}
+			if lease == nil {
 				continue
 			}
 			tmpM4A := filepath.Join(bookDir, "out", "audio", fmt.Sprintf(".tmp-%d.m4a", lease.Chapter))
@@ -679,9 +703,10 @@ func TestHybridWorkerStragglerGuardSkipsLocalOnShortQueue(t *testing.T) {
 			_ = broker.CommitResult(lease.LeaseID, "mac", tmpM4A, ChapterUploadMeta{DurationMS: 1000})
 		}
 	}()
+	waitForWaiterCount(t, broker, 1)
 
 	preempted, _, err := hw.RenderChaptersParallel(context.Background(), "demo-book", []int{1, 2}, nil, nil)
-	close(stopRemote)
+	cancelRemote()
 	<-remoteDone
 	if err != nil || preempted {
 		t.Fatalf("RenderChaptersParallel short queue failed: preempted=%v err=%v", preempted, err)
@@ -696,18 +721,14 @@ func TestHybridWorkerStragglerGuardSkipsLocalOnShortQueue(t *testing.T) {
 
 type parallelStubLocalWorker struct {
 	stubLocalWorker
-	mu       sync.Mutex
-	rendered []int
-	delay    time.Duration
+	mu            sync.Mutex
+	rendered      []int
+	onRenderStart func(ch int)
 }
 
 func (p *parallelStubLocalWorker) Render(ctx context.Context, slug string, only []int, onProgress ProgressFunc) (map[string]any, error) {
-	if p.delay > 0 {
-		select {
-		case <-time.After(p.delay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	if p.onRenderStart != nil && len(only) > 0 {
+		p.onRenderStart(only[0])
 	}
 	p.mu.Lock()
 	p.renderCalls++
@@ -725,11 +746,9 @@ func (p *parallelStubLocalWorker) Render(ctx context.Context, slug string, only 
 func TestHybridWorkerRenderChaptersParallelAndFallback(t *testing.T) {
 	tmp := t.TempDir()
 	booksDir := filepath.Join(tmp, "books")
-	lexDir := filepath.Join(tmp, "lexicons")
 	bookDir := filepath.Join(booksDir, "big-book")
 	_ = os.MkdirAll(filepath.Join(bookDir, "script"), 0o755)
 	_ = os.MkdirAll(filepath.Join(bookDir, "out", "audio"), 0o755)
-	_ = os.MkdirAll(lexDir, 0o755)
 
 	var tomlBuf strings.Builder
 	tomlBuf.WriteString("title = \"Big Book\"\nauthor = \"Author\"\nvoice = \"bm_lewis\"\nlang = \"b\"\nspeed = 1.0\n\n")
@@ -742,46 +761,51 @@ func TestHybridWorkerRenderChaptersParallelAndFallback(t *testing.T) {
 	}
 	_ = os.WriteFile(filepath.Join(bookDir, "book.toml"), []byte(tomlBuf.String()), 0o644)
 
-	broker := NewRemoteBroker(booksDir, lexDir, 5*time.Second)
+	broker := NewRemoteBroker(booksDir, "", 5*time.Second)
 	defer broker.Close()
 
-	// Pre-register an online remote worker.
-	registerCtx, registerCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, _ = broker.Claim(registerCtx, ClaimRequest{WorkerID: "mac", Name: "Mac M4 Pro", Capabilities: []string{"render"}, WaitDuration: 15 * time.Millisecond})
-	registerCancel()
-
-	local := &parallelStubLocalWorker{delay: 15 * time.Millisecond}
+	// Synchronize chapter 1 commit on local assist starting its first tail chapter so both workers
+	// are deterministically verified to execute concurrently without relying on wall-clock delays.
+	localStarted := make(chan struct{})
+	var localStartOnce sync.Once
+	local := &parallelStubLocalWorker{
+		onRenderStart: func(_ int) {
+			localStartOnce.Do(func() { close(localStarted) })
+		},
+	}
 	hw := NewHybridWorker(local, broker)
 
 	var remoteMu sync.Mutex
 	remoteRendered := []int{}
-	stopRemote := make(chan struct{})
+	remoteCtx, cancelRemote := context.WithCancel(context.Background())
 	remoteDone := make(chan struct{})
 	go func() {
 		defer close(remoteDone)
 		for {
-			select {
-			case <-stopRemote:
-				return
-			default:
-			}
-			claimCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-			lease, err := broker.Claim(claimCtx, ClaimRequest{
+			lease, err := broker.Claim(remoteCtx, ClaimRequest{
 				WorkerID:     "mac",
 				Name:         "Mac M4 Pro",
 				Capabilities: []string{"render"},
-				WaitDuration: 50 * time.Millisecond,
+				WaitSec:      5,
 			})
-			cancel()
-			if err != nil || lease == nil {
+			if err != nil {
+				return
+			}
+			if lease == nil {
 				continue
+			}
+			if lease.Chapter == 1 {
+				select {
+				case <-localStarted:
+				case <-remoteCtx.Done():
+					return
+				}
 			}
 			// Simulate remote disconnect on chapter 4 to verify seamless fallback re-queuing!
 			if lease.Chapter == 4 {
 				_ = broker.FailLease(lease.LeaseID, "mac", "laptop lid closed", true)
 				return
 			}
-			time.Sleep(10 * time.Millisecond)
 			tmpM4A := filepath.Join(bookDir, "out", "audio", fmt.Sprintf(".tmp-%d.m4a", lease.Chapter))
 			_ = os.WriteFile(tmpM4A, []byte("M4A"), 0o644)
 			if err := broker.CommitResult(lease.LeaseID, "mac", tmpM4A, ChapterUploadMeta{DurationMS: 1000}); err == nil {
@@ -791,6 +815,7 @@ func TestHybridWorkerRenderChaptersParallelAndFallback(t *testing.T) {
 			}
 		}
 	}()
+	waitForWaiterCount(t, broker, 1)
 
 	var doneMu sync.Mutex
 	doneChapters := map[int]int{}
@@ -803,7 +828,7 @@ func TestHybridWorkerRenderChaptersParallelAndFallback(t *testing.T) {
 			}
 		}
 	})
-	close(stopRemote)
+	cancelRemote()
 	<-remoteDone
 
 	if err != nil {

@@ -1,4 +1,4 @@
-package scanner
+package scanner_test
 
 import (
 	"path/filepath"
@@ -6,14 +6,16 @@ import (
 	"testing"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/scanner"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
 func TestMatcherScoringAndGuardrails(t *testing.T) {
 	// 1. Exact ISBN-10 <-> ISBN-13 conversion & match
-	if got := NormalizeISBN13("0-451-52493-4"); got != "9780451524935" {
+	if got := textnorm.NormalizeISBN13("0-451-52493-4"); got != "9780451524935" {
 		t.Fatalf("NormalizeISBN13(ISBN-10) = %q, want 9780451524935", got)
 	}
-	score, reason, autoOK := ScoreBookPair(
+	score, reason, autoOK := scanner.ScoreBookPair(
 		db.BookRow{Title: "Nineteen Eighty-Four", Author: "George Orwell", ISBN: "0-451-52493-4"},
 		db.BookRow{Title: "1984 (Unabridged)", Author: "Orwell, George", ISBN: "978-0-451-52493-5"},
 	)
@@ -22,7 +24,7 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 	}
 
 	// 2. Calibre ID + (Unabridged) + Last,First author -> high-confidence auto-merge
-	score, _, autoOK = ScoreBookPair(
+	score, _, autoOK = scanner.ScoreBookPair(
 		db.BookRow{Title: "1984 (377)", Author: "George Orwell"},
 		db.BookRow{Title: "1984 (Unabridged)", Author: "Orwell, George"},
 	)
@@ -31,7 +33,7 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 	}
 
 	// 3. Initials normalization ("C. S. Lewis" <-> "Lewis, C.S.")
-	score, _, autoOK = ScoreBookPair(
+	score, _, autoOK = scanner.ScoreBookPair(
 		db.BookRow{Title: "The Screwtape Letters", Author: "C. S. Lewis"},
 		db.BookRow{Title: "Screwtape Letters (New Classic Edition)", Author: "Lewis, C.S."},
 	)
@@ -40,7 +42,7 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 	}
 
 	// 4. Reordered series/subtitle ("Mistborn: The Final Empire" <-> "The Final Empire - Mistborn Book 1") -> pending suggestion
-	score, _, autoOK = ScoreBookPair(
+	score, _, autoOK = scanner.ScoreBookPair(
 		db.BookRow{Title: "Mistborn: The Final Empire", Author: "Brandon Sanderson"},
 		db.BookRow{Title: "The Final Empire - Mistborn Book 1", Author: "Brandon Sanderson"},
 	)
@@ -49,7 +51,7 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 	}
 
 	// 5. Box-set / omnibus guardrail -> never auto-merge (score 0)
-	score, _, autoOK = ScoreBookPair(
+	score, _, autoOK = scanner.ScoreBookPair(
 		db.BookRow{Title: "Mistborn: The Final Empire", Author: "Brandon Sanderson"},
 		db.BookRow{Title: "Mistborn Trilogy Box Set", Author: "Brandon Sanderson"},
 	)
@@ -58,7 +60,7 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 	}
 
 	// 6. Abridged guardrail -> suggestion only with "Abridged" reason, never auto-merge
-	score, reason, autoOK = ScoreBookPair(
+	score, reason, autoOK = scanner.ScoreBookPair(
 		db.BookRow{Title: "1984", Author: "George Orwell"},
 		db.BookRow{Title: "1984 (Abridged)", Author: "George Orwell"},
 	)
@@ -67,7 +69,7 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 	}
 
 	// 7. Conflicting book number guardrail -> never match Book 1 to Book 2
-	score, _, _ = ScoreBookPair(
+	score, _, _ = scanner.ScoreBookPair(
 		db.BookRow{Title: "Mistborn Book 1", Author: "Brandon Sanderson"},
 		db.BookRow{Title: "Mistborn Book 2", Author: "Brandon Sanderson"},
 	)
@@ -75,7 +77,7 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 		t.Fatalf("conflicting book number matched with score %.2f, want 0", score)
 	}
 
-	// 8. C3: Different subtitles sharing a series prefix ("Mistborn: The Final Empire" vs "Mistborn: The Well of Ascension") must NEVER match!
+	// 8. Different subtitles sharing a series prefix ("Mistborn: The Final Empire" vs "Mistborn: The Well of Ascension") must never match.
 	for _, withSeries := range []bool{false, true} {
 		ep := db.BookRow{Title: "Mistborn: The Final Empire", Author: "Brandon Sanderson"}
 		au := db.BookRow{Title: "Mistborn: The Well of Ascension", Author: "Brandon Sanderson"}
@@ -83,14 +85,14 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 			ep.Series = "Mistborn"
 			au.Series = "Mistborn"
 		}
-		score, reason, autoOK = ScoreBookPair(ep, au)
+		score, reason, autoOK = scanner.ScoreBookPair(ep, au)
 		if score != 0 || autoOK {
-			t.Fatalf("C3 series-prefix false match (withSeries=%v): (%.2f, %q, auto=%v), want (0, false)", withSeries, score, reason, autoOK)
+			t.Fatalf("series-prefix false match (withSeries=%v): (%.2f, %q, auto=%v), want (0, false)", withSeries, score, reason, autoOK)
 		}
 	}
 
-	// 9. M2: Same-initial distinct given names ("John Smith" vs "Jane Smith") must NOT match.
-	score, _, _ = ScoreBookPair(
+	// 9. Same-initial distinct given names ("John Smith" vs "Jane Smith") must not match.
+	score, _, _ = scanner.ScoreBookPair(
 		db.BookRow{Title: "The River", Author: "John Smith"},
 		db.BookRow{Title: "The River", Author: "Jane Smith"},
 	)
@@ -98,8 +100,8 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 		t.Fatalf("John Smith vs Jane Smith matched with score %.2f, want 0", score)
 	}
 
-	// 10. M2: Comma-separated co-authors ("Neil Gaiman, Terry Pratchett" vs "Neil Gaiman & Terry Pratchett").
-	score, _, autoOK = ScoreBookPair(
+	// 10. Comma-separated co-authors ("Neil Gaiman, Terry Pratchett" vs "Neil Gaiman & Terry Pratchett").
+	score, _, autoOK = scanner.ScoreBookPair(
 		db.BookRow{Title: "Good Omens", Author: "Neil Gaiman, Terry Pratchett"},
 		db.BookRow{Title: "Good Omens", Author: "Neil Gaiman & Terry Pratchett"},
 	)
@@ -107,8 +109,8 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 		t.Fatalf("co-authors match = (%.2f, auto=%v), want >=0.90 & auto=true", score, autoOK)
 	}
 
-	// 11. M2: Dramatized / full-cast guardrail -> suggestion only, never auto-merge.
-	score, reason, autoOK = ScoreBookPair(
+	// 11. Dramatized / full-cast guardrail -> suggestion only, never auto-merge.
+	score, reason, autoOK = scanner.ScoreBookPair(
 		db.BookRow{Title: "Dune", Author: "Frank Herbert"},
 		db.BookRow{Title: "Dune (Dramatized Adaptation)", Author: "Frank Herbert"},
 	)
@@ -116,8 +118,8 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 		t.Fatalf("dramatized guard failed: (%.2f, %q, auto=%v)", score, reason, autoOK)
 	}
 
-	// 12. M2: Cross-field series_index vs title book number conflict -> 0.
-	score, _, _ = ScoreBookPair(
+	// 12. Cross-field series_index vs title book number conflict -> 0.
+	score, _, _ = scanner.ScoreBookPair(
 		db.BookRow{Title: "Mistborn", Author: "Brandon Sanderson", Series: "Mistborn", SeriesIndex: 1},
 		db.BookRow{Title: "Mistborn Book 2", Author: "Brandon Sanderson"},
 	)
@@ -125,8 +127,8 @@ func TestMatcherScoringAndGuardrails(t *testing.T) {
 		t.Fatalf("cross-field series_index vs title number matched with score %.2f, want 0", score)
 	}
 
-	// 13. L2: Non-Latin script (Cyrillic) matches cleanly.
-	score, _, autoOK = ScoreBookPair(
+	// 13. Non-Latin script (Cyrillic) matches cleanly.
+	score, _, autoOK = scanner.ScoreBookPair(
 		db.BookRow{Title: "Война и мир", Author: "Лев Толстой"},
 		db.BookRow{Title: "Война и мир", Author: "Толстой, Лев"},
 	)
@@ -185,7 +187,7 @@ func TestMatchCrossLibraryMergeAmbiguityAndUnlinkMemory(t *testing.T) {
 	addAudio("dune-audio-1", "Dune (Unabridged)", "Frank Herbert", "Scott Brick")
 	addAudio("dune-audio-2", "Dune", "Frank Herbert", "George Guidall")
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
 	msum, err := sc.MatchCrossLibrary()
 	if err != nil {
 		t.Fatalf("MatchCrossLibrary: %v", err)
@@ -217,7 +219,7 @@ func TestMatchCrossLibraryMergeAmbiguityAndUnlinkMemory(t *testing.T) {
 
 	// Unlink 1984 and verify permanent rejection memory prevents re-merge OR re-suggestion on rescan!
 	tracks, _ := database.ListBookAudioTracks("1984")
-	chMeta, totDur := BuildChapterMetaFromTracks(tracks)
+	chMeta, totDur := scanner.BuildChapterMetaFromTracks(tracks)
 	newSlug := sc.AllocateStandaloneAudioSlug("1984", merged.Title, merged.Author)
 	if newSlug != "1984-audio" {
 		t.Fatalf("expected AllocateStandaloneAudioSlug to reuse previous audio slug 1984-audio, got %q", newSlug)
@@ -237,8 +239,12 @@ func TestMatchCrossLibraryMergeAmbiguityAndUnlinkMemory(t *testing.T) {
 	if msum2.AutoMerged != 0 {
 		t.Fatalf("unlinked pair was re-merged on rescan! msum2=%+v", msum2)
 	}
-	if rej, _ := database.IsMatchRejected("1984", "1984-audio"); !rej {
-		t.Fatalf("expected (1984, 1984-audio) to remain rejected")
+	rejectedPairs, err := database.ListRejectedMatchPairs()
+	if err != nil {
+		t.Fatalf("ListRejectedMatchPairs: %v", err)
+	}
+	if !rejectedPairs[[2]string{"1984", "1984-audio"}] {
+		t.Fatalf("expected (1984, 1984-audio) to remain in rejected match pairs")
 	}
 	pendingFor1984, _ := database.ListMatchSuggestions("pending", "1984")
 	if len(pendingFor1984) != 0 {

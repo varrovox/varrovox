@@ -1,17 +1,21 @@
 <script lang="ts">
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { tick } from 'svelte';
   import {
     api,
-    ApiError,
-    bookCoverUrl,
-    isNetworkError,
     type BookSummary,
     type CollectionDetailResponse,
     type SeriesSummary,
     type ServerMeta,
   } from '../../lib/api';
+  import { covers } from '../../lib/covers.svelte';
+  import { collectHeroCoverSlugs, seriesCoverSlugs } from '../../lib/detail';
+  import { isIMEComposing } from '../../lib/format';
+  import {
+    createBulkShelfUpdater,
+    createDeleteAndExitAction,
+    createManageDraftController,
+  } from '../../lib/manageDraft.svelte';
   import { offline } from '../../lib/offline.svelte';
-  import { leaveGuard } from '../../lib/leaveGuard';
   import {
     buildCollectionDetailsPatch,
     COLLECTION_KIND_OPTIONS,
@@ -39,7 +43,7 @@
   } from '../../lib/ui';
   import ManagePageShell from '../../shell/ManagePageShell.svelte';
   import SaveBar from '../../shell/SaveBar.svelte';
-  import ShelfPicker from '../../shell/ShelfPicker.svelte';
+  import ShelfTagEditor from '../../components/ShelfTagEditor.svelte';
   import SearchAddList, { type SearchAddItem } from './SearchAddList.svelte';
 
   interface Props {
@@ -72,15 +76,6 @@
     onNotify,
   }: Props = $props();
 
-  let detail = $state<CollectionDetailResponse | null>(null);
-  let detailsDraft = $state<CollectionDetailsDraft | null>(null);
-
-  let loading = $state(false);
-  let loadError = $state('');
-  let notFound = $state(false);
-  let saving = $state(false);
-  let saveError = $state('');
-
   let togglingCollapse = $state(false);
 
   let itemsExpanded = $state(false);
@@ -95,42 +90,62 @@
   let addSeriesRef = $state<SearchAddList | null>(null);
   let addBookRef = $state<SearchAddList | null>(null);
 
-  let customShelf = $state('');
-  let busyShelfTag = $state('');
-
   let deleteConfirmOpen = $state(false);
   let shellRef = $state<ManagePageShell | null>(null);
 
-  let destroyed = false;
-  let reloadSeq = 0;
-  let deleting = false;
-  let pendingDeleteMsg = '';
-  const leaveGuardId = leaveGuard.createId('manage-collection');
-
-  onDestroy(() => {
-    destroyed = true;
-    reloadSeq++;
-    leaveGuard.unregister(leaveGuardId);
+  const exitAction = createDeleteAndExitAction({
+    unregisterLeaveGuard: () => ctrl.unregisterLeaveGuard(),
+    onOrganizationChanged: () => onOrganizationChanged?.(),
+    onNotify: (msg, isErr) => onNotify(msg, isErr),
+    onExit: () => onDeletedToList(),
   });
 
-  let col = $derived(detail?.collection ?? null);
-  let memberSeries = $derived(detail?.series ?? []);
-  let memberDirectBooks = $derived(detail?.books ?? []);
-
-  let isDirty = $derived(
-    Boolean(col && detailsDraft && isCollectionDetailsDirty(col, detailsDraft))
-  );
-
-  $effect(() => {
-    leaveGuard.setDirty(leaveGuardId, isDirty && !deleting);
+  const ctrl = createManageDraftController<CollectionDetailResponse, CollectionDetailsDraft>({
+    guardScope: 'manage-collection',
+    getSlug: () => slug,
+    fetchDetail: (s) => api.getCollection(s),
+    normalizeDetail: (res) => ({
+      collection: res.collection,
+      series: Array.isArray(res.series) ? res.series : [],
+      books: Array.isArray(res.books) ? res.books : [],
+    }),
+    getEntitySlug: (d) => d.collection.slug,
+    createDraft: (d) => draftFromCollection(d.collection),
+    rebaseDraft: (draft, prev, next) =>
+      rebaseCollectionDetailsDraft(draft, prev.collection, next.collection),
+    isDirty: (d, draft) => isCollectionDetailsDirty(d.collection, draft),
+    loadErrorFallback: 'Couldn’t load collection.',
+    isLeaving: () => exitAction.isLeaving,
+    onFetched: (res) => {
+      if (!res.collection.can_edit) {
+        onForbidden();
+        return true;
+      }
+    },
+    onResetForSlug: () => {
+      togglingCollapse = false;
+      itemsExpanded = false;
+      removingKey = '';
+      addSeriesQuery = '';
+      addBookQuery = '';
+      addingKind = '';
+      addingSlug = '';
+      deleteConfirmOpen = false;
+      exitAction.reset();
+    },
+    focusHeading: () => shellRef?.focusHeading(),
   });
+
+  let col = $derived(ctrl.detail?.collection ?? null);
+  let memberSeries = $derived(ctrl.detail?.series ?? []);
+  let memberDirectBooks = $derived(ctrl.detail?.books ?? []);
 
   let kindOptions = $derived(
     COLLECTION_KIND_OPTIONS.map((opt) => ({
       value: opt.value,
       label: opt.label,
       hint: opt.hint,
-      disabled: saving,
+      disabled: ctrl.saving,
     }))
   );
 
@@ -141,31 +156,17 @@
     return map;
   });
 
-  function coverUrlForSlug(bookSlug?: string): string {
-    if (!bookSlug) return '';
-    const b = booksBySlug.get(bookSlug);
-    if (b) return b.cover_path ? bookCoverUrl(b.slug, b.updated_at, b.cover_path) : '';
-    return bookCoverUrl(bookSlug);
-  }
-
   let heroCovers = $derived.by(() => {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    const pushSlug = (s?: string) => {
-      if (!s || seen.has(s) || out.length >= 2) return;
-      const url = coverUrlForSlug(s);
-      if (!url) return;
-      seen.add(s);
-      out.push(url);
-    };
-    for (const c of col?.sample_covers || []) pushSlug(c);
-    for (const s of memberSeries) {
-      for (const c of s.sample_covers || []) pushSlug(c);
-    }
-    for (const b of memberDirectBooks) {
-      if (b.cover_path) pushSlug(b.slug);
-    }
-    return [out[0] || '', out[1] || ''] as const;
+    const slugs = collectHeroCoverSlugs(
+      [
+        col?.sample_covers,
+        memberSeries.flatMap((s) => s.sample_covers || []),
+        memberDirectBooks.filter((b) => Boolean(b.cover_path)).map((b) => b.slug),
+      ],
+      6
+    );
+    const urls = slugs.map((s) => covers.forSlug(s, booksBySlug)).filter((u): u is string => Boolean(u));
+    return [urls[0] || '', urls[1] || ''] as const;
   });
 
   let itemMeta = $derived.by(() => {
@@ -189,15 +190,15 @@
   let memberRows = $derived.by<MemberRow[]>(() => {
     const rows: MemberRow[] = [];
     for (const s of memberSeries) {
-      const covers = (s.sample_covers || []).filter(Boolean);
+      const [c1, c2] = seriesCoverSlugs(s);
       rows.push({
         key: `series:${s.slug}`,
         kind: 'series',
         slug: s.slug,
         title: s.name,
         subtitle: `Series · ${s.book_count} ${s.book_count === 1 ? 'book' : 'books'}`,
-        primarySrc: coverUrlForSlug(covers[0]),
-        secondarySrc: coverUrlForSlug(covers[1]),
+        primarySrc: covers.forSlug(c1, booksBySlug) || '',
+        secondarySrc: covers.forSlug(c2, booksBySlug) || '',
       });
     }
     for (const b of memberDirectBooks) {
@@ -207,7 +208,7 @@
         slug: b.slug,
         title: b.title,
         subtitle: b.author || 'Unknown author',
-        primarySrc: b.cover_path ? bookCoverUrl(b.slug, b.updated_at, b.cover_path) : '',
+        primarySrc: covers.forBook(b) || '',
         secondarySrc: '',
       });
     }
@@ -225,21 +226,21 @@
   // Books that arrive through a member series count too: adding one again changes nothing you can see.
   let existingBookSlugSet = $derived(
     new Set([
-      ...(detail?.collection.member_book_slugs ?? []),
+      ...(ctrl.detail?.collection.member_book_slugs ?? []),
       ...memberDirectBooks.map((b) => b.slug),
     ])
   );
 
   let addSeriesItems = $derived<SearchAddItem[]>(
     filterSeriesToAddToCollection(allSeries, existingSeriesSlugSet, addSeriesQuery).map((s) => {
-      const covers = (s.sample_covers || []).filter(Boolean);
+      const [c1, c2] = seriesCoverSlugs(s);
       return {
         slug: s.slug,
         title: s.name,
         subtitle: `${s.book_count} ${s.book_count === 1 ? 'book' : 'books'}`,
         kind: 'series',
-        coverSrc: coverUrlForSlug(covers[0]),
-        secondaryCoverSrc: coverUrlForSlug(covers[1]),
+        coverSrc: covers.forSlug(c1, booksBySlug) || '',
+        secondaryCoverSrc: covers.forSlug(c2, booksBySlug) || '',
       };
     })
   );
@@ -250,196 +251,70 @@
       title: b.title,
       subtitle: b.author || 'Unknown author',
       kind: 'book',
-      coverSrc: b.cover_path ? bookCoverUrl(b.slug, b.updated_at, b.cover_path) : '',
+      coverSrc: covers.forBook(b) || '',
     }))
   );
 
   let resolvedMemberBooks = $derived(
-    detail ? resolveCollectionMemberBooks(detail, allBooks) : []
+    ctrl.detail ? resolveCollectionMemberBooks(ctrl.detail, allBooks) : []
   );
   let shelfCoverage = $derived(computeShelfCoverage(resolvedMemberBooks, meta?.all_tags || []));
 
-  function adoptDetail(updated: CollectionDetailResponse, reset = false, fromReload = false) {
-    if (!fromReload) {
-      reloadSeq++;
-      loading = false;
-    }
-    const normalized: CollectionDetailResponse = {
-      collection: updated.collection,
-      series: Array.isArray(updated.series) ? updated.series : [],
-      books: Array.isArray(updated.books) ? updated.books : [],
-    };
-    const prev = detail;
-    const sameSlug = Boolean(prev && prev.collection.slug === normalized.collection.slug);
-    detail = normalized;
-    detailsDraft =
-      !reset && sameSlug && prev && detailsDraft
-        ? rebaseCollectionDetailsDraft(detailsDraft, prev.collection, normalized.collection)
-        : draftFromCollection(normalized.collection);
-    if (!isCollectionDetailsDirty(normalized.collection, detailsDraft)) {
-      saveError = '';
-    }
-  }
-
-  async function restoreLostFocus(target?: HTMLElement | null) {
-    await tick();
-    if (!focusIsLost()) return;
-    if (target) target.focus({ preventScroll: true });
-    else shellRef?.focusHeading();
-  }
-
   export async function reload(resetDraftState = false, forceAttempt = false) {
-    if (deleting) return;
-    const reqSlug = slug;
-    const seq = ++reloadSeq;
-    const retryingFromError = Boolean(loadError && !detail);
-
-    if (!forceAttempt && typeof navigator !== 'undefined' && navigator.onLine === false) {
-      loading = false;
-      return;
-    }
-
-    const sameCol = detail?.collection.slug === reqSlug;
-    if (!sameCol || retryingFromError) {
-      loading = true;
-    }
-
-    try {
-      const res = await api.getCollection(reqSlug);
-      if (destroyed || seq !== reloadSeq || slug !== reqSlug || deleting) return;
-      offline.setServerReachable(true);
-      if (!res.collection.can_edit) {
-        onForbidden();
-        return;
-      }
-      adoptDetail(res, resetDraftState, true);
-      loadError = '';
-      notFound = false;
-
-      if (retryingFromError) {
-        await tick();
-        shellRef?.focusHeading();
-      }
-    } catch (e: unknown) {
-      if (destroyed || seq !== reloadSeq || slug !== reqSlug || deleting) return;
-      if (e instanceof ApiError && e.status === 404) {
-        detail = null;
-        detailsDraft = null;
-        loadError = '';
-        notFound = true;
-        return;
-      }
-      if (isNetworkError(e)) {
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-          offline.setServerReachable(false);
-          return;
-        }
-        if (!detail || detail.collection.slug !== reqSlug) {
-          loadError = 'Couldn’t reach the server. Check your connection and try again.';
-        }
-        return;
-      }
-      const msg = e instanceof Error && e.message ? e.message : 'Couldn’t load collection.';
-      if (!detail || detail.collection.slug !== reqSlug) {
-        loadError = msg;
-      }
-    } finally {
-      if (!destroyed && seq === reloadSeq) {
-        loading = false;
-      }
-    }
+    await ctrl.reload(resetDraftState, forceAttempt);
   }
-
-  $effect(() => {
-    const currentSlug = slug;
-    untrack(() => {
-      if (detail && detail.collection.slug === currentSlug) return;
-      detail = null;
-      detailsDraft = null;
-      loadError = '';
-      notFound = false;
-      saving = false;
-      saveError = '';
-      togglingCollapse = false;
-      itemsExpanded = false;
-      removingKey = '';
-      addSeriesQuery = '';
-      addBookQuery = '';
-      addingKind = '';
-      addingSlug = '';
-      customShelf = '';
-      busyShelfTag = '';
-      deleteConfirmOpen = false;
-      deleting = false;
-      pendingDeleteMsg = '';
-      void reload(true);
-    });
-  });
 
   function handleNameBlur() {
-    if (detailsDraft && col && !detailsDraft.name.trim()) {
-      detailsDraft.name = col.name;
+    if (ctrl.draft && col && !ctrl.draft.name.trim()) {
+      ctrl.draft.name = col.name;
     }
   }
 
   function handleKindChange(value: string) {
-    if (!detailsDraft) return;
+    if (!ctrl.draft) return;
     if (value === 'manual' || value === 'universe' || value === 'catalog') {
-      detailsDraft.kind = value as CollectionKind;
+      ctrl.draft.kind = value as CollectionKind;
     }
   }
 
-  function handleDiscard() {
-    if (!col || saving) return;
-    detailsDraft = draftFromCollection(col);
-    saveError = '';
-    void restoreLostFocus();
-  }
-
   async function handleSave() {
-    if (!detail || !col || !detailsDraft || saving) return;
+    if (!ctrl.detail || !col || !ctrl.draft || ctrl.saving) return;
     const reqSlug = slug;
-    const patch = buildCollectionDetailsPatch(col, detailsDraft);
+    const patch = buildCollectionDetailsPatch(col, ctrl.draft);
     if (Object.keys(patch).length === 0) return;
 
-    saving = true;
-    saveError = '';
-    reloadSeq++;
-    loading = false;
-
+    ctrl.beginSave();
     let nextSlug = reqSlug;
     try {
       const updated = await api.updateCollection(col.slug, patch);
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       nextSlug = updated.slug || col.slug;
-      adoptDetail({ ...detail, collection: { ...col, ...updated } }, true, false);
+      ctrl.adoptDetail({ ...ctrl.detail, collection: { ...col, ...updated } }, true, false);
       onOrganizationChanged?.();
       onNotify('Collection saved.');
       if (nextSlug !== reqSlug) {
-        saving = false;
+        ctrl.saving = false;
         onSlugChanged(nextSlug);
       }
-      void restoreLostFocus();
+      void ctrl.restoreLostFocus();
     } catch (e: unknown) {
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       const msg = e instanceof Error && e.message ? e.message : 'Couldn’t save collection.';
-      saveError = msg;
+      ctrl.saveError = msg;
       onNotify(msg, true);
     } finally {
-      if (!destroyed && (slug === reqSlug || slug === nextSlug)) {
-        saving = false;
-      }
+      ctrl.finishSave(reqSlug, nextSlug);
     }
   }
 
   async function handleToggleCollapse(next: boolean) {
-    if (!detail || !col || togglingCollapse || saving) return;
+    if (!ctrl.detail || !col || togglingCollapse || ctrl.saving) return;
     const reqSlug = slug;
     togglingCollapse = true;
     try {
       const updated = await api.updateCollection(col.slug, { collapse_on_shelf: next });
-      if (destroyed || slug !== reqSlug) return;
-      adoptDetail({ ...detail, collection: { ...col, ...updated } }, false, false);
+      if (ctrl.destroyed || slug !== reqSlug) return;
+      ctrl.adoptDetail({ ...ctrl.detail, collection: { ...col, ...updated } }, false, false);
       onOrganizationChanged?.();
       onNotify(
         next
@@ -447,20 +322,20 @@
           : 'Collection will not collapse on the Library shelf.'
       );
     } catch (e: unknown) {
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       onNotify(
         e instanceof Error && e.message ? e.message : 'Could not update Library shelf setting.',
         true
       );
     } finally {
-      if (!destroyed && slug === reqSlug) {
+      if (!ctrl.destroyed && slug === reqSlug) {
         togglingCollapse = false;
       }
     }
   }
 
   async function handleRemoveMember(row: MemberRow, visibleIdx: number) {
-    if (!col || removingKey || saving) return;
+    if (!col || removingKey || ctrl.saving) return;
     const reqSlug = slug;
     removingKey = row.key;
     try {
@@ -468,11 +343,11 @@
         col.slug,
         row.kind === 'series' ? { series: [row.slug] } : { books: [row.slug] }
       );
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       onNotify(`Removed “${row.title}” from ${col.name}.`);
       onOrganizationChanged?.();
       await reload(false, true);
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       removingKey = '';
       await tick();
       if (
@@ -482,17 +357,17 @@
         itemsHeadingEl?.focus({ preventScroll: true });
       }
     } catch (e: unknown) {
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       onNotify(e instanceof Error && e.message ? e.message : 'Could not remove item.', true);
     } finally {
-      if (!destroyed && slug === reqSlug) {
+      if (!ctrl.destroyed && slug === reqSlug) {
         removingKey = '';
       }
     }
   }
 
   async function handleAddItem(kind: 'series' | 'book', item: SearchAddItem) {
-    if (!col || addingSlug || saving) return;
+    if (!col || addingSlug || ctrl.saving) return;
     const reqSlug = slug;
     addingKind = kind;
     addingSlug = item.slug;
@@ -501,13 +376,13 @@
         col.slug,
         kind === 'series' ? { series: [item.slug] } : { books: [item.slug] }
       );
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       if (kind === 'series') addSeriesQuery = '';
       else addBookQuery = '';
       onNotify(`Added “${item.title}” to ${col.name}.`);
       onOrganizationChanged?.();
       await reload(false, true);
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       addingKind = '';
       addingSlug = '';
       await tick();
@@ -516,70 +391,34 @@
         else addBookRef?.focusSearch();
       }
     } catch (e: unknown) {
-      if (destroyed || slug !== reqSlug) return;
+      if (ctrl.destroyed || slug !== reqSlug) return;
       onNotify(e instanceof Error && e.message ? e.message : 'Could not add item.', true);
     } finally {
-      if (!destroyed && slug === reqSlug) {
+      if (!ctrl.destroyed && slug === reqSlug) {
         addingKind = '';
         addingSlug = '';
       }
     }
   }
 
-  async function applyShelfChange(tag: string, remove: boolean, busyKey: string) {
-    if (!col || busyShelfTag) return;
-    const t = tag.trim().toLowerCase();
-    if (!t) return;
-    const reqSlug = slug;
-    busyShelfTag = busyKey;
-    try {
-      const res = await api.bulkTagCollection(
-        col.slug,
-        remove ? { remove_tags: [t] } : { add_tags: [t] }
-      );
-      if (destroyed || slug !== reqSlug) return;
-      onNotify(
-        remove
-          ? `Removed “${t}” from ${res.updated} ${res.updated === 1 ? 'book' : 'books'}.`
-          : `Put ${res.updated} ${res.updated === 1 ? 'book' : 'books'} on “${t}”.`
-      );
-      onOrganizationChanged?.();
-      await reload(false, true);
-    } catch (e: unknown) {
-      if (destroyed || slug !== reqSlug) return;
-      if (busyKey === '__custom__') customShelf = t;
-      onNotify(e instanceof Error && e.message ? e.message : 'Could not update shelves.', true);
-    } finally {
-      if (!destroyed && slug === reqSlug) {
-        busyShelfTag = '';
-      }
-    }
-  }
+  const applyShelfChange = createBulkShelfUpdater({
+    getSlug: () => slug,
+    getEntitySlug: () => col?.slug,
+    isDestroyed: () => ctrl.destroyed,
+    tagEntity: (s, body) => api.bulkTagCollection(s, body),
+    onNotify: (msg, isErr) => onNotify(msg, isErr),
+    onOrganizationChanged: () => onOrganizationChanged?.(),
+    reload: () => reload(false, true),
+  });
 
-  async function confirmDeleteCollection() {
+  function confirmDeleteCollection() {
     if (!col) return;
     const name = col.name;
-    deleting = true;
-    try {
-      await api.deleteCollection(col.slug);
-      leaveGuard.unregister(leaveGuardId);
-      pendingDeleteMsg = `Deleted collection “${name}”.`;
-    } catch (e: unknown) {
-      deleting = false;
-      throw e;
-    }
-  }
-
-  function handleAfterDeleteCollection() {
-    const msg = pendingDeleteMsg;
-    pendingDeleteMsg = '';
-    if (!msg) {
-      deleting = false;
-      return;
-    }
-    onOrganizationChanged?.();
-    onNotify(msg);
-    onDeletedToList();
+    const targetSlug = col.slug;
+    return exitAction.confirm(async () => {
+      await api.deleteCollection(targetSlug);
+      return `Deleted collection “${name}”.`;
+    });
   }
 </script>
 
@@ -596,11 +435,11 @@
   errorTitle="Couldn’t load collection"
   errorBackLabel="Back to collections"
   isOffline={offline.isOffline}
-  {loading}
-  hasData={Boolean(col && detailsDraft)}
-  {notFound}
-  {loadError}
-  hasBottomBar={isDirty}
+  loading={ctrl.loading}
+  hasData={Boolean(col && ctrl.draft)}
+  notFound={ctrl.notFound}
+  loadError={ctrl.loadError}
+  hasBottomBar={ctrl.isDirty}
   itemHref={`#/collections/${encodeURIComponent(slug)}`}
   itemTitle={col?.name || ''}
   {itemMeta}
@@ -623,7 +462,7 @@
     {/if}
   {/snippet}
 
-  {#if col && detailsDraft}
+  {#if col && ctrl.draft}
     <section class="cm-section" aria-labelledby="cm-details-heading">
       <h2 id="cm-details-heading" class="cm-section-title">Details</h2>
       <div class="cm-fields">
@@ -631,10 +470,10 @@
           <Field
             label="Name"
             required
-            readonly={saving}
-            bind:value={detailsDraft.name}
+            readonly={ctrl.saving}
+            bind:value={ctrl.draft.name}
             onkeydown={(e) => {
-              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+              if (e.key === 'Enter' && !isIMEComposing(e)) {
                 e.preventDefault();
                 void handleSave();
               }
@@ -646,13 +485,13 @@
           as="textarea"
           rows={3}
           placeholder="Optional notes about this collection…"
-          readonly={saving}
-          bind:value={detailsDraft.description}
+          readonly={ctrl.saving}
+          bind:value={ctrl.draft.description}
         />
         <RadioList
           legend="Kind"
           options={kindOptions}
-          value={detailsDraft.kind}
+          value={ctrl.draft.kind}
           onchange={handleKindChange}
         />
       </div>
@@ -667,7 +506,7 @@
           checked={Boolean(col.collapse_on_shelf)}
           controlled
           busy={togglingCollapse}
-          disabled={saving}
+          disabled={ctrl.saving}
           onchange={(next) => void handleToggleCollapse(next)}
         />
       </div>
@@ -710,7 +549,7 @@
                 <Button
                   variant="ghost"
                   busy={removingKey === row.key}
-                  disabled={saving || (Boolean(removingKey) && removingKey !== row.key)}
+                  disabled={ctrl.saving || (Boolean(removingKey) && removingKey !== row.key)}
                   ariaLabel={`Remove ${row.title} from collection`}
                   onclick={() => void handleRemoveMember(row, idx)}
                 >
@@ -745,7 +584,7 @@
           bind:query={addSeriesQuery}
           items={addSeriesItems}
           addingSlug={addingKind === 'series' ? addingSlug : ''}
-          disabled={saving || (Boolean(addingSlug) && addingKind !== 'series')}
+          disabled={ctrl.saving || (Boolean(addingSlug) && addingKind !== 'series')}
           emptyPrefix="No series match"
           onAdd={(item) => void handleAddItem('series', item)}
         />
@@ -756,7 +595,7 @@
           bind:query={addBookQuery}
           items={addBookItems}
           addingSlug={addingKind === 'book' ? addingSlug : ''}
-          disabled={saving || (Boolean(addingSlug) && addingKind !== 'book')}
+          disabled={ctrl.saving || (Boolean(addingSlug) && addingKind !== 'book')}
           emptyPrefix="No books match"
           onAdd={(item) => void handleAddItem('book', item)}
         />
@@ -767,14 +606,13 @@
       <section class="cm-section" aria-labelledby="cm-shelves-heading">
         <h2 id="cm-shelves-heading" class="cm-section-title">Shelves</h2>
         <p class="cm-hint">Put every book in this collection on a shelf, or take them off.</p>
-        <ShelfPicker
+        <ShelfTagEditor
           selectedTags={shelfCoverage.allOnTags}
           allTags={shelfCoverage.choices}
           tagHints={shelfCoverage.hints}
-          bind:customTag={customShelf}
-          busyTag={busyShelfTag}
-          onToggleTag={(tag, enabled) => void applyShelfChange(tag, !enabled, tag)}
-          onAddTag={(tag) => void applyShelfChange(tag, false, '__custom__')}
+          resetKey={slug}
+          onApply={applyShelfChange}
+          {onNotify}
         />
       </section>
     {/if}
@@ -791,14 +629,14 @@
       </div>
     </section>
 
-    {#if isDirty}
+    {#if ctrl.isDirty}
       <SaveBar
         label="Unsaved changes"
-        error={saveError}
+        error={ctrl.saveError}
         secondaryLabel="Discard"
-        primaryLabel={saving ? 'Saving…' : 'Save'}
-        primaryBusy={saving}
-        onSecondary={handleDiscard}
+        primaryLabel={ctrl.saving ? 'Saving…' : 'Save'}
+        primaryBusy={ctrl.saving}
+        onSecondary={() => ctrl.discard()}
         onPrimary={() => void handleSave()}
       />
     {/if}
@@ -810,7 +648,7 @@
       confirmLabel="Delete collection"
       tone="danger"
       onconfirm={confirmDeleteCollection}
-      onafterconfirm={handleAfterDeleteCollection}
+      onafterconfirm={() => exitAction.afterConfirm()}
     />
   {/if}
 </ManagePageShell>

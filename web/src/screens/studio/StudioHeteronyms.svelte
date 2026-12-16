@@ -8,7 +8,8 @@
     stripContextEllipses,
     STUDIO_PAGE_SIZE,
   } from '../../lib/studio';
-  import { Button, Field, IconButton } from '../../lib/ui';
+  import { Button } from '../../lib/ui';
+  import SearchInput from '../../components/SearchInput.svelte';
   import ScanRow from './ScanRow.svelte';
 
   type HeteronymItem = NonNullable<ScanReport['heteronyms']>[number];
@@ -38,12 +39,12 @@
   }: Props = $props();
 
   let expanded = $state(false);
-  let searchWrapEl = $state<HTMLDivElement | null>(null);
+  let searchRef = $state<SearchInput | null>(null);
 
   async function clearQuery() {
     query = '';
     await tick();
-    searchWrapEl?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+    searchRef?.focus({ preventScroll: true });
   }
 
   $effect(() => {
@@ -65,22 +66,13 @@
   <p class="sh-copy sh-pad">No heteronyms found.</p>
 {:else}
   <div class="sh-controls">
-    <div class={['sh-search', { 'sh-search-clearable': Boolean(query) }]} bind:this={searchWrapEl}>
-      <Field
-        label="Filter heteronyms"
-        hideLabel
-        type="search"
-        inputmode="search"
-        leadingIcon="search"
-        placeholder={`Filter ${totalBeforeFilter} heteronyms`}
-        bind:value={query}
-      />
-      {#if query}
-        <span class="sh-clear-btn">
-          <IconButton icon="x" label="Clear filter" variant="ghost" onclick={() => void clearQuery()} />
-        </span>
-      {/if}
-    </div>
+    <SearchInput
+      bind:this={searchRef}
+      label="Filter heteronyms"
+      placeholder={`Filter ${totalBeforeFilter} heteronyms`}
+      clearLabel="Clear filter"
+      bind:value={query}
+    />
   </div>
 
   {#if items.length === 0}
@@ -133,27 +125,6 @@
 <style>
   .sh-controls {
     padding: var(--space-4) 0 var(--space-2);
-  }
-
-  .sh-search {
-    position: relative;
-  }
-
-  .sh-search-clearable :global(.vv-control) {
-    padding-right: var(--space-10);
-  }
-
-  .sh-search :global(.vv-control::-webkit-search-cancel-button),
-  .sh-search :global(.vv-control::-webkit-search-decoration) {
-    -webkit-appearance: none;
-    appearance: none;
-  }
-
-  .sh-clear-btn {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: inline-flex;
   }
 
   .sh-groups {

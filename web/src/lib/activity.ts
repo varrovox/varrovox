@@ -1,18 +1,9 @@
-import type { BookSummary, JobRow, SeriesSummary } from './api';
-
-interface ActivityJobParams {
-  hasParams: boolean;
-  sourceTitle: string;
-  seriesSlug: string;
-  slugs: string[];
-}
+import { parseJobParams, type BookSummary, type JobRow, type SeriesSummary } from './api.ts';
+import { safeDecodeURIComponent } from './router.ts';
 
 export interface JobTarget {
-  /** In-app route path starting with '/'. */
   path: string;
-  /** Hash href suitable for <a href={...}>. */
   href: string;
-  /** Plain-language destination name for assistive text and tooltips. */
   destinationLabel: string;
 }
 
@@ -32,40 +23,9 @@ export interface JobTitleContext {
   formatBookTitle?: (book: ActivityBookSummary) => string;
 }
 
-/**
- * Extract the routing/display fields from a job's `params_json`.
- * Non-admin `/api/jobs` responses strip `params_json` to avoid leaking filesystem paths.
- */
-function parseActivityJobParams(job: Pick<JobRow, 'params_json'>): ActivityJobParams {
-  if (!job.params_json) {
-    return { hasParams: false, sourceTitle: '', seriesSlug: '', slugs: [] };
-  }
-  try {
-    const raw = JSON.parse(job.params_json);
-    if (!raw || typeof raw !== 'object') {
-      return { hasParams: false, sourceTitle: '', seriesSlug: '', slugs: [] };
-    }
-    const sourceTitle = typeof raw.source_title === 'string' ? raw.source_title.trim() : '';
-    const seriesSlug = typeof raw.series_slug === 'string' ? raw.series_slug.trim() : '';
-    const slugs = Array.isArray(raw.slugs)
-      ? raw.slugs
-          .filter((s: unknown): s is string => typeof s === 'string' && s.trim().length > 0)
-          .map((s: string) => s.trim())
-      : [];
-    return { hasParams: true, sourceTitle, seriesSlug, slugs };
-  } catch {
-    return { hasParams: false, sourceTitle: '', seriesSlug: '', slugs: [] };
-  }
-}
-
 function decodeSlugFromSeriesPath(path: string): string | null {
   const m = /^\/series\/([^/]+)$/.exec(path);
-  if (!m) return null;
-  try {
-    return decodeURIComponent(m[1]);
-  } catch {
-    return m[1];
-  }
+  return m ? safeDecodeURIComponent(m[1]) : null;
 }
 
 function resolveCurrentSeriesSlug(
@@ -124,13 +84,13 @@ export function resolveJobTarget(
   job: Pick<JobRow, 'kind' | 'book_slug' | 'params_json'>,
   ctx: JobTargetContext
 ): JobTarget | null {
-  const params = parseActivityJobParams(job);
+  const params = parseJobParams(job);
   const rawSlug = (job.book_slug || '').trim();
 
   if (job.kind === 'enrich_metadata') {
-    if (params.seriesSlug) {
+    if (params.series_slug) {
       const resolvedSeries = resolveCurrentSeriesSlug(
-        params.seriesSlug,
+        params.series_slug,
         ctx.knownSeriesSlugs,
         ctx.resolveRenamedSeriesPath
       );
@@ -144,10 +104,8 @@ export function resolveJobTarget(
         if (!ctx.knownBookSlugs.has(bookSlug)) return null;
         return bookTargetForKind(bookSlug, job.kind, ctx.isAdmin);
       }
-      // Library-wide or multi-book metadata enrichment has no single book destination.
       return null;
     }
-    // Non-admin responses strip params_json; only link when a real book matches.
     if (!rawSlug || rawSlug === 'library' || !ctx.knownBookSlugs.has(rawSlug)) {
       return null;
     }
@@ -160,21 +118,18 @@ export function resolveJobTarget(
   return bookTargetForKind(rawSlug, job.kind, ctx.isAdmin);
 }
 
-/**
- * Resolve the display title for a job row in Activity and jobs.
- */
 export function resolveJobTitle(
   job: Pick<JobRow, 'kind' | 'book_slug' | 'params_json'>,
   ctx: JobTitleContext
 ): string {
-  const params = parseActivityJobParams(job);
+  const params = parseJobParams(job);
   const rawSlug = (job.book_slug || '').trim();
 
   if (job.kind === 'enrich_metadata') {
-    if (params.seriesSlug) {
+    if (params.series_slug) {
       const seriesSlugs = ctx.seriesBySlug ? new Set(ctx.seriesBySlug.keys()) : undefined;
       const resolved = resolveCurrentSeriesSlug(
-        params.seriesSlug,
+        params.series_slug,
         seriesSlugs,
         ctx.resolveRenamedSeriesPath
       );
@@ -182,10 +137,10 @@ export function resolveJobTitle(
         const s = ctx.seriesBySlug.get(resolved)!;
         if (s.name) return s.name;
       }
-      return params.sourceTitle || params.seriesSlug || 'Library';
+      return params.source_title || params.series_slug || 'Library';
     }
     if (params.hasParams && params.slugs.length !== 1) {
-      return params.sourceTitle || 'Library';
+      return params.source_title || 'Library';
     }
   }
 
@@ -195,7 +150,7 @@ export function resolveJobTitle(
     const b = ctx.booksBySlug.get(bookSlug)!;
     return ctx.formatBookTitle?.(b) || b.title;
   }
-  return params.sourceTitle || rawSlug || 'Library';
+  return params.source_title || rawSlug || 'Library';
 }
 
 export interface ActivityJobGroup {
@@ -226,10 +181,6 @@ export function findUnresolvedFailedJobs(jobs: readonly JobRow[]): JobRow[] {
   );
 }
 
-/**
- * Collapse back-to-back successful runs of the same job kind on the same book
- * into a single grouped row while keeping failures and cancellations distinct.
- */
 function groupFinishedJobs(finished: readonly JobRow[]): ActivityJobGroup[] {
   const out: ActivityJobGroup[] = [];
   for (const job of finished) {
@@ -249,10 +200,6 @@ function groupFinishedJobs(finished: readonly JobRow[]): ActivityJobGroup[] {
   return out;
 }
 
-/**
- * Split the job list into active jobs, unresolved failures (pinned to Needs attention),
- * and remaining recent history (with its historical-failures subset for filtering).
- */
 export function partitionActivityJobs(jobs: readonly JobRow[]): PartitionedActivityJobs {
   const active = jobs.filter((j) => j.status === 'running' || j.status === 'queued');
   const unresolvedFailed = findUnresolvedFailedJobs(jobs);

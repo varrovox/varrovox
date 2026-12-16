@@ -1,4 +1,4 @@
-package scanner
+package scanner_test
 
 import (
 	"archive/zip"
@@ -15,8 +15,9 @@ import (
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/jobs"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/scanner"
 )
 
 func makeTestEPUB(t *testing.T, dstPath, title, author, isbn string) {
@@ -128,7 +129,7 @@ func TestScanCalibreEbooksMoveAndOfflineGuard(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(ebooksRoot, ".varrovoxignore"), []byte("IgnoredDir\n"), 0o644)
 	makeTestEPUB(t, filepath.Join(ebooksRoot, "IgnoredDir", "Secret.epub"), "Should Be Ignored", "Nobody", "")
 
-	sc := NewService(database, booksDir, cacheDir, nil, 0)
+	sc := scanner.NewService(database, booksDir, cacheDir, nil, 0)
 	if err := sc.SeedEnvRoots([]string{ebooksRoot}, nil, nil, false, false); err != nil {
 		t.Fatal(err)
 	}
@@ -271,11 +272,11 @@ func TestScanAudiobookHeuristicsAndProvenanceLoopFilter(t *testing.T) {
 	_ = os.MkdirAll(pubDir, 0o755)
 	_ = os.WriteFile(filepath.Join(pubDir, "Existing TTS Book.m4b"), []byte("tts-m4b"), 0o644)
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(_ context.Context, p string) (*ProbedTrack, error) {
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(_ context.Context, p string) (*scanner.ProbedTrack, error) {
 		base := filepath.Base(p)
 		ext := strings.ToLower(filepath.Ext(base))
-		tr := &ProbedTrack{
+		tr := &scanner.ProbedTrack{
 			Path:       p,
 			Ext:        ext,
 			DurationMS: 60000,
@@ -339,7 +340,7 @@ func TestScanAudiobookHeuristicsAndProvenanceLoopFilter(t *testing.T) {
 	if len(lvTracks) != 1 || lvTracks[0].Ext != ".m4b" {
 		t.Fatalf("expected 1 .m4b track for LibriVox folder, got %+v", lvTracks)
 	}
-	if cov := FindAudiobookSidecarCover(audioRoot, lvDir); filepath.Base(cov) != "__ia_thumb.jpg" {
+	if cov := scanner.FindAudiobookSidecarCover(audioRoot, lvDir); filepath.Base(cov) != "__ia_thumb.jpg" {
 		t.Fatalf("expected __ia_thumb.jpg cover (ignoring spectrogram), got %q", cov)
 	}
 	// Verify Story of Mankind grouped both .m4b parts into 1 book
@@ -361,7 +362,7 @@ func TestScanAudiobookHeuristicsAndProvenanceLoopFilter(t *testing.T) {
 	}
 }
 
-func TestReviewRegressions_SecurityDedupMetadataAndOverlap(t *testing.T) {
+func TestScannerSecurityDedupMetadataAndOverlap(t *testing.T) {
 	outer := t.TempDir()
 	secretFile := filepath.Join(outer, "secret.txt")
 	if err := os.WriteFile(secretFile, []byte("TOP-SECRET-BYTES"), 0o644); err != nil {
@@ -378,38 +379,38 @@ func TestReviewRegressions_SecurityDedupMetadataAndOverlap(t *testing.T) {
 	_ = os.MkdirAll(cacheDir, 0o755)
 	_ = os.MkdirAll(booksDir, 0o755)
 
-	// C1: Symlinked sidecar cover pointing outside root must be rejected, and non-image bytes must not be written raw.
+	// Symlinked sidecar cover pointing outside root must be rejected, and non-image bytes must not be written raw.
 	symDir := filepath.Join(audioRoot, "SymBook")
 	_ = os.MkdirAll(symDir, 0o755)
 	if err := os.Symlink(secretFile, filepath.Join(symDir, "cover.jpg")); err != nil {
 		t.Fatal(err)
 	}
-	if cov := FindAudiobookSidecarCover(audioRoot, symDir); cov != "" {
+	if cov := scanner.FindAudiobookSidecarCover(audioRoot, symDir); cov != "" {
 		t.Fatalf("symlinked sidecar cover escaped root: got %q", cov)
 	}
 	badCoverDir := filepath.Join(audioRoot, "BadCoverBook")
 	_ = os.MkdirAll(badCoverDir, 0o755)
 	badCoverPath := filepath.Join(badCoverDir, "cover.jpg")
 	_ = os.WriteFile(badCoverPath, []byte("NOT-AN-IMAGE-SECRET"), 0o644)
-	if out := CacheAudiobookCover(context.Background(), cacheDir, audioRoot, "bad-bytes-fp", badCoverPath, "", "", nil); out != "" {
+	if out := scanner.CacheAudiobookCover(context.Background(), cacheDir, audioRoot, "bad-bytes-fp", badCoverPath, "", "", nil); out != "" {
 		t.Fatalf("non-image bytes written to cover cache: %q", out)
 	}
 	if entries, _ := os.ReadDir(filepath.Join(cacheDir, "covers")); len(entries) != 0 {
 		t.Fatalf("expected no cover cache files written for non-image cover, got %d", len(entries))
 	}
 
-	// H10: Mixed-format folder with distinct stems must NOT drop .mp3 chapters just because one .m4b exists.
+	// Mixed-format folder with distinct stems must not drop .mp3 chapters just because one .m4b exists.
 	mixedDir := filepath.Join(audioRoot, "MixedFolder")
 	_ = os.MkdirAll(mixedDir, 0o755)
 	fA := filepath.Join(mixedDir, "Book One.m4b")
 	fB := filepath.Join(mixedDir, "Book Two.mp3")
 	fC := filepath.Join(mixedDir, "Book One.mp3") // same stem -> deduplicated in favor of .m4b
-	deduped := DeduplicateFolderAudioFiles([]string{fA, fB, fC})
+	deduped := scanner.DeduplicateFolderAudioFiles([]string{fA, fB, fC})
 	if len(deduped) != 2 {
 		t.Fatalf("mixed folder dedup = %v, want 2 files (Book One.m4b + Book Two.mp3)", deduped)
 	}
 
-	// H10: Multi-disc collapse must succeed even when a non-audio Artwork/ directory exists alongside CD1/CD2.
+	// Multi-disc collapse must succeed even when a non-audio Artwork/ directory exists alongside CD1/CD2.
 	discBook := filepath.Join(audioRoot, "Author", "DiscBook")
 	_ = os.MkdirAll(filepath.Join(discBook, "CD1"), 0o755)
 	_ = os.MkdirAll(filepath.Join(discBook, "CD2"), 0o755)
@@ -418,7 +419,7 @@ func TestReviewRegressions_SecurityDedupMetadataAndOverlap(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(discBook, "CD2", "01.mp3"), []byte("b"), 0o644)
 	_ = os.WriteFile(filepath.Join(discBook, "Artwork", "booklet.pdf"), []byte("pdf"), 0o644)
 
-	// C4: Rescanning an external EPUB preserves user-edited title/tags/voice.
+	// Rescanning an external EPUB preserves user-edited title/tags/voice.
 	epDir := filepath.Join(epubRoot, "Author", "KeepTitle")
 	_ = os.MkdirAll(epDir, 0o755)
 	epPath := filepath.Join(epDir, "KeepTitle.epub")
@@ -430,15 +431,15 @@ func TestReviewRegressions_SecurityDedupMetadataAndOverlap(t *testing.T) {
 	}
 	defer database.Close()
 
-	sc := NewService(database, booksDir, cacheDir, nil, 0)
-	sc.ProbeTrack = func(_ context.Context, p string) (*ProbedTrack, error) {
-		return &ProbedTrack{
+	sc := scanner.NewService(database, booksDir, cacheDir, nil, 0)
+	sc.ProbeTrack = func(_ context.Context, p string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{
 			Path: p, Ext: ".mp3", DurationMS: 30000, Codec: "mp3",
 			Tags: map[string]string{"album": "DiscBook", "artist": "Author"},
 		}, nil
 	}
 
-	// C3: SeedEnvRoots skips overlapping nested root.
+	// SeedEnvRoots skips overlapping nested root.
 	nestedEpub := filepath.Join(epubRoot, "Author")
 	if err := sc.SeedEnvRoots([]string{epubRoot, nestedEpub}, []string{audioRoot}, nil, false, false); err != nil {
 		t.Fatal(err)
@@ -510,9 +511,9 @@ func TestMixedRootPairedUnitStaysSplitAfterUnlinkAndRescan(t *testing.T) {
 	}
 	defer database.Close()
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(_ context.Context, p string) (*ProbedTrack, error) {
-		return &ProbedTrack{
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(_ context.Context, p string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{
 			Path: p, Ext: ".m4b", DurationMS: 600000, Codec: "aac",
 			Tags: map[string]string{"album": "Dune", "artist": "Frank Herbert"},
 		}, nil
@@ -536,7 +537,7 @@ func TestMixedRootPairedUnitStaysSplitAfterUnlinkAndRescan(t *testing.T) {
 
 	// Unlink them into separate EPUB ("dune") + Audiobook ("dune-audio") with permanent rejection.
 	tracks, _ := database.ListBookAudioTracks("dune")
-	chMeta, totDur := BuildChapterMetaFromTracks(tracks)
+	chMeta, totDur := scanner.BuildChapterMetaFromTracks(tracks)
 	audioSlug := sc.AllocateStandaloneAudioSlug("dune", paired.Title, paired.Author)
 	if err := database.UnlinkExternalAudioFromEPUB("dune", audioSlug, db.BookRow{
 		Title: "Dune", Author: "Frank Herbert", HasAlignment: true,
@@ -545,7 +546,7 @@ func TestMixedRootPairedUnitStaysSplitAfterUnlinkAndRescan(t *testing.T) {
 		t.Fatalf("UnlinkExternalAudioFromEPUB: %v", err)
 	}
 
-	// Bump mtimes on BOTH files and rescan the mixed root -> H1 must NOT re-collapse them!
+	// Bump mtimes on BOTH files and rescan the mixed root -> must not re-collapse them.
 	future := time.Now().Add(15 * time.Second)
 	_ = os.Chtimes(epPath, future, future)
 	_ = os.Chtimes(auPath, future, future)
@@ -556,14 +557,14 @@ func TestMixedRootPairedUnitStaysSplitAfterUnlinkAndRescan(t *testing.T) {
 	epAfter, _ := database.GetBook("dune")
 	auAfter, _ := database.GetBook(audioSlug)
 	if epAfter == nil || epAfter.HasExternalAudio || !epAfter.HasEPUB {
-		t.Fatalf("H1: mixed-root EPUB was re-merged after unlink + rescan: %+v", epAfter)
+		t.Fatalf("mixed-root EPUB was re-merged after unlink + rescan: %+v", epAfter)
 	}
 	if auAfter == nil || auAfter.HasEPUB || !auAfter.HasExternalAudio {
-		t.Fatalf("H1: mixed-root standalone audiobook lost/corrupted after rescan: %+v", auAfter)
+		t.Fatalf("mixed-root standalone audiobook lost/corrupted after rescan: %+v", auAfter)
 	}
 }
 
-func TestPhaseC_RealFFmpegProvenanceTagsPreventDuplicateScanLoop(t *testing.T) {
+func TestRealFFmpegProvenanceTagsPreventDuplicateScanLoop(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not available")
 	}
@@ -611,7 +612,7 @@ func TestPhaseC_RealFFmpegProvenanceTagsPreventDuplicateScanLoop(t *testing.T) {
 	}
 
 	// Use REAL ProbeAudioFile (no mock!) to verify real ffprobe reads varrovox_slug and skips the file!
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
 	if err := sc.SeedEnvRoots(nil, []string{audioRoot}, nil, true, false); err != nil {
 		t.Fatal(err)
 	}
@@ -636,22 +637,22 @@ func TestPhaseC_RealFFmpegProvenanceTagsPreventDuplicateScanLoop(t *testing.T) {
 		t.Fatalf("expected published_exports to be re-associated on scan, got %+v want %q (err=%v)", pub, wantPubPath, err)
 	}
 
-	// Regression #17: Second scan fast-skips known published_exports M4B in Pass 1 without probing it
+	// Second scan fast-skips known published_exports M4B in Pass 1 without probing it
 	// (even if the file contents are replaced with unprobeable bytes).
 	if err := os.WriteFile(pubPath, []byte("NOT-AN-AUDIO-FILE"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sc.ProbeTrack = ProbeAudioFile
+	sc.ProbeTrack = scanner.ProbeAudioFile
 	sum2, err := sc.ScanRoot(context.Background(), roots[0].ID)
 	if err != nil {
 		t.Fatalf("ScanRoot #2: %v", err)
 	}
 	if sum2.PublishedSkipped != 1 || sum2.Errors != 0 {
-		t.Fatalf("Regression #17: expected fast-skip PublishedSkipped=1 with 0 errors, got sum=%+v", sum2)
+		t.Fatalf("expected fast-skip PublishedSkipped=1 with 0 errors, got sum=%+v", sum2)
 	}
 }
 
-func TestPhaseC_MixedRootSkipsVarrovoxPublishedM4BAndPreservesLiveExport(t *testing.T) {
+func TestMixedRootSkipsVarrovoxPublishedM4BAndPreservesLiveExport(t *testing.T) {
 	tmp := t.TempDir()
 	mixedRoot := filepath.Join(tmp, "mixed")
 	bookFolder := filepath.Join(mixedRoot, "J.R.R. Tolkien", "The Hobbit (1937)")
@@ -660,7 +661,7 @@ func TestPhaseC_MixedRootSkipsVarrovoxPublishedM4BAndPreservesLiveExport(t *test
 	makeTestEPUB(t, epubPath, "The Hobbit", "J.R.R. Tolkien", "")
 	_ = os.WriteFile(pubM4BPath, []byte("TTS-M4B-PUBLISHED-IN-MIXED-ROOT"), 0o644)
 
-	// Also drop an older orphaned Varrovox-tagged M4B copy elsewhere in the same root (Regression #6).
+	// Also drop an older orphaned Varrovox-tagged M4B copy elsewhere in the same root.
 	orphanPath := filepath.Join(mixedRoot, "Old Folder", "The Hobbit Old.m4b")
 	_ = os.MkdirAll(filepath.Dir(orphanPath), 0o755)
 	_ = os.WriteFile(orphanPath, []byte("OLD-ORPHAN-M4B"), 0o644)
@@ -684,13 +685,13 @@ func TestPhaseC_MixedRootSkipsVarrovoxPublishedM4BAndPreservesLiveExport(t *test
 		BookSlug: "the-hobbit", Format: "m4b", DestPath: resolvedPubM4B, FastFingerprint: "fp-live", Stale: true,
 	})
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(_ context.Context, p string) (*ProbedTrack, error) {
-		return &ProbedTrack{
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(_ context.Context, p string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{
 			Path: p, Ext: ".m4b", DurationMS: 60000, Codec: "aac",
 			Tags: map[string]string{
-				"album":                        "The Hobbit",
-				"artist":                       "J.R.R. Tolkien",
+				"album":                            "The Hobbit",
+				"artist":                           "J.R.R. Tolkien",
 				"com.apple.itunes:varrovox_slug":   "the-hobbit",
 				"com.apple.itunes:varrovox_source": "tts",
 			},
@@ -704,18 +705,18 @@ func TestPhaseC_MixedRootSkipsVarrovoxPublishedM4BAndPreservesLiveExport(t *test
 	if err != nil {
 		t.Fatalf("ScanRoot mixed: %v", err)
 	}
-	// Regression #5: BOTH Varrovox-published M4Bs skipped (in pairedUnit AND audioUnit), EPUB stays TTS with HasExternalAudio=false!
+	// Both Varrovox-published M4Bs skipped (in pairedUnit and audioUnit); EPUB stays TTS with HasExternalAudio=false.
 	if sum.PublishedSkipped != 2 {
-		t.Fatalf("Regression #5: expected PublishedSkipped=2, got %+v", sum)
+		t.Fatalf("expected PublishedSkipped=2, got %+v", sum)
 	}
 	b, _ := database.GetBook("the-hobbit")
 	if b == nil || b.HasExternalAudio || b.AudioSource != "tts" {
-		t.Fatalf("Regression #5: mixed-root published TTS M4B was paired as external audio! book=%+v", b)
+		t.Fatalf("mixed-root published TTS M4B was paired as external audio! book=%+v", b)
 	}
-	// Regression #6: Orphaned M4B MUST NOT overwrite live published_exports path or clear Stale=true!
+	// Orphaned M4B must not overwrite live published_exports path or clear Stale=true.
 	pubAfter, _ := database.GetPublishedExport("the-hobbit", "m4b")
 	if pubAfter == nil || filepath.Clean(pubAfter.DestPath) != filepath.Clean(resolvedPubM4B) || !pubAfter.Stale {
-		t.Fatalf("Regression #6: scanner clobbered live stale published_exports! got %+v", pubAfter)
+		t.Fatalf("scanner clobbered live stale published_exports! got %+v", pubAfter)
 	}
 }
 
@@ -779,13 +780,14 @@ func TestScannerAutoFulfillsBookRequestsAndFollowsMerges(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(duneAudio), 0o755)
 	_ = os.WriteFile(duneAudio, []byte("FAKE-DUNE-M4B"), 0o644)
 
-	hub := jobs.NewHub()
+	hub := events.NewHub()
+	defer hub.Close()
 	evCh := hub.Subscribe()
 	defer hub.Unsubscribe(evCh)
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), hub, 0)
-	sc.ProbeTrack = func(_ context.Context, p string) (*ProbedTrack, error) {
-		return &ProbedTrack{
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), hub, 0)
+	sc.ProbeTrack = func(_ context.Context, p string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{
 			Path: p, Ext: ".m4b", DurationMS: 3600000, Codec: "aac",
 			Tags: map[string]string{"album": "Dune", "artist": "Frank Herbert"},
 		}, nil
@@ -889,13 +891,13 @@ func TestScanSameFolderFormatUpgradeInPlace(t *testing.T) {
 	oldEPUB := filepath.Join(epubDir, "Emma - Jane Austen.epub")
 	makeTestEPUB(t, oldEPUB, "Emma", "Jane Austen", "9780141439587")
 
-	sc := NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
-	sc.ProbeTrack = func(_ context.Context, p string) (*ProbedTrack, error) {
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	sc.ProbeTrack = func(_ context.Context, p string) (*scanner.ProbedTrack, error) {
 		ext := strings.ToLower(filepath.Ext(p))
 		base := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
 		switch {
 		case strings.Contains(p, "Mornings on Horseback") && ext == ".mp3":
-			return &ProbedTrack{
+			return &scanner.ProbedTrack{
 				Path: p, Ext: ".mp3", Codec: "mp3", DurationMS: 600000,
 				Tags: map[string]string{"album": "Mornings on Horseback", "artist": "David McCullough", "composer": "Nelson Runger"},
 				Chapters: []db.EmbeddedChapterMeta{
@@ -905,7 +907,7 @@ func TestScanSameFolderFormatUpgradeInPlace(t *testing.T) {
 				},
 			}, nil
 		case strings.Contains(p, "Mornings on Horseback") && ext == ".m4b":
-			return &ProbedTrack{
+			return &scanner.ProbedTrack{
 				Path: p, Ext: ".m4b", Codec: "aac", DurationMS: 600050,
 				Tags: map[string]string{"album": "Mornings on Horseback", "artist": "David McCullough", "composer": "Nelson Runger"},
 				Chapters: []db.EmbeddedChapterMeta{
@@ -914,7 +916,7 @@ func TestScanSameFolderFormatUpgradeInPlace(t *testing.T) {
 				},
 			}, nil
 		case strings.Contains(p, "Bury My Heart"):
-			return &ProbedTrack{
+			return &scanner.ProbedTrack{
 				Path: p, Ext: ext, Codec: "aac", DurationMS: 300000,
 				Tags: map[string]string{"album": "Bury My Heart at Wounded Knee", "artist": "Dee Brown"},
 				Chapters: []db.EmbeddedChapterMeta{
@@ -923,7 +925,7 @@ func TestScanSameFolderFormatUpgradeInPlace(t *testing.T) {
 				},
 			}, nil
 		default:
-			return &ProbedTrack{
+			return &scanner.ProbedTrack{
 				Path: p, Ext: ext, Codec: "aac", DurationMS: 180000,
 				Tags: map[string]string{"album": base, "artist": "Various"},
 			}, nil

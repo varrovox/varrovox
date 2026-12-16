@@ -5,6 +5,7 @@ import type {
   SeriesBookEntry,
   SeriesSummary,
 } from './api';
+import { collectionKindLabel, fmtDurationCompact, fmtSeq } from './format.ts';
 
 export type SeriesBookSortKey = 'sequence' | 'year' | 'title';
 
@@ -51,10 +52,6 @@ function compareDetailTitles(a?: string | null, b?: string | null): number {
   return TITLE_COLLATOR.compare((a ?? '').trim(), (b ?? '').trim());
 }
 
-/**
- * Sort series books identically to legacy SeriesDetail.svelte (lines 143–161),
- * safely handling null/missing book titles or years.
- */
 export function sortSeriesBooks(
   entries: readonly SeriesBookEntry[] | null | undefined,
   sortBy: SeriesBookSortKey
@@ -76,9 +73,6 @@ export function sortSeriesBooks(
   return list;
 }
 
-/**
- * Compute publication year span across a series's books (SeriesDetail.svelte:162–168).
- */
 export function computeSeriesYearRange(
   entries: readonly SeriesBookEntry[] | null | undefined
 ): string {
@@ -92,11 +86,6 @@ export function computeSeriesYearRange(
   return min === max ? String(min) : `${min}\u2013${max}`;
 }
 
-/**
- * Unified author line formatter (SeriesDetail.svelte:172–177, also replacing inline
- * duplicates in AuthorDetail.svelte:267 and CollectionDetail.svelte:434).
- * Null-safe against missing/null author entries.
- */
 export function formatAuthorLine(
   authors: readonly (string | null | undefined)[] | null | undefined
 ): string {
@@ -108,43 +97,19 @@ export function formatAuthorLine(
   return `${clean[0]}, ${clean[1]} & ${clean.length - 2} more`;
 }
 
-/**
- * Format a book's sequence caption inside a series (SeriesDetail.svelte:195–199).
- * Plain numeric custom labels (e.g. "2.5") are prefixed with "#" like numeric sequences;
- * descriptive labels ("Prologue") stay as-is; unnumbered books return ''.
- */
 export function formatSequenceLabel(
   sequence: number | null | undefined,
   label?: string | null
 ): string {
   if (typeof label === 'string' && label.trim()) {
     const num = parseNumericLabel(label);
-    if (num !== null) return `#${Number(num.toFixed(2))}`;
+    if (num !== null) return `#${fmtSeq(num)}`;
     return label.trim();
   }
-  if (typeof sequence === 'number' && Number.isFinite(sequence) && sequence > 0) {
-    return `#${Number(sequence.toFixed(2))}`;
-  }
-  return '';
+  const formatted = fmtSeq(sequence ?? undefined);
+  return formatted ? `#${formatted}` : '';
 }
 
-/**
- * Compact duration for hero facts ("62h", "19h 12m", "45m", "4m 30s", "30s").
- */
-function formatDetailDuration(ms: number | null | undefined): string {
-  if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
-  const totalSec = Math.round(ms / 1000);
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
-  if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
-  return `${s}s`;
-}
-
-/**
- * Series hero facts line: "7 books · 62h · 2001–2011 · 3 of 7 finished".
- */
 export function formatSeriesFacts(
   series: Pick<SeriesSummary, 'book_count' | 'total_duration_ms' | 'read_count'> | null | undefined,
   yearRange = ''
@@ -152,16 +117,13 @@ export function formatSeriesFacts(
   if (!series) return '';
   const count = Math.max(0, series.book_count || 0);
   const parts = [`${count} ${count === 1 ? 'book' : 'books'}`];
-  const dur = formatDetailDuration(series.total_duration_ms);
+  const dur = fmtDurationCompact(series.total_duration_ms);
   if (dur) parts.push(dur);
   if (yearRange.trim()) parts.push(yearRange.trim());
   if (series.read_count > 0) parts.push(`${series.read_count} of ${count} finished`);
   return parts.join(' · ');
 }
 
-/**
- * Author hero facts line: "24 books · 5 series · 310h · 12 finished".
- */
 export function formatAuthorFacts(
   author:
     | Pick<AuthorSummary, 'book_count' | 'series_count' | 'total_duration_ms' | 'read_count'>
@@ -172,15 +134,12 @@ export function formatAuthorFacts(
   const count = Math.max(0, author.book_count || 0);
   const parts = [`${count} ${count === 1 ? 'book' : 'books'}`];
   if (author.series_count > 0) parts.push(`${author.series_count} series`);
-  const dur = formatDetailDuration(author.total_duration_ms);
+  const dur = fmtDurationCompact(author.total_duration_ms);
   if (dur) parts.push(dur);
   if (author.read_count > 0) parts.push(`${author.read_count} finished`);
   return parts.join(' · ');
 }
 
-/**
- * Collection hero facts line: "3 series · 18 books · 120h · 5 finished".
- */
 export function formatCollectionFacts(
   col:
     | Pick<CollectionSummary, 'series_count' | 'book_count' | 'total_duration_ms' | 'read_count'>
@@ -192,7 +151,7 @@ export function formatCollectionFacts(
   const parts: string[] = [];
   if (col.series_count > 0) parts.push(`${col.series_count} series`);
   parts.push(`${count} ${count === 1 ? 'book' : 'books'}`);
-  const dur = formatDetailDuration(col.total_duration_ms);
+  const dur = fmtDurationCompact(col.total_duration_ms);
   if (dur) parts.push(dur);
   if (col.read_count > 0) parts.push(`${col.read_count} finished`);
   return parts.join(' · ');
@@ -250,7 +209,6 @@ export function computeSeriesNextUp(
 }
 
 /**
- * Author page book grouping (AuthorDetail.svelte:282).
  * When an author has no series, shows all books directly without tabs.
  * Otherwise toggles between "By series" (series stacks + standalone books) and "All books".
  */
@@ -273,13 +231,32 @@ export function groupAuthorBooks(
   return { mode: 'by-series', series, books: standalone };
 }
 
-/**
- * Collection kind label (CollectionDetail.svelte:128–132).
- */
-export function formatCollectionKind(kind?: string | null): 'Universe' | 'Catalog' | 'Collection' {
-  if (kind === 'universe') return 'Universe';
-  if (kind === 'catalog') return 'Catalog';
-  return 'Collection';
+export { collectionKindLabel as formatCollectionKind };
+
+export function seriesCoverSlugs(
+  s: Pick<SeriesSummary, 'sample_covers'> | null | undefined
+): [string | undefined, string | undefined] {
+  const list = (s?.sample_covers || []).filter(Boolean);
+  return [list[0], list[1]];
+}
+
+export function collectHeroCoverSlugs(
+  sources: ReadonlyArray<Iterable<string | null | undefined> | null | undefined>,
+  limit = 2
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const src of sources) {
+    if (!src) continue;
+    for (const c of src) {
+      if (c && !seen.has(c)) {
+        seen.add(c);
+        out.push(c);
+        if (out.length >= limit) return out;
+      }
+    }
+  }
+  return out;
 }
 
 /**

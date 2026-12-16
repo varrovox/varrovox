@@ -1,15 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  _resetBackStackForTests,
-  initBackStack,
-  isCurrentBackLayerOrphaned,
-  pushBackLayer,
-} from '../src/lib/backStack.ts';
+import { createBackStack } from '../src/lib/backStack.ts';
 import { NAV_STATE_KEY, normalizeNavPath, readNavStamp } from '../src/lib/navMemory.ts';
 import {
-  _resetRouteUrlSyncForTests,
   configureRouteUrlSync,
   createRouteUrlSync,
   extractHashQuery,
@@ -19,6 +13,7 @@ import {
   parseListQuery,
   parseShelfFiltersFromQuery,
   resyncActiveRouteUrl,
+  type RouteUrlSync,
 } from '../src/lib/shelfUrl.ts';
 import type { ShelfFilters } from '../src/lib/shelf.ts';
 
@@ -46,6 +41,38 @@ function installFakeBrowser(initialUrl = 'http://localhost/', initialState: any 
   let index = 0;
   let replaceCount = 0;
   const listeners = new Map<string, Set<() => void>>();
+
+  let nowMs = 0;
+  let nextTimerId = 1;
+  const timers = new Map<number, { dueAt: number; fn: () => void }>();
+
+  const fakeSetTimeout = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = nextTimerId++;
+    timers.set(id, { dueAt: nowMs + Math.max(0, ms), fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+
+  const fakeClearTimeout = (id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id as unknown as number);
+  };
+
+  const advanceTime = (ms: number) => {
+    nowMs += ms;
+    while (true) {
+      let dueId: number | null = null;
+      let dueAt = Infinity;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.dueAt <= nowMs && entry.dueAt < dueAt) {
+          dueAt = entry.dueAt;
+          dueId = id;
+        }
+      }
+      if (dueId === null) break;
+      const entry = timers.get(dueId)!;
+      timers.delete(dueId);
+      entry.fn();
+    }
+  };
 
   const parseUrl = (raw: string) => {
     const u = new URL(raw, 'http://localhost/');
@@ -120,19 +147,24 @@ function installFakeBrowser(initialUrl = 'http://localhost/', initialState: any 
 
   const prevWindow = (globalThis as any).window;
   (globalThis as any).window = fakeWindow;
-  _resetBackStackForTests();
-  _resetRouteUrlSyncForTests();
-  initBackStack();
+
+  const backStack = createBackStack();
+  backStack.init();
   fakeWindow.addEventListener('popstate', () => {
     resyncActiveRouteUrl();
   });
   configureRouteUrlSync({
-    isBackLayerOrphaned: isCurrentBackLayerOrphaned,
+    isBackLayerOrphaned: backStack.isCurrentBackLayerOrphaned,
     readNavStamp,
     normalizePath: normalizeNavPath,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
   });
 
+  const syncs: RouteUrlSync[] = [];
+
   return {
+    backStack,
     get index() {
       return index;
     },
@@ -151,6 +183,12 @@ function installFakeBrowser(initialUrl = 'http://localhost/', initialState: any 
     entry(i: number) {
       return entries[i];
     },
+    createSync(opts: Parameters<typeof createRouteUrlSync>[0]) {
+      const s = createRouteUrlSync(opts);
+      syncs.push(s);
+      return s;
+    },
+    advanceTime,
     pressBack() {
       fakeWindow.history.back();
     },
@@ -161,8 +199,16 @@ function installFakeBrowser(initialUrl = 'http://localhost/', initialState: any 
       fakeWindow.history.pushState({ [NAV_STATE_KEY]: stamp }, '', `http://localhost/${hashUrl}`);
     },
     restore() {
-      _resetRouteUrlSyncForTests();
-      _resetBackStackForTests();
+      for (const s of syncs) s.destroy();
+      syncs.length = 0;
+      backStack.destroy();
+      configureRouteUrlSync({
+        isBackLayerOrphaned: () => false,
+        readNavStamp,
+        normalizePath: normalizeNavPath,
+        setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+        clearTimeout: (id) => globalThis.clearTimeout(id),
+      });
       if (prevWindow === undefined) delete (globalThis as any).window;
       else (globalThis as any).window = prevWindow;
     },
@@ -275,12 +321,12 @@ test('parseListQuery and formatListPath round-trip query and non-default sort fo
   });
 });
 
-test('createRouteUrlSync leaves empty home hash untouched, debounces typing, and flushes on navigate or unload', async () => {
+test('createRouteUrlSync leaves empty home hash untouched, debounces typing, and flushes on navigate or unload', () => {
   const env = installFakeBrowser('http://localhost/');
   try {
     let filters = defaultFilters();
     const syncedPaths: string[] = [];
-    const urlSync = createRouteUrlSync({
+    const urlSync = env.createSync({
       navPos: 1,
       debounceMs: 30,
       getPath: () => formatShelfPath(filters),
@@ -292,13 +338,15 @@ test('createRouteUrlSync leaves empty home hash untouched, debounces typing, and
     assert.equal(env.href, 'http://localhost/');
     assert.equal(env.replaceCount, 0);
 
-    // Debounced typing waits before calling replaceState
+    // Debounced typing waits before calling replaceState and resets on subsequent keystrokes
     filters = defaultFilters({ query: 'dun' });
     urlSync.sync({ immediate: false });
+    env.advanceTime(20);
     assert.equal(env.replaceCount, 0);
 
     filters = defaultFilters({ query: 'dune' });
     urlSync.sync({ immediate: false });
+    env.advanceTime(20);
     assert.equal(env.replaceCount, 0);
 
     // Flushing before navigation immediately writes the complete query
@@ -315,10 +363,12 @@ test('createRouteUrlSync leaves empty home hash untouched, debounces typing, and
     assert.equal(env.hash, '#/?q=dune+messiah');
     assert.equal(env.replaceCount, 2);
 
-    // Debounced edit also fires automatically after debounceMs
+    // Debounced edit fires automatically once debounceMs has elapsed
     filters = defaultFilters({ query: 'children of dune' });
     urlSync.sync({ immediate: false });
-    await new Promise((r) => setTimeout(r, 50));
+    env.advanceTime(29);
+    assert.equal(env.replaceCount, 2);
+    env.advanceTime(1);
     assert.equal(env.hash, '#/?q=children+of+dune');
     assert.equal(env.replaceCount, 3);
 
@@ -332,7 +382,7 @@ test('createRouteUrlSync guards against writing onto another navPos entry', () =
   const env = installFakeBrowser('http://localhost/#/');
   try {
     let filters = defaultFilters({ query: 'dune' });
-    const urlSync = createRouteUrlSync({
+    const urlSync = env.createSync({
       navPos: 1,
       debounceMs: 10,
       getPath: () => formatShelfPath(filters),
@@ -355,14 +405,14 @@ test('closing ViewOptionsSheet and popping search backLayer resync the base entr
   try {
     let filters = defaultFilters();
     const syncedPaths: string[] = [];
-    const urlSync = createRouteUrlSync({
+    const urlSync = env.createSync({
       navPos: 1,
       getPath: () => formatShelfPath(filters),
       onSynced: (p) => syncedPaths.push(p),
     });
 
     // 1. Type search query: search layer pushes [1], URL sync writes ?q=dune onto [1]
-    const releaseSearch = pushBackLayer(() => {
+    const releaseSearch = env.backStack.pushBackLayer(() => {
       filters = { ...filters, query: '' };
     });
     filters = { ...filters, query: 'dune' };
@@ -372,7 +422,7 @@ test('closing ViewOptionsSheet and popping search backLayer resync the base entr
     assert.equal(env.hash, '#/?q=dune');
 
     // 2. Open ViewOptionsSheet ([2]), select format=synced & tag=sci-fi
-    const releaseViewOpts = pushBackLayer(() => {});
+    const releaseViewOpts = env.backStack.pushBackLayer(() => {});
     filters = { ...filters, formatFilter: 'synced', activeTag: 'sci-fi' };
     urlSync.sync({ immediate: true });
     assert.equal(env.index, 2);
@@ -405,13 +455,13 @@ test('opening a shared search link and clearing search updates the base entry UR
     let filters = parseShelfFiltersFromQuery(extractHashQuery(env.hash));
     assert.equal(filters.query, 'foundation');
 
-    const urlSync = createRouteUrlSync({
+    const urlSync = env.createSync({
       navPos: 1,
       getPath: () => formatShelfPath(filters),
     });
 
     // Shared link has active search on mount -> search layer pushes [1] with same URL
-    const releaseSearch = pushBackLayer(() => {
+    const releaseSearch = env.backStack.pushBackLayer(() => {
       filters = { ...filters, query: '' };
     });
     urlSync.sync({ immediate: true });

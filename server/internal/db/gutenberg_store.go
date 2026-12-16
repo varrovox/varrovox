@@ -11,6 +11,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 	_ "modernc.org/sqlite"
 )
 
@@ -63,28 +64,17 @@ func OpenGutenbergStore(path string) (*GutenbergStore, error) {
 }
 
 func openGutenbergConn(path string) (*sql.DB, error) {
-	conn, err := sql.Open("sqlite", path)
+	conn, err := openSQLiteConn(path, false)
 	if err != nil {
 		return nil, fmt.Errorf("open gutenberg sqlite: %w", err)
 	}
-	conn.SetMaxOpenConns(1)
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
-	} {
-		if _, err := conn.Exec(pragma); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("gutenberg pragma %s: %w", pragma, err)
-		}
-	}
 	if _, err := conn.Exec(gutenbergSchemaSQL); err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, fmt.Errorf("gutenberg schema: %w", err)
 	}
 	if !tableHasColumn(conn, "catalog_gutenberg", "base_norm_key") {
 		if _, err := conn.Exec("ALTER TABLE catalog_gutenberg ADD COLUMN base_norm_key TEXT NOT NULL DEFAULT '';"); err != nil {
-			conn.Close()
+			_ = conn.Close()
 			return nil, fmt.Errorf("migrate catalog_gutenberg.base_norm_key: %w", err)
 		}
 		_, _ = conn.Exec("CREATE INDEX IF NOT EXISTS idx_catalog_gutenberg_base_norm ON catalog_gutenberg(base_norm_key);")
@@ -178,11 +168,11 @@ func (s *GutenbergStore) ReplaceCatalog(ctx context.Context, entries []Gutenberg
 		}
 		nk := e.NormKey
 		if nk == "" {
-			nk = NormalizeBookMatchKey(e.Title, e.Author)
+			nk = textnorm.NormalizeBookMatchKey(e.Title, e.Author)
 		}
 		bnk := e.BaseNormKey
 		if bnk == "" {
-			bnk = NormalizeBaseBookMatchKey(e.Title, e.Author)
+			bnk = textnorm.NormalizeBaseBookMatchKey(e.Title, e.Author)
 		}
 		if _, err := stmt.ExecContext(ctx, e.GutenbergID, e.Title, e.Author, e.Language, e.Issued, e.Subjects, e.Bookshelves, nk, bnk); err != nil {
 			_ = stmt.Close()
@@ -234,7 +224,6 @@ func (s *GutenbergStore) ReplaceCatalog(ctx context.Context, entries []Gutenberg
 		return err
 	}
 
-	// Atomically swap into place under write lock
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sql != nil {
@@ -245,7 +234,6 @@ func (s *GutenbergStore) ReplaceCatalog(ctx context.Context, entries []Gutenberg
 	_ = os.Remove(s.path + "-shm")
 	if err := os.Rename(tmpPath, s.path); err != nil {
 		cleanupTmp()
-		// Reopen old file if still present
 		s.sql, _ = openGutenbergConn(s.path)
 		return fmt.Errorf("swap gutenberg db: %w", err)
 	}
@@ -421,7 +409,7 @@ func buildSafeFTSQuery(raw string) string {
 	}
 	for _, r := range strings.ToLower(raw) {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			cur.WriteString(foldLatinRune(r))
+			cur.WriteString(textnorm.FoldLatinRune(r))
 		} else {
 			flush()
 		}
@@ -468,12 +456,12 @@ func (s *GutenbergStore) Search(ctx context.Context, query string, limit int) ([
 		return out, nil
 	}
 
-	normQ := NormalizeTitle(q)
+	normQ := textnorm.NormalizeTitle(q)
 	lowerQ := strings.NewReplacer("%", "", "_", "").Replace(strings.ToLower(q))
 	// For single-word queries (e.g. "austen", "homer", "plato", "hemingway"), boost exact author surname matches
 	surnameQ := ""
 	if len(strings.Fields(q)) == 1 {
-		surnameQ = cleanAlphaNum(q)
+		surnameQ = textnorm.CleanAlphaNum(q)
 	}
 
 	runQuery := func(englishOnly bool) ([]GutenbergEntry, error) {

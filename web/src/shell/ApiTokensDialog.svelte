@@ -1,24 +1,18 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
-  import {
-    createMyToken,
-    fmtRelativeTime,
-    listMyTokens,
-    revokeMyToken,
-    type APITokenInfo,
-    type CreatedAPIToken,
-  } from '../lib/api';
+  import { tick } from 'svelte';
+  import { api, type APITokenInfo, type CreatedAPIToken } from '../lib/api';
+  import { createCopyFeedback, selectOnFocus } from '../lib/clipboard.svelte';
+  import { fmtRelativeTime } from '../lib/format';
   import {
     Button,
     ConfirmDialog,
     Dialog,
     Field,
     RadioList,
-    Select,
     Skeleton,
     focusAfterRowRemoval,
+    type FieldOption,
     type RadioOption,
-    type SelectOption,
   } from '../lib/ui';
 
   interface Props {
@@ -42,7 +36,7 @@
     },
   ];
 
-  const expiryOptions: readonly SelectOption[] = [
+  const expiryOptions: readonly FieldOption[] = [
     { value: '0', label: 'Never expires' },
     { value: '30', label: '30 days' },
     { value: '90', label: '90 days' },
@@ -65,9 +59,10 @@
   let revoking = $state(false);
   let listContainer = $state<HTMLElement | null>(null);
 
-  let copiedKey = $state('');
-  let copyAnnouncement = $state('');
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  const copyFeedback = createCopyFeedback({
+    durationMs: 1800,
+    onNotify: (msg, isErr) => onNotify(msg, isErr),
+  });
 
   let origin = $derived(typeof window !== 'undefined' ? window.location.origin : '');
   let setupCommand = $derived(
@@ -85,8 +80,7 @@
       created = null;
       nameError = '';
       revokeTarget = null;
-      copiedKey = '';
-      copyAnnouncement = '';
+      copyFeedback.reset();
     }
     wasOpen = open;
   });
@@ -95,7 +89,7 @@
     loading = true;
     errMsg = '';
     try {
-      tokens = await listMyTokens();
+      tokens = await api.listMyTokens();
     } catch (e: unknown) {
       errMsg = e instanceof Error && e.message ? e.message : 'Failed to load API tokens';
     } finally {
@@ -119,7 +113,7 @@
     try {
       const scope = scopeInput === 'read' ? 'read' : 'write';
       const expiresInDays = Number.parseInt(expiryInput, 10) || 0;
-      const res = await createMyToken({
+      const res = await api.createMyToken({
         name: trimmed,
         scope,
         expires_in_days: expiresInDays,
@@ -158,7 +152,7 @@
     const removedAt = revokeIndex;
     revoking = true;
     try {
-      await revokeMyToken(target.id);
+      await api.revokeMyToken(target.id);
       tokens = tokens.filter((t) => t.id !== target.id);
       if (created?.id === target.id) {
         created = null;
@@ -171,29 +165,6 @@
       onNotify(err instanceof Error && err.message ? err.message : 'Failed to revoke token', true);
     } finally {
       revoking = false;
-    }
-  }
-
-  async function copyText(key: string, label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      copiedKey = key;
-      copyAnnouncement = `${label} copied`;
-      if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => {
-        copyTimer = null;
-        if (copiedKey === key) copiedKey = '';
-        copyAnnouncement = '';
-      }, 1800);
-    } catch {
-      onNotify('Could not copy to clipboard', true);
-    }
-  }
-
-  function handleFieldFocus(e: FocusEvent) {
-    const target = e.target;
-    if (target instanceof HTMLInputElement) {
-      target.select();
     }
   }
 
@@ -216,13 +187,6 @@
     }
     return parts.join(' · ');
   }
-
-  onDestroy(() => {
-    if (copyTimer) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
-    }
-  });
 </script>
 
 <Dialog
@@ -231,7 +195,7 @@
   subtitle="Connect command-line tools and library assistants"
   placement="center"
 >
-  <span class="tok-sr-only" aria-live="polite">{copyAnnouncement}</span>
+  <span class="sr-only" aria-live="polite">{copyFeedback.announcement}</span>
 
   {#if created}
     <section class="tok-reveal" aria-labelledby="tok-reveal-heading">
@@ -244,22 +208,22 @@
         dialog.
       </p>
 
-      <div class="tok-field-row" onfocusin={handleFieldFocus}>
+      <div class="tok-field-row" onfocusin={selectOnFocus}>
         <div class="tok-field-input">
           <Field label="API token" value={created.token} readonly mono />
         </div>
         <div class="tok-copy-action">
           <Button
             variant="primary"
-            icon={copiedKey === 'raw' ? 'check' : 'copy'}
-            onclick={() => void copyText('raw', 'API token', created!.token)}
+            icon={copyFeedback.isCopied('raw') ? 'check' : 'copy'}
+            onclick={() => void copyFeedback.copy(created!.token, { key: 'raw', label: 'API token' })}
           >
-            {copiedKey === 'raw' ? 'Copied' : 'Copy'}
+            {copyFeedback.isCopied('raw') ? 'Copied' : 'Copy'}
           </Button>
         </div>
       </div>
 
-      <div class="tok-field-row" onfocusin={handleFieldFocus}>
+      <div class="tok-field-row" onfocusin={selectOnFocus}>
         <div class="tok-field-input">
           <Field
             label="Setup command"
@@ -272,10 +236,10 @@
         <div class="tok-copy-action">
           <Button
             variant="secondary"
-            icon={copiedKey === 'cmd' ? 'check' : 'copy'}
-            onclick={() => void copyText('cmd', 'Setup command', setupCommand)}
+            icon={copyFeedback.isCopied('cmd') ? 'check' : 'copy'}
+            onclick={() => void copyFeedback.copy(setupCommand, { key: 'cmd', label: 'Setup command' })}
           >
-            {copiedKey === 'cmd' ? 'Copied' : 'Copy'}
+            {copyFeedback.isCopied('cmd') ? 'Copied' : 'Copy'}
           </Button>
         </div>
       </div>
@@ -304,7 +268,7 @@
 
     <div class="tok-create-row">
       <div class="tok-expiry-wrap">
-        <Select label="Expiration" options={expiryOptions} bind:value={expiryInput} />
+        <Field as="select" label="Expiration" options={expiryOptions} bind:value={expiryInput} />
       </div>
       <div class="tok-submit-wrap">
         <Button type="submit" variant="primary" busy={creating}>
@@ -319,7 +283,7 @@
 
     {#if loading && tokens.length === 0}
       <div class="tok-loading" role="status">
-        <span class="tok-sr-only">Loading API tokens</span>
+        <span class="sr-only">Loading API tokens</span>
         <Skeleton variant="line" width="title" size="sm" />
         <Skeleton variant="line" width="full" size="md" />
       </div>
@@ -367,18 +331,6 @@
 />
 
 <style>
-  .tok-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
-  }
-
   .tok-reveal {
     display: flex;
     flex-direction: column;

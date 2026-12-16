@@ -14,25 +14,10 @@ import (
 	"strings"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
-
-var audioExtRank = map[string]int{
-	".m4b":  1,
-	".m4a":  2,
-	".flac": 3,
-	".opus": 4,
-	".mp3":  5,
-	".ogg":  6,
-	".oga":  6,
-	".aac":  7,
-	".wav":  8,
-	".wma":  9,
-}
-
-var coverExts = map[string]bool{
-	".jpg": true, ".jpeg": true, ".png": true, ".webp": true,
-}
 
 var (
 	discDirRe          = regexp.MustCompile(`(?i)^(?:cd|disc|disk|part|vol(?:ume)?|tape)\s*[-_.]?\s*\d+$`)
@@ -47,11 +32,6 @@ var (
 	reURLOrDomainTitle = regexp.MustCompile(`(?i)(?:https?://|www\.\S+|^(?:[a-z0-9-]+\.)+(?:com|net|org|io|info|biz|co|uk|ru|de|fr)(?:/\S*)?$)`)
 	reWrapperJunk      = regexp.MustCompile(`(?i)\b(?:mp3wrap|mp3splt)\b`)
 )
-
-func IsAudioExt(name string) bool {
-	_, ok := audioExtRank[strings.ToLower(filepath.Ext(name))]
-	return ok
-}
 
 func TrackNeedsTranscode(ext, codec string) bool {
 	ext = strings.ToLower(ext)
@@ -79,13 +59,11 @@ type ProbedTrack struct {
 	BitRate           int
 	Tags              map[string]string
 	Chapters          []db.EmbeddedChapterMeta
-	HasAttachedPic    bool
-	AttachedPicCodec  string
-	TimelineStartMS   int64
-	TimelineEndMS     int64
-	FastFingerprint   string
-	SizeBytes         int64
-	MtimeNS           int64
+	HasAttachedPic   bool
+	AttachedPicCodec string
+	FastFingerprint  string
+	SizeBytes        int64
+	MtimeNS          int64
 }
 
 type AudioMetadata struct {
@@ -122,7 +100,6 @@ type ffprobeOutput struct {
 	} `json:"chapters"`
 }
 
-// ProbeAudioFile inspects one audio file with ffprobe for codec, duration, tags, cover stream, and embedded chapters.
 func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) {
 	cmd := exec.CommandContext(ctx,
 		"ffprobe", "-v", "quiet",
@@ -195,8 +172,8 @@ func ProbeAudioFile(ctx context.Context, filePath string) (*ProbedTrack, error) 
 		if err1 != nil || err2 != nil {
 			continue
 		}
-		sMS := maxInt64(0, int64(math.Round(sf*1000)))
-		eMS := maxInt64(0, int64(math.Round(ef*1000)))
+		sMS := max(int64(0), int64(math.Round(sf*1000)))
+		eMS := max(int64(0), int64(math.Round(ef*1000)))
 		if durationMS > 0 && eMS > durationMS {
 			eMS = durationMS
 		}
@@ -282,14 +259,6 @@ func parsePosIntTag(raw string) (int, bool) {
 	return n, true
 }
 
-func parseDiscTag(raw string) int {
-	n, ok := parsePosIntTag(raw)
-	if !ok {
-		return 0
-	}
-	return n
-}
-
 func trackNumberTag(tags map[string]string) (int, bool) {
 	if v, ok := tags["track"]; ok {
 		if n, ok := parsePosIntTag(v); ok {
@@ -304,10 +273,12 @@ func trackNumberTag(tags map[string]string) (int, bool) {
 
 func discNumberTag(tags map[string]string) int {
 	if v, ok := tags["disc"]; ok {
-		return parseDiscTag(v)
+		n, _ := parsePosIntTag(v)
+		return n
 	}
 	if v, ok := tags["discnumber"]; ok {
-		return parseDiscTag(v)
+		n, _ := parsePosIntTag(v)
+		return n
 	}
 	return 0
 }
@@ -421,10 +392,7 @@ func DeduplicateFolderAudioFiles(files []string) []string {
 		}
 		// Include relative parent subdir so CD1/01.mp3 and CD2/01.mp3 never collide on stem!
 		stemKey := strings.ToLower(filepath.Dir(f)) + "\x00" + normStem
-		r := audioExtRank[ext]
-		if r == 0 {
-			r = 99
-		}
+		r := fsutil.AudioExtRank(f)
 		c := cand{path: f, ext: ext, rank: r, lowBittag: isLow}
 		prev, exists := bestByStem[stemKey]
 		if !exists {
@@ -468,10 +436,10 @@ func GroupMultiM4BTracks(probed []*ProbedTrack) [][]*ProbedTrack {
 				rawAlbum = ""
 			}
 		}
-		album := cleanWhitespace(strings.ToLower(rawAlbum))
-		artist := cleanWhitespace(strings.ToLower(tr.Tags["album_artist"]))
+		album := textnorm.CleanWhitespace(strings.ToLower(rawAlbum))
+		artist := textnorm.CleanWhitespace(strings.ToLower(tr.Tags["album_artist"]))
 		if artist == "" {
-			artist = cleanWhitespace(strings.ToLower(tr.Tags["artist"]))
+			artist = textnorm.CleanWhitespace(strings.ToLower(tr.Tags["artist"]))
 		}
 		var key string
 		if album != "" {
@@ -501,7 +469,7 @@ func GroupMultiM4BTracks(probed []*ProbedTrack) [][]*ProbedTrack {
 
 func cleanAudioTitle(raw string) string {
 	s := unabridgedRe.ReplaceAllString(strings.TrimSpace(raw), "")
-	return cleanWhitespace(s)
+	return textnorm.CleanWhitespace(s)
 }
 
 // IsJunkAudioTitle reports whether an audio tag value (typically `album` or `title`)
@@ -600,8 +568,8 @@ func InferAudiobookMetadata(tracks []*ProbedTrack, unitName, parentDirName strin
 	}
 	if author == "" && parentDirName != "" && !reCatalogDirKeywords.MatchString(parentDirName) {
 		candParent := CleanAuthorString(parentDirName)
-		candSeriesNorm := db.NormalizeSeriesKey(CleanSeriesFolderName(parentDirName))
-		if candParent != "" && (series == "" || (db.NormalizeSeriesKey(candParent) != db.NormalizeSeriesKey(series) && candSeriesNorm != db.NormalizeSeriesKey(series))) {
+		candSeriesNorm := textnorm.NormalizeSeriesKey(CleanSeriesFolderName(parentDirName))
+		if candParent != "" && (series == "" || (textnorm.NormalizeSeriesKey(candParent) != textnorm.NormalizeSeriesKey(series) && candSeriesNorm != textnorm.NormalizeSeriesKey(series))) {
 			author = candParent
 		}
 	}
@@ -621,20 +589,18 @@ func InferAudiobookMetadata(tracks []*ProbedTrack, unitName, parentDirName strin
 
 	year := 0
 	for _, yk := range []string{"date", "year", "creation_time"} {
-		if m := year4Re.FindStringSubmatch(tags[yk]); len(m) == 2 {
-			if y, err := strconv.Atoi(m[1]); err == nil && y >= 1000 && y <= 2100 {
-				year = y
-				break
-			}
+		if y := textnorm.ExtractYear4(tags[yk]); y >= 1000 && y <= 2100 {
+			year = y
+			break
 		}
 	}
 
-	genre := db.FormatGenres(db.ParseGenres(tags["genre"]))
+	genre := textnorm.FormatGenres(textnorm.ParseGenres(tags["genre"]))
 	desc := tags["description"]
 	if desc == "" {
 		desc = tags["synopsis"]
 	}
-	if IsJunkSeriesName(series) || (series != "" && seriesIndex <= 0 && author != "" && db.NormalizeAuthorKey(series) == db.NormalizeAuthorKey(author)) {
+	if IsJunkSeriesName(series) || (series != "" && seriesIndex <= 0 && author != "" && textnorm.NormalizeAuthorKey(series) == textnorm.NormalizeAuthorKey(author)) {
 		series = ""
 		seriesIndex = 0
 	}
@@ -662,8 +628,7 @@ func FindAudiobookSidecarCover(rootPath, bookDir string) string {
 		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(e.Name()))
-		if !coverExts[ext] {
+		if !fsutil.IsCoverExt(e.Name()) {
 			continue
 		}
 		stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
@@ -672,7 +637,7 @@ func FindAudiobookSidecarCover(rootPath, bookDir string) string {
 		}
 		full := filepath.Join(bookDir, e.Name())
 		if rootPath != "" {
-			if ok, _ := IsPathInsideDir(rootPath, full); !ok {
+			if ok, _ := fsutil.IsPathInsideDir(rootPath, full); !ok {
 				continue
 			}
 		}
@@ -697,7 +662,6 @@ func FindAudiobookSidecarCover(rootPath, bookDir string) string {
 	return ""
 }
 
-// ExtractEmbeddedCover extracts the attached picture from an audio file via ffmpeg.
 func ExtractEmbeddedCover(ctx context.Context, trackPath, outPath, picCodec string) error {
 	vcodec := "mjpeg"
 	if picCodec == "mjpeg" || picCodec == "png" {
@@ -712,49 +676,35 @@ func ExtractEmbeddedCover(ctx context.Context, trackPath, outPath, picCodec stri
 	return cmd.Run()
 }
 
-// CacheAudiobookCover caches a downscaled JPEG cover thumbnail in <cacheDir>/covers/<key>.jpg.
 func CacheAudiobookCover(
 	ctx context.Context,
 	cacheDir, rootPath, fingerprint, sidecarPath, embeddedTrackPath, embeddedCodec string,
 	extractFn func(ctx context.Context, trackPath, outPath, codec string) error,
 ) string {
-	if cacheDir == "" || fingerprint == "" {
-		return ""
-	}
-	if sidecarPath != "" && rootPath != "" {
-		if ok, _ := IsPathInsideDir(rootPath, sidecarPath); !ok {
-			sidecarPath = ""
+	return cacheCoverImage(cacheDir, rootPath, fingerprint, sidecarPath, func() []byte {
+		if embeddedTrackPath == "" || extractFn == nil {
+			return nil
 		}
-	}
-	coversDir := filepath.Join(cacheDir, "covers")
-	shortFP := coverCacheShortKey(fingerprint, sidecarPath)
-	if tok := existingCachedCoverToken(coversDir, shortFP); tok != "" {
-		return tok
-	}
-
-	if sidecarPath != "" {
-		if b, err := os.ReadFile(sidecarPath); err == nil && len(b) > 0 && len(b) <= 16<<20 {
-			return writeCoverThumbnail(coversDir, shortFP, b, strings.ToLower(filepath.Ext(sidecarPath)))
-		}
-	}
-	if embeddedTrackPath != "" && extractFn != nil {
 		ext := ".jpg"
 		if embeddedCodec == "png" {
 			ext = ".png"
 		}
 		tmpFile, err := os.CreateTemp("", "varrovox-emb-cover-*"+ext)
-		if err == nil {
-			tmpPath := tmpFile.Name()
-			_ = tmpFile.Close()
-			defer os.Remove(tmpPath)
-			if err := extractFn(ctx, embeddedTrackPath, tmpPath, embeddedCodec); err == nil {
-				if b, err := os.ReadFile(tmpPath); err == nil && len(b) > 0 && len(b) <= 16<<20 {
-					return writeCoverThumbnail(coversDir, shortFP, b, ext)
-				}
-			}
+		if err != nil {
+			return nil
 		}
-	}
-	return ""
+		tmpPath := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer os.Remove(tmpPath)
+		if err := extractFn(ctx, embeddedTrackPath, tmpPath, embeddedCodec); err != nil {
+			return nil
+		}
+		b, err := os.ReadFile(tmpPath)
+		if err != nil {
+			return nil
+		}
+		return b
+	})
 }
 
 // BuildChapterMetaFromTracks produces db.BookChapterMeta matching external alignment v2 chapter entries.
@@ -809,11 +759,4 @@ func BuildChapterMetaFromTracks(tracks []db.BookAudioTrackRow) ([]db.BookChapter
 		}
 	}
 	return out, totalDur
-}
-
-func maxInt64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
 }

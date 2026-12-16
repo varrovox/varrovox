@@ -13,8 +13,10 @@ import (
 	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/prep"
 	"github.com/varrovox/varrovox/server/internal/scanner"
 )
@@ -45,12 +47,14 @@ func newOrgTestServer(t *testing.T, authMode string) (*api.Server, *db.DB, strin
 		AdminUsers:      []string{"admin@example.com"},
 	}
 	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, CacheDir: cacheDir, DB: database}
-	hub := jobs.NewHub()
+	hub := events.NewHub()
+	t.Cleanup(hub.Close)
 	w := &fakeWorker{}
-	p := &prep.Service{Cfg: cfg, Lib: lib, DB: database}
+	p := &prep.Service{Lib: lib, DB: database}
 	jm := jobs.NewManager(database, lib, w, p, hub)
 	t.Cleanup(func() { jm.Close() })
-	srv := api.New(cfg, database, lib, w, jm, p, hub)
+	srv := api.New(cfg, database, lib, w, nil, jm, p, hub)
+	t.Cleanup(srv.Close)
 	srv.SetScanner(scanner.NewService(database, booksDir, cacheDir, hub, 0))
 	return srv, database, booksDir
 }
@@ -106,7 +110,7 @@ func TestOrganizeAPIsMultiUserAndOPDS(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/series admin: %d %s", rec.Code, rec.Body.String())
 	}
-	var adminSeries struct{ Series []api.SeriesSummary `json:"series"` }
+	var adminSeries struct{ Series []model.SeriesSummary `json:"series"` }
 	_ = json.Unmarshal(rec.Body.Bytes(), &adminSeries)
 	if len(adminSeries.Series) != 2 {
 		t.Fatalf("expected 2 series for admin, got %d", len(adminSeries.Series))
@@ -116,7 +120,7 @@ func TestOrganizeAPIsMultiUserAndOPDS(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/series kid: %d %s", rec.Code, rec.Body.String())
 	}
-	var kidSeries struct{ Series []api.SeriesSummary `json:"series"` }
+	var kidSeries struct{ Series []model.SeriesSummary `json:"series"` }
 	_ = json.Unmarshal(rec.Body.Bytes(), &kidSeries)
 	if len(kidSeries.Series) != 1 || kidSeries.Series[0].Slug != "a-to-z-mysteries" {
 		t.Fatalf("kid saw restricted series: %+v", kidSeries.Series)
@@ -169,7 +173,7 @@ func TestOrganizeAPIsMultiUserAndOPDS(t *testing.T) {
 	}
 	// Kid should NOT see an adult-only shared collection!
 	rec = doOrgReq(t, h, http.MethodGet, "/api/collections", "kid@example.com", nil)
-	var kidCols struct{ Collections []api.CollectionSummary `json:"collections"` }
+	var kidCols struct{ Collections []model.CollectionSummary `json:"collections"` }
 	_ = json.Unmarshal(rec.Body.Bytes(), &kidCols)
 	if len(kidCols.Collections) != 0 {
 		t.Fatalf("kid saw adult collection: %+v", kidCols.Collections)
@@ -186,7 +190,7 @@ func TestOrganizeAPIsMultiUserAndOPDS(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("kid GET /api/collections/my-favorites: %d %s", rec.Code, rec.Body.String())
 	}
-	var kidFav api.CollectionDetailResponse
+	var kidFav model.CollectionDetailResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &kidFav)
 	if kidFav.Collection.IsShared || kidFav.Collection.BookCount != 1 || kidFav.Books[0].Slug != "absent-author" {
 		t.Fatalf("unexpected kid personal collection: %+v", kidFav)

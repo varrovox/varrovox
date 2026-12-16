@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  HIGHLIGHT_LEAD_MS,
   findSegmentAtTime,
   formatRemainingClock,
-  parseRouteHash,
   seekStartMSForSeg,
 } from '../src/lib/readerSync.ts';
+import { parseRouteHash } from '../src/lib/router.ts';
 import type { AlignmentChapter, AlignmentSegment } from '../src/lib/api.ts';
 
 function makeChapter(starts: number[]): AlignmentChapter {
@@ -115,20 +116,46 @@ test('parseRouteHash handles malformed URI percent-encoding without throwing', (
   assert.deepEqual(route, { name: 'read', slug: '100%-bad', file: 'ch%ZZ.md' });
 });
 
-test('seekStartMSForSeg applies preroll and clamps for very short preceding sentences', () => {
+test('seekStartMSForSeg applies preroll before nominal start, never negative, and clamps inside short gaps', () => {
   const ch = makeChapter([0, 1000, 1150, 3000]);
 
-  // First segment at 0 stays at 0
+  // First segment at 0 never goes negative
   assert.equal(seekStartMSForSeg(ch, ch.segments[0]), 0);
 
-  // Normal preceding sentence (1000ms): gets full 180ms preroll (1000 - 180 = 820)
-  assert.equal(seekStartMSForSeg(ch, ch.segments[1]), 820);
+  // Normal preceding sentence: lands strictly before nominal start without crossing into previous start
+  const normalSeek = seekStartMSForSeg(ch, ch.segments[1]);
+  assert.ok(normalSeek >= ch.segments[0].start_ms && normalSeek < ch.segments[1].start_ms);
+  const fullPreroll = ch.segments[1].start_ms - normalSeek;
+  assert.ok(fullPreroll > 0);
 
-  // Very short preceding sentence (150ms): minBound = 1000 + round(150 * 0.6) = 1090 > 1150 - 180 (970)
-  assert.equal(seekStartMSForSeg(ch, ch.segments[2]), 1090);
+  // Very short preceding sentence (150ms): clamped inside the previous segment's span (tighter than full preroll)
+  const shortGapSeek = seekStartMSForSeg(ch, ch.segments[2]);
+  assert.ok(shortGapSeek > ch.segments[1].start_ms && shortGapSeek < ch.segments[2].start_ms);
+  assert.ok(ch.segments[2].start_ms - shortGapSeek < fullPreroll);
 
-  // Normal sentence after short one (1850ms gap): full preroll (3000 - 180 = 2820)
-  assert.equal(seekStartMSForSeg(ch, ch.segments[3]), 2820);
+  // Normal sentence after a short one recovers full preroll without stepping before the short sentence
+  const afterShortSeek = seekStartMSForSeg(ch, ch.segments[3]);
+  assert.equal(ch.segments[3].start_ms - afterShortSeek, fullPreroll);
+  assert.ok(afterShortSeek > ch.segments[2].start_ms);
+
+  // Imported human audio uses a tighter preroll and never backs up past prev.end_ms
+  const importedChapter: AlignmentChapter = {
+    ...ch,
+    segments: [
+      { id: 's1', kind: 'sentence', start_ms: 0, end_ms: 950 },
+      { id: 's2', kind: 'sentence', start_ms: 1000, end_ms: 1900 },
+      { id: 's3', kind: 'sentence', start_ms: 2100, end_ms: 3000 },
+    ],
+  };
+  const importedTight = seekStartMSForSeg(importedChapter, importedChapter.segments[1], true);
+  assert.ok(importedTight >= importedChapter.segments[0].end_ms);
+  assert.ok(importedTight <= importedChapter.segments[1].start_ms);
+
+  const importedOpenGap = seekStartMSForSeg(importedChapter, importedChapter.segments[2], true);
+  const ttsOpenGap = seekStartMSForSeg(importedChapter, importedChapter.segments[2], false);
+  assert.ok(importedOpenGap >= importedChapter.segments[1].end_ms);
+  assert.ok(importedOpenGap < importedChapter.segments[2].start_ms);
+  assert.ok(importedOpenGap > ttsOpenGap);
 });
 
 test('findSegmentAtTime matches linear scan across hint, sequential, backward, and 1000-segment seeks', () => {
@@ -151,8 +178,9 @@ test('findSegmentAtTime matches linear scan across hint, sequential, backward, a
     hint = hit.index;
   }
 
-  // Highlight lead shifts boundary earlier by 60ms
-  const justBeforeNext = starts[10] - 60;
+  // Highlight lead advances the boundary before nominal start_ms
+  assert.ok(HIGHLIGHT_LEAD_MS > 0);
+  const justBeforeNext = starts[10] - HIGHLIGHT_LEAD_MS;
   assert.equal(findSegmentAtTime(ch, justBeforeNext, 9)?.index, 10);
   assert.equal(findSegmentAtTime(ch, justBeforeNext - 1, 9)?.index, 9);
 

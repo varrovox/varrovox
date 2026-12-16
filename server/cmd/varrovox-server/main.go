@@ -6,15 +6,19 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/varrovox/varrovox/server/internal/api"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/events"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/prep"
@@ -31,8 +35,8 @@ func isLoopbackAddr(addr string) bool {
 	if host == "localhost" {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
 }
 
 func main() {
@@ -75,20 +79,32 @@ func main() {
 	books, _ := database.ListBooks()
 	log.Printf("[varrovox-server] indexed %d book(s) from %s", len(books), cfg.BooksDir)
 
-	hub := jobs.NewHub()
+	hub := events.NewHub()
 	localWorker := worker.NewLocalWorker(cfg.PythonBin, cfg.RootDir, cfg.BooksDir, cfg.LexiconsDir, cfg.CacheDir, cfg.WorkerIdleTimeout)
 	var w worker.ConversionWorker = localWorker
+	var broker *worker.RemoteBroker
 	if cfg.WorkerToken != "" {
-		broker := worker.NewRemoteBroker(cfg.BooksDir, cfg.LexiconsDir, cfg.WorkerLeaseTimeout)
+		broker = worker.NewRemoteBroker(cfg.BooksDir, cfg.LexiconsDir, cfg.WorkerLeaseTimeout)
 		broker.SetStartupGrace(worker.DefaultStartupGrace)
 		broker.SetOnWorkersChanged(func(ws []worker.RemoteWorkerInfo) {
 			hub.Publish("workers_updated", map[string]any{"workers": ws})
 		})
-		w = worker.NewHybridWorker(localWorker, broker)
+		hw := worker.NewHybridWorker(localWorker, broker)
+		hw.SetParallelLocalAssist(cfg.ParallelLocalAssist)
+		w = hw
 	}
-	defer w.Close()
 
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database, Worker: w}
+	prepSvc := &prep.Service{
+		LLM: prep.LLMConfig{
+			Provider: cfg.LLMProvider,
+			APIKey:   cfg.LLMAPIKey,
+			Model:    cfg.LLMModel,
+			BaseURL:  cfg.LLMBaseURL,
+		},
+		Lib:    lib,
+		DB:     database,
+		Worker: w,
+	}
 	jm := jobs.NewManager(database, lib, w, prepSvc, hub)
 	jm.AutoPublishM4BDefault = cfg.AutoPublishM4B
 	jm.ProbeM4BSlug = func(ctx context.Context, path string) (string, error) {
@@ -104,27 +120,26 @@ func main() {
 			return
 		}
 		if m4b, ok := artifacts["m4b"]; ok && cfg.ExportM4BDir != "" {
-			if dst, err := watch.ExportArtifact(m4b, filepath.Join(dir, "out", "m4b"), cfg.ExportM4BDir); err == nil {
+			if dst, err := fsutil.ExportArtifact(m4b, filepath.Join(dir, "out", "m4b"), cfg.ExportM4BDir); err == nil {
 				log.Printf("[export] copied M4B -> %s", dst)
 			} else {
 				log.Printf("[export] M4B export failed for %s: %v", slug, err)
 			}
 		}
 		if ra, ok := artifacts["readaloud"]; ok && cfg.ExportReadaloudDir != "" {
-			if dst, err := watch.ExportArtifact(ra, filepath.Join(dir, "out", "readaloud"), cfg.ExportReadaloudDir); err == nil {
+			if dst, err := fsutil.ExportArtifact(ra, filepath.Join(dir, "out", "readaloud"), cfg.ExportReadaloudDir); err == nil {
 				log.Printf("[export] copied Readaloud EPUB -> %s", dst)
 			} else {
 				log.Printf("[export] Readaloud export failed for %s: %v", slug, err)
 			}
 		}
 	}
-	defer jm.Close()
 
 	watcher := watch.NewWatcher(cfg.WatchDir, database, jm)
 	watcher.Start()
-	defer watcher.Close()
 
 	libScanner := scanner.NewService(database, cfg.BooksDir, cfg.CacheDir, hub, cfg.LibraryScanInterval)
+	libScanner.Lib = lib
 	libScanner.IsSlugBusy = func(slug string) bool {
 		kind, err := database.ActiveJobKindForSlug(slug)
 		return err == nil && kind != ""
@@ -133,18 +148,33 @@ func main() {
 		log.Printf("[scanner] seed env library roots warning: %v", err)
 	}
 	libScanner.Start()
-	defer libScanner.Close()
 
-	srv := api.New(cfg, database, lib, w, jm, prepSvc, hub)
+	srv := api.New(cfg, database, lib, w, broker, jm, prepSvc, hub)
 	srv.SetScanner(libScanner)
 	srv.Discover.StartBackgroundSync()
-	defer srv.Discover.Close()
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			watcher.Close()
+			srv.Close()
+			libScanner.Close()
+			jm.BeginShutdown()
+			hub.Close()
+			jm.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(ctx)
+			_ = w.Close()
+		})
+	}
+	defer shutdown()
 
 	go func() {
 		displayAddr := cfg.Addr
@@ -169,14 +199,5 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	log.Printf("[varrovox-server] shutting down gracefully (pausing active jobs for resume)...")
-	watcher.Close()
-	libScanner.Close()
-	srv.Discover.Close()
-	jm.BeginShutdown()
-	hub.Close()
-	jm.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(ctx)
-	_ = w.Close()
+	shutdown()
 }

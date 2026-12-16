@@ -6,8 +6,6 @@ before them for the prep pass to keep or cut.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import os
 import posixpath
@@ -15,29 +13,39 @@ import re
 import shutil
 import tempfile
 import tomllib
-import urllib.parse
-import warnings
 import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from xml.etree import ElementTree as ET
 
-from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
-
-warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
-
-from .book import BOOKS
+from .book import (
+    BOOKS,
+    DEFAULT_LANG,
+    DEFAULT_SPEED,
+    DEFAULT_VOICE,
+    atomic_write_json,
+    atomic_write_text,
+    book_slug,
+    chapter_slug_stem,
+    format_pauses_toml,
+    read_book_toml,
+    sanitize_toml_ctrl,
+    toml_str,
+    validate_slug,
+    write_book_toml,
+)
 from .convert import convert_to_epub, needs_conversion
 from .roman import roman_to_int
 from .segment import BlockResult, segment_xhtml
-
-NS = {
-    "c": "urn:oasis:names:tc:opendocument:xmlns:container",
-    "opf": "http://www.idpf.org/2007/opf",
-    "dc": "http://purl.org/dc/elements/1.1/",
-    "ncx": "http://www.daisy.org/z3986/2005/ncx/",
-}
+from .text import ensure_stop
+from .xmlutil import (
+    EPUB_NSMAP as NS,
+    TocNode,
+    localname,
+    parse_epub_toc_tree,
+    read_epub_package,
+    strip_html_text,
+)
 SKIP_TOC = re.compile(
     r"^\s*(cover|title\s*page|copyright|(table\s+of\s+)?contents|also\s+by|index|colophon|"
     r"about\s+the\s+publisher|newsletter|(?:the\s+)?(?:full\s+)?project\s+gutenberg\b.*\blicense)\b",
@@ -74,7 +82,6 @@ NUMBER_WORDS = [
     "twenty-four", "twenty-five", "twenty-six", "twenty-seven", "twenty-eight",
     "twenty-nine", "thirty",
 ]
-ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50}
 SMALL_WORDS = {"a", "an", "and", "as", "at", "but", "by", "for", "in", "of", "on", "or", "the", "to", "vs", "with"}
 ISBN13_RE = re.compile(r"(?<!\d)(97[89]\d{10})(?!\d)")
 ISBN10_RE = re.compile(r"(?<!\d)(\d{9}[\dXx])(?!\d)")
@@ -103,67 +110,23 @@ def title_case(s: str) -> str:
     return " ".join(w if (i and w in SMALL_WORDS) else w[:1].upper() + w[1:] for i, w in enumerate(words))
 
 
-def slugify(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", s.lower().replace("’", "").replace("'", "")).strip("-")
-
-
-SAFE_SLUG_RE = re.compile(r"[a-zA-Z0-9._-]+")  # mirrors library.ValidateSlug in the Go server
-
-
-def book_slug(title: str) -> str:
-    """Slug for a book directory. Never empty: titles with no ASCII letters/digits
-    (e.g. CJK or Cyrillic) get a stable hash so they can't resolve to the books/ root."""
-    return slugify(title) or "book-" + hashlib.sha1(title.encode("utf-8")).hexdigest()[:10]
-
-
-def validate_slug(slug: str) -> str:
-    if slug in ("", ".", "..") or not SAFE_SLUG_RE.fullmatch(slug):
-        raise ValueError(f"invalid slug {slug!r}")
-    return slug
-
-
-def _inside_container(href: str) -> bool:
-    """True if a normalized manifest href stays inside the EPUB container root. hrefs are
-    reused as on-disk paths under xhtml/, so '/abs' or '../up' must never get through."""
-    return bool(href) and href not in (".", "..") and not href.startswith(("/", "../")) and "\x00" not in href
-
-
-@dataclass
-class TocNode:
-    title: str
-    href: str
-    fragment: str = ""
-    children: list["TocNode"] = field(default_factory=list)
-
-
 class Epub:
     def __init__(self, path: Path):
         self.path = path
         self.zip = zipfile.ZipFile(path)
-        container = ET.fromstring(self.zip.read("META-INF/container.xml"))
-        self.opf_path = container.find(".//c:rootfile", NS).get("full-path")
-        self.base = posixpath.dirname(self.opf_path)
-        self.opf = ET.fromstring(self.zip.read(self.opf_path))
-        self.version = self.opf.get("version", "2.0")
-        self.manifest: dict[str, dict] = {}
-        for item in self.opf.iterfind(".//opf:manifest/opf:item", NS):
-            raw_href = item.get("href", "")
-            unquoted = urllib.parse.unquote(raw_href)
-            href = posixpath.normpath(posixpath.join(self.base, unquoted))
-            if not _inside_container(href):
-                continue  # untrusted input: drop items that point outside the container
-            self.manifest[item.get("id")] = {
-                "id": item.get("id"),
-                "href": href,
-                "raw_href": raw_href,
-                "type": item.get("media-type", ""),
-                "props": item.get("properties", ""),
-            }
-        self.spine_ids: list[str] = [
-            i.get("idref") for i in self.opf.iterfind(".//opf:spine/opf:itemref", NS)
-            if i.get("idref") in self.manifest
-        ]
-        self.spine: list[str] = [self.manifest[idref]["href"] for idref in self.spine_ids]
+        try:
+            (
+                self.opf_path,
+                self.base,
+                self.opf,
+                self.version,
+                self.manifest,
+                self.spine_ids,
+                self.spine,
+            ) = read_epub_package(self.zip)
+        except BaseException:
+            self.zip.close()
+            raise
 
     def close(self):
         self.zip.close()
@@ -175,12 +138,12 @@ class Epub:
         self.close()
 
     def dc(self, name: str) -> str:
-        el = self.opf.find(f".//dc:{name}", NS)
+        el = self.opf.find(f".//dc:{name}", namespaces=NS)
         return (el.text or "").strip() if el is not None else ""
 
     def identifiers(self) -> list[str]:
         out = []
-        for el in self.opf.iterfind(".//dc:identifier", NS):
+        for el in self.opf.iterfind(".//dc:identifier", namespaces=NS):
             val = (el.text or "").strip()
             if val and val not in out:
                 out.append(val)
@@ -213,8 +176,7 @@ class Epub:
         name = ""
         idx = 0.0
         for el in self.opf.iter():
-            tag = el.tag.rsplit("}", 1)[-1].lower()
-            if tag != "meta":
+            if localname(el) != "meta":
                 continue
             mname = (el.get("name") or "").strip().lower()
             mcontent = (el.get("content") or "").strip()
@@ -242,61 +204,11 @@ class Epub:
 
     def toc_tree(self) -> list[TocNode]:
         """Hierarchical TOC tree preserving `#fragment` targets for both EPUB3 nav and NCX."""
-        for item in self.manifest.values():
-            if "nav" in item["props"].split():
-                soup = BeautifulSoup(self.zip.read(item["href"]), "lxml-xml")
-                nav = soup.find("nav", attrs={"epub:type": "toc"}) or soup.find("nav")
-                if nav and nav.find("ol"):
-                    base = posixpath.dirname(item["href"])
-                    return self._parse_nav_ol(nav.find("ol"), base)
-        for item in self.manifest.values():
-            if item["type"] == "application/x-dtbncx+xml":
-                ncx = ET.fromstring(self.zip.read(item["href"]))
-                base = posixpath.dirname(item["href"])
-                nav_map = ncx.find("ncx:navMap", NS)
-                if nav_map is not None:
-                    return self._parse_ncx_points(list(nav_map.findall("ncx:navPoint", NS)), base)
-        raise ValueError("EPUB has no table of contents")
-
-    def _parse_nav_ol(self, ol, base: str) -> list[TocNode]:
-        out: list[TocNode] = []
-        for li in ol.find_all("li", recursive=False):
-            a = li.find("a", recursive=False) or li.find(["span", "a"], recursive=False)
-            title, href, frag = "", "", ""
-            if a is not None:
-                title = a.get_text(" ", strip=True)
-                if a.name == "a" and a.get("href"):
-                    href, frag = self._href_and_frag(base, a["href"])
-            child_ol = li.find("ol", recursive=False)
-            children = self._parse_nav_ol(child_ol, base) if child_ol is not None else []
-            if href or children:
-                out.append(TocNode(title=title, href=href, fragment=frag, children=children))
-        return out
-
-    def _parse_ncx_points(self, points: list[ET.Element], base: str) -> list[TocNode]:
-        out: list[TocNode] = []
-        for p in points:
-            label = p.find("ncx:navLabel/ncx:text", NS)
-            content = p.find("ncx:content", NS)
-            title = " ".join("".join(label.itertext()).split()) if label is not None else ""
-            href, frag = "", ""
-            if content is not None and content.get("src"):
-                href, frag = self._href_and_frag(base, content.get("src"))
-            child_pts = p.findall("ncx:navPoint", NS)
-            children = self._parse_ncx_points(child_pts, base) if child_pts else []
-            if href or children:
-                out.append(TocNode(title=title, href=href, fragment=frag, children=children))
-        return out
-
-    @staticmethod
-    def _href_and_frag(base: str, raw_href: str) -> tuple[str, str]:
-        path_part, _, frag_part = raw_href.partition("#")
-        href = posixpath.normpath(posixpath.join(base, urllib.parse.unquote(path_part))) if path_part else ""
-        return href, urllib.parse.unquote(frag_part)
+        return parse_epub_toc_tree(self.zip, self.manifest)
 
     def cover(self) -> tuple[bytes, str] | None:
         cover_id = None
-        meta = self.opf.find(".//opf:metadata/opf:meta[@name='cover']", NS)
+        meta = self.opf.find(".//opf:metadata/opf:meta[@name='cover']", namespaces=NS)
         if meta is not None:
             cover_id = meta.get("content")
         names = set(self.zip.namelist())
@@ -317,7 +229,7 @@ def format_heading_piece(text: str, is_first: bool = False) -> str:
     if is_first and chapter_number(clean) is not None and len(clean.split()) == 1:
         n = chapter_number(clean)
         clean = f"Chapter {NUMBER_WORDS[n].title() if n < len(NUMBER_WORDS) else n}"
-    return clean if clean and clean[-1] in ".!?…:;" else clean + "."
+    return ensure_stop(clean)
 
 
 def clean_author(raw: str, is_gutenberg: bool = False) -> str:
@@ -379,8 +291,7 @@ def chapter_markdown(blocks: list[BlockResult], source_files: list[str]) -> str:
         byline = BYLINE.fullmatch(blocks[i].segments[0].spoken_text)
         if byline:
             seg = blocks[i].segments[0]
-            txt = byline.group(1)[0].upper() + byline.group(1)[1:]
-            txt = txt if txt[-1] in ".!?…:;" else txt + "."
+            txt = ensure_stop(byline.group(1)[0].upper() + byline.group(1)[1:])
             lead_lines.append(f"# [{seg.id}] {txt}")
             i += 1
     if lead_lines:
@@ -415,18 +326,6 @@ def chapter_markdown(blocks: list[BlockResult], source_files: list[str]) -> str:
     while chunks and chunks[-1] == "---":
         chunks.pop()
     return "\n\n".join(chunks) + "\n"
-
-
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-
-def _strip_control_chars(s: str) -> str:
-    return _CONTROL_CHARS_RE.sub("", s)
-
-
-def toml_str(s: str) -> str:
-    # JSON allows raw 0x7F (DEL), whereas TOML 1.0 forbids unescaped 0x7F in basic strings.
-    return json.dumps(s, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 @dataclass
@@ -604,7 +503,6 @@ def _plan_chapters(
 
     filtered.sort(key=lambda m: (m.gpos, m.order))
 
-    # Deduplicate markers pointing to the exact same block
     deduped: list[_TocMarker] = []
     for m in filtered:
         if deduped and deduped[-1].gpos == m.gpos:
@@ -633,19 +531,7 @@ def _plan_chapters(
                     nxt.spine_idx = cur.spine_idx
                     i += 1
                     continue
-                deduped[i + 1] = _TocMarker(
-                    raw_title=cur.raw_title,
-                    title=cur.title,
-                    spine_idx=cur.spine_idx,
-                    gpos=cur.gpos,
-                    fragment=cur.fragment,
-                    parent_id=cur.parent_id,
-                    parent_title=cur.parent_title,
-                    from_parent_expand=cur.from_parent_expand,
-                    is_parent_intro=cur.is_parent_intro,
-                    node_id=cur.node_id,
-                    order=cur.order,
-                )
+                deduped[i + 1] = cur
                 i += 1
                 continue
         merged.append(cur)
@@ -727,6 +613,8 @@ def extract_with_info(
     slug: str | None = None,
     force: bool = False,
     copy_epub: bool = True,
+    *,
+    books_dir: Path | None = None,
 ) -> ExtractInfo:
     src_path = Path(epub_path)
     if needs_conversion(src_path):
@@ -744,6 +632,7 @@ def extract_with_info(
                     source_name=src_path.name,
                     source_format=conv.source_format,
                     conversion_warnings=conv.warnings,
+                    books_dir=books_dir,
                 )
             return ExtractInfo(
                 book_dir=book_dir,
@@ -751,12 +640,19 @@ def extract_with_info(
                 warnings=list(conv.warnings),
             )
     with Epub(src_path) as epub:
-        book_dir = _extract_open(epub, src_path, slug=slug, force=force, copy_epub=copy_epub)
+        book_dir = _extract_open(epub, src_path, slug=slug, force=force, copy_epub=copy_epub, books_dir=books_dir)
     return ExtractInfo(book_dir=book_dir, source_format="epub", warnings=[])
 
 
-def extract(epub_path: Path, slug: str | None = None, force: bool = False, copy_epub: bool = True) -> Path:
-    return extract_with_info(epub_path, slug=slug, force=force, copy_epub=copy_epub).book_dir
+def extract(
+    epub_path: Path,
+    slug: str | None = None,
+    force: bool = False,
+    copy_epub: bool = True,
+    *,
+    books_dir: Path | None = None,
+) -> Path:
+    return extract_with_info(epub_path, slug=slug, force=force, copy_epub=copy_epub, books_dir=books_dir).book_dir
 
 
 def _extract_open(
@@ -768,15 +664,14 @@ def _extract_open(
     source_name: str | None = None,
     source_format: str = "epub",
     conversion_warnings: list[str] | None = None,
+    books_dir: Path | None = None,
 ) -> Path:
     fallback_stem = Path(source_name).stem if source_name else epub_path.stem
     title = epub.dc("title") or fallback_stem
     slug = validate_slug(slug or book_slug(title))
-    book_dir = BOOKS / slug
+    book_dir = (books_dir if books_dir is not None else BOOKS) / slug
     book_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Single-pass DOM segmentation of every spine file -> xhtml/ + segments.json
-    # (original.epub is committed atomically at the end so an interrupted extract never leaves a corrupt archive)
     xhtml_dir = book_dir / "xhtml"
     shutil.rmtree(xhtml_dir, ignore_errors=True)
     xhtml_dir.mkdir(parents=True)
@@ -825,27 +720,18 @@ def _extract_open(
         "spine": spine_meta,
         "segments": all_segments,
     }
-    (book_dir / "segments.json").write_text(
-        json.dumps(segments_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    atomic_write_json(book_dir / "segments.json", segments_doc)
 
-    # 3. Partition segmented blocks by TOC (with #fragment splitting for oversized multi-chapter spine files)
     shutil.rmtree(book_dir / "source", ignore_errors=True)
     (book_dir / "source").mkdir(parents=True)
 
     planned = _plan_chapters(epub.toc_tree(), epub.spine, spine_blocks)
     num_width = max(2, len(str(len(planned))))
-    used_fnames: set[str] = set()
+    used_stems: set[str] = set()
     chapters: list[tuple[str, str]] = []
     for idx_ch, (name, blocks, src_files) in enumerate(planned, 1):
-        base_slug = slugify(name.replace("Chapter ", "ch ")) or "chapter"
-        fname = f"{idx_ch:0{num_width}d}-{base_slug}.md"
-        if fname in used_fnames:
-            suffix = 2
-            while f"{idx_ch:0{num_width}d}-{base_slug}-{suffix}.md" in used_fnames:
-                suffix += 1
-            fname = f"{idx_ch:0{num_width}d}-{base_slug}-{suffix}.md"
-        used_fnames.add(fname)
+        stem = chapter_slug_stem(idx_ch, name, used_stems, width=num_width, fallback="chapter")
+        fname = f"{stem}.md"
         (book_dir / "source" / fname).write_text(
             chapter_markdown(blocks, src_files), encoding="utf-8"
         )
@@ -863,7 +749,7 @@ def _extract_open(
     toml_path = book_dir / "book.toml"
     if force or not toml_path.exists():
         is_pg = epub.is_gutenberg()
-        desc = _strip_control_chars(BeautifulSoup(epub.dc("description"), "lxml").get_text(" ", strip=True))
+        desc = strip_html_text(epub.dc("description"))
         year_int = 0
         # Project Gutenberg sets dc:date to its digitization/release date (e.g. 1998 for Anna Karenina),
         # not the original publication year, so leave year unset unless sourced elsewhere.
@@ -879,61 +765,39 @@ def _extract_open(
                     if m:
                         year_int = int(m.group(1))
                         break
-        author_clean = _strip_control_chars(clean_author(epub.dc("creator"), is_gutenberg=is_pg))
-        genre_clean = _strip_control_chars(clean_genre(epub.dc("subject"), is_gutenberg=is_pg))
-        title_clean = _strip_control_chars(title)
+        author_clean = clean_author(epub.dc("creator"), is_gutenberg=is_pg)
+        genre_clean = clean_genre(epub.dc("subject"), is_gutenberg=is_pg)
         series_name, series_idx = epub.series()
-        series_clean = _strip_control_chars(series_name)
-        safe_comment_name = re.sub(r"[\x00-\x1f\x7f]+", " ", source_name or epub_path.name)
-        ids_toml = "[" + ", ".join(toml_str(_strip_control_chars(x)) for x in identifiers) + "]"
-        lines = [
-            f"# Generated by `varrovox extract` from {safe_comment_name}. Edit freely.",
-            f"title = {toml_str(title_clean)}",
-            'subtitle = ""',
-            f"author = {toml_str(author_clean)}",
-        ]
-        if series_clean:
-            lines.append(f"series = {toml_str(series_clean)}")
-            if series_idx > 0:
-                lines.append(f"series_index = {int(series_idx) if series_idx.is_integer() else series_idx}")
-        if not copy_epub:
-            lines.append(f"source_epub = {toml_str(str(epub_path.resolve()))}")
-        if source_format and source_format != "epub":
-            lines.append(f"source_format = {toml_str(_strip_control_chars(source_format))}")
-        if conversion_warnings:
-            warns_toml = "[" + ", ".join(toml_str(_strip_control_chars(w)) for w in conversion_warnings) + "]"
-            lines.append(f"conversion_warnings = {warns_toml}")
-        lines += [
-            f"year = {year_int}",
-            f"genre = {toml_str(genre_clean)}",
-            f"language = {toml_str(_strip_control_chars(epub.dc('language') or 'en'))}",
-            f"isbn = {toml_str(_strip_control_chars(isbn))}",
-            f"identifiers = {ids_toml}",
-            f"description = {toml_str(desc)}",
-            f"cover = {toml_str('cover' + cover[1]) if cover else '\"\"'}",
-            "",
-            'voice = "bm_lewis"   # Kokoro voice (bm_* / bf_* British, am_* / af_* American)',
-            'lang = "b"           # G2P dialect: "a" American, "b" British (match the voice)',
-            "speed = 1.0",
-            "lexicons = []        # shared files in lexicons/<name>.toml; this book's lexicon.toml is applied last",
-            "",
-            "[pauses]             # seconds",
-            "heading = 1.0",
-            "subheading = 0.8",
-            "paragraph = 0.5",
-            "section = 1.4",
-            "chapter_start = 0.5",
-            "chapter_end = 2.0",
-        ]
-        for name, fname in chapters:
-            lines += ["", "[[chapters]]", f"title = {toml_str(name)}", f"file = {toml_str(fname)}"]
-        toml_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        write_book_toml(
+            toml_path,
+            header_comment=f"Generated by `varrovox extract` from {source_name or epub_path.name}. Edit freely.",
+            title=title,
+            author=author_clean,
+            series=series_name,
+            series_index=series_idx,
+            source_epub=str(epub_path.resolve()) if not copy_epub else None,
+            source_format=source_format,
+            conversion_warnings=conversion_warnings,
+            year=year_int,
+            genre=genre_clean,
+            language=epub.dc("language") or "en",
+            isbn=isbn,
+            identifiers=identifiers,
+            description=desc,
+            cover=f"cover{cover[1]}" if cover else "",
+            voice=DEFAULT_VOICE,
+            lang=DEFAULT_LANG,
+            speed=DEFAULT_SPEED,
+            include_pauses=True,
+            commented_defaults=True,
+            chapters=chapters,
+        )
     else:
         # Preserve user-edited metadata if book.toml was pre-created before lazy extraction
         # (e.g. tagging an unextracted external EPUB), while populating missing chapters / source_epub / conversion info.
         try:
-            existing_meta = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-        except Exception:
+            existing_meta = read_book_toml(toml_path)
+        except tomllib.TOMLDecodeError:
             existing_meta = {}
         existing_raw = toml_path.read_text(encoding="utf-8").rstrip()
         need_chapters = not existing_meta.get("chapters") and bool(chapters)
@@ -941,17 +805,17 @@ def _extract_open(
         if not copy_epub and not existing_meta.get("source_epub"):
             prepend_lines.append(f"source_epub = {toml_str(str(epub_path.resolve()))}")
         if source_format and source_format != "epub" and not existing_meta.get("source_format"):
-            prepend_lines.append(f"source_format = {toml_str(_strip_control_chars(source_format))}")
+            prepend_lines.append(f"source_format = {toml_str(sanitize_toml_ctrl(source_format))}")
         if conversion_warnings and not existing_meta.get("conversion_warnings"):
-            warns_toml = "[" + ", ".join(toml_str(_strip_control_chars(w)) for w in conversion_warnings) + "]"
+            warns_toml = "[" + ", ".join(toml_str(sanitize_toml_ctrl(w)) for w in conversion_warnings) + "]"
             prepend_lines.append(f"conversion_warnings = {warns_toml}")
         if need_chapters:
             if not existing_meta.get("voice"):
-                prepend_lines.append('voice = "bm_lewis"')
+                prepend_lines.append(f"voice = {toml_str(DEFAULT_VOICE)}")
             if not existing_meta.get("lang"):
-                prepend_lines.append('lang = "b"')
+                prepend_lines.append(f"lang = {toml_str(DEFAULT_LANG)}")
             if not existing_meta.get("speed"):
-                prepend_lines.append("speed = 1.0")
+                prepend_lines.append(f"speed = {DEFAULT_SPEED}")
         if prepend_lines or need_chapters:
             if need_chapters:
                 # Strip bare `chapters = []` line so appending `[[chapters]]` stays valid TOML
@@ -961,20 +825,12 @@ def _extract_open(
             append_lines: list[str] = []
             if need_chapters:
                 if not existing_meta.get("pauses"):
-                    append_lines += [
-                        "",
-                        "[pauses]",
-                        "heading = 1.0",
-                        "subheading = 0.8",
-                        "paragraph = 0.5",
-                        "section = 1.4",
-                        "chapter_start = 0.5",
-                        "chapter_end = 2.0",
-                    ]
+                    append_lines.append("")
+                    append_lines.extend(format_pauses_toml())
                 for name, fname in chapters:
                     append_lines += ["", "[[chapters]]", f"title = {toml_str(name)}", f"file = {toml_str(fname)}"]
             out_toml = existing_raw + ("\n" + "\n".join(append_lines) if append_lines else "") + "\n"
-            toml_path.write_text(out_toml, encoding="utf-8")
+            atomic_write_text(toml_path, out_toml)
 
     # Atomically publish original.epub last so an interrupted/killed extract never leaves a truncated EPUB.
     orig_dst = book_dir / "original.epub"
@@ -985,7 +841,7 @@ def _extract_open(
         try:
             shutil.copy2(epub_path, tmp_path)
             os.replace(tmp_path, orig_dst)
-        except Exception:
+        except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
     return book_dir

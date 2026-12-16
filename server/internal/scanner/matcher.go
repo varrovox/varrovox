@@ -1,22 +1,19 @@
 package scanner
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/google/uuid"
 
 	"github.com/varrovox/varrovox/server/internal/db"
-	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
-// MatchSummary reports the result of a cross-library matching pass.
 type MatchSummary struct {
 	AutoMerged         int `json:"auto_merged"`
 	SuggestionsCreated int `json:"suggestions_created"`
@@ -32,13 +29,7 @@ var (
 	reTrailingNumTag = regexp.MustCompile(`(?i)\s+(\d{1,2}|ii|iii|iv|v|vi|vii|viii|ix|x)\s*$`)
 	reBoxSet         = regexp.MustCompile(`(?i)\b(?:box\s*set|boxset|omnibus|trilogy|tetralogy|anthology|complete\s+series|complete\s+collection|collected\s+works|books?\s+\d+\s*(?:[-–—]|to|through|&)\s*\d+|\d+\s*-?\s*book\s+(?:set|bundle|collection|pack))\b`)
 	reAbridged       = regexp.MustCompile(`(?i)\babridged\b`)
-	reUnabridged     = regexp.MustCompile(`(?i)\bunabridged\b`)
-	reISBNNonAlnum   = regexp.MustCompile(`[^0-9Xx]`)
-	reASIN           = regexp.MustCompile(`(?i)\b(B0[A-Z0-9]{8})\b`)
-	reHonorifics     = regexp.MustCompile(`(?i)\b(?:sir|dr|mr|mrs|ms|prof|professor|rev|reverend|st|saint|jr|sr|phd|md|esq)\b\.?`)
-	reAuthorSplit    = regexp.MustCompile(`(?i)\s*(?:;|/|&|\band\b)\s*`)
 	reSeriesTrimPart = regexp.MustCompile(`(?i)\b(?:book|vol(?:ume)?\.?|part|episode)\s*#?\s*(?:\d+|i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii)\b`)
-	reJunkAuthorTag  = regexp.MustCompile(`(?i)(?:https?://|www\.\S+|\b(?:mp3wrap|mp3splt|audiobooksforfree)\b|^(?:[a-z0-9-]+\.)+(?:com|net|org|io|info|biz)(?:/\S*)?$)`)
 )
 
 var matchStopWords = map[string]bool{
@@ -50,169 +41,14 @@ var matchStopWords = map[string]bool{
 	"unabridged": true, "abridged": true,
 }
 
-var genericAuthors = map[string]bool{
-	"": true, "unknown": true, "unknown author": true, "unknown artist": true,
-	"artist": true, "author": true, "track": true,
-	"librivox": true, "various": true, "various authors": true, "various artists": true,
-	"anonymous": true, "none": true, "audiobook": true, "audiobooks": true,
-}
-
-func foldLatinDiacritic(r rune) string {
-	switch r {
-	case 'à', 'á', 'â', 'ã', 'ä', 'å', 'ā', 'ă', 'ą':
-		return "a"
-	case 'æ':
-		return "ae"
-	case 'ç', 'ć', 'ĉ', 'ċ', 'č':
-		return "c"
-	case 'ď', 'đ':
-		return "d"
-	case 'è', 'é', 'ê', 'ë', 'ē', 'ĕ', 'ė', 'ę', 'ě':
-		return "e"
-	case 'ĝ', 'ğ', 'ġ', 'ģ':
-		return "g"
-	case 'ĥ', 'ħ':
-		return "h"
-	case 'ì', 'í', 'î', 'ï', 'ĩ', 'ī', 'ĭ', 'į', 'ı':
-		return "i"
-	case 'ĵ':
-		return "j"
-	case 'ķ':
-		return "k"
-	case 'ĺ', 'ļ', 'ľ', 'ŀ', 'ł':
-		return "l"
-	case 'ñ', 'ń', 'ņ', 'ň':
-		return "n"
-	case 'ò', 'ó', 'ô', 'õ', 'ö', 'ø', 'ō', 'ŏ', 'ő':
-		return "o"
-	case 'œ':
-		return "oe"
-	case 'ŕ', 'ŗ', 'ř':
-		return "r"
-	case 'ś', 'ŝ', 'ş', 'š':
-		return "s"
-	case 'ß':
-		return "ss"
-	case 'ţ', 'ť', 'ŧ':
-		return "t"
-	case 'ù', 'ú', 'û', 'ü', 'ũ', 'ū', 'ŭ', 'ů', 'ű', 'ų':
-		return "u"
-	case 'ŵ':
-		return "w"
-	case 'ý', 'ÿ', 'ŷ':
-		return "y"
-	case 'ź', 'ż', 'ž':
-		return "z"
-	default:
-		return string(r)
-	}
-}
-
-func asciiFoldLower(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range strings.ToLower(s) {
-		if r < 128 {
-			b.WriteRune(r)
-		} else if unicode.Is(unicode.Mn, r) {
-			// Skip combining diacritical marks
-			continue
-		} else {
-			b.WriteString(foldLatinDiacritic(r))
-		}
-	}
-	return b.String()
-}
-
-func cleanAlphaNumSpaces(s string) string {
-	s = strings.ReplaceAll(s, "&", " and ")
-	s = strings.ReplaceAll(s, "'", "")
-	s = strings.ReplaceAll(s, "\u2019", "")
-	s = strings.ReplaceAll(s, "\u2018", "")
-	var b strings.Builder
-	b.Grow(len(s))
-	prevSpace := true
-	for _, r := range asciiFoldLower(s) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-			prevSpace = false
-		} else if !prevSpace {
-			b.WriteByte(' ')
-			prevSpace = true
-		}
-	}
-	return strings.TrimSpace(b.String())
-}
-
-// NormalizeISBN13 normalizes ISBN-10 or ISBN-13 into canonical 13-digit ISBN-13, or returns "".
-func NormalizeISBN13(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	s = strings.TrimPrefix(strings.ToLower(s), "urn:isbn:")
-	s = strings.TrimPrefix(s, "isbn:")
-	s = strings.TrimPrefix(s, "isbn")
-	digits := strings.ToUpper(reISBNNonAlnum.ReplaceAllString(s, ""))
-	if len(digits) == 13 && (strings.HasPrefix(digits, "978") || strings.HasPrefix(digits, "979")) {
-		for i := 0; i < 13; i++ {
-			if digits[i] < '0' || digits[i] > '9' {
-				return ""
-			}
-		}
-		return digits
-	}
-	if len(digits) == 10 {
-		for i := 0; i < 9; i++ {
-			if digits[i] < '0' || digits[i] > '9' {
-				return ""
-			}
-		}
-		last := digits[9]
-		if !((last >= '0' && last <= '9') || last == 'X') {
-			return ""
-		}
-		core := "978" + digits[:9]
-		sum := 0
-		for i := 0; i < 12; i++ {
-			d := int(core[i] - '0')
-			if i%2 == 1 {
-				sum += 3 * d
-			} else {
-				sum += d
-			}
-		}
-		check := (10 - (sum % 10)) % 10
-		return fmt.Sprintf("%s%d", core, check)
-	}
-	return ""
-}
-
-// ExtractASIN extracts an Amazon ASIN (B0xxxxxxxx) if present.
-func ExtractASIN(raw string) string {
-	m := reASIN.FindStringSubmatch(strings.TrimSpace(raw))
-	if len(m) >= 2 {
-		return strings.ToUpper(m[1])
-	}
-	return ""
-}
-
-// IsBoxSetOrOmnibus returns true when a title clearly represents a multi-book box set or omnibus.
 func IsBoxSetOrOmnibus(title string) bool {
 	return reBoxSet.MatchString(title)
 }
 
-// IsAbridgedTitle returns true when a title explicitly marks an abridged edition.
 func IsAbridgedTitle(title string) bool {
-	if !reAbridged.MatchString(title) {
-		return false
-	}
-	// Strip "unabridged" first so "Unabridged" doesn't match "\babridged\b" (already word-bounded, extra safe).
-	cleaned := reUnabridged.ReplaceAllString(title, "")
-	return reAbridged.MatchString(cleaned)
+	return reAbridged.MatchString(title)
 }
 
-// IsDramatizedTitle returns true when a title indicates a dramatized / full-cast / GraphicAudio adaptation.
 func IsDramatizedTitle(title string) bool {
 	return reDramatized.MatchString(title)
 }
@@ -224,7 +60,7 @@ func NormalizeTitleForMatch(raw string) string {
 	s = reFormatTag.ReplaceAllString(s, " ")
 	s = reDramatized.ReplaceAllString(s, " ")
 	s = reEditionTag.ReplaceAllString(s, " ")
-	return cleanAlphaNumSpaces(s)
+	return textnorm.CleanAlphaNumSpaces(s)
 }
 
 func stripLeadingArticle(norm string) string {
@@ -314,14 +150,14 @@ func splitMainTitleAndSubtitle(raw string) (string, bool) {
 	s = reEditionTag.ReplaceAllString(s, " ")
 	// Check parenthetical series suffix like "The Way of Kings (Stormlight Archive, Book 1)"
 	if idx := strings.IndexByte(s, '('); idx > 2 {
-		return cleanAlphaNumSpaces(s[:idx]), true
+		return textnorm.CleanAlphaNumSpaces(s[:idx]), true
 	}
 	for _, sep := range []string{":", " - ", " — ", " – "} {
 		if idx := strings.Index(s, sep); idx > 2 {
-			return cleanAlphaNumSpaces(s[:idx]), true
+			return textnorm.CleanAlphaNumSpaces(s[:idx]), true
 		}
 	}
-	return cleanAlphaNumSpaces(s), false
+	return textnorm.CleanAlphaNumSpaces(s), false
 }
 
 func stripSeriesText(normTitle, normSeries string) string {
@@ -355,64 +191,22 @@ func significantTitleTokens(norm string) []string {
 }
 
 type parsedAuthor struct {
-	full       string
-	first      string
-	firstInit  byte
-	last       string
-	collapsed  string // initials merged, e.g. "cs lewis"
-}
-
-func isGenericAuthor(raw string) bool {
-	if reJunkAuthorTag.MatchString(strings.TrimSpace(raw)) {
-		return true
-	}
-	return genericAuthors[cleanAlphaNumSpaces(raw)]
-}
-
-var surnameParticles = map[string]bool{
-	"de": true, "del": true, "della": true, "di": true, "da": true, "du": true,
-	"la": true, "le": true, "van": true, "von": true, "der": true, "den": true,
-	"st": true, "saint": true, "mac": true, "mc": true,
-}
-
-func looksLikeSingleSurname(part string) bool {
-	toks := strings.Fields(cleanAlphaNumSpaces(part))
-	if len(toks) == 1 {
-		return true
-	}
-	if len(toks) == 2 && surnameParticles[toks[0]] {
-		return true
-	}
-	return false
+	full      string
+	first     string
+	firstInit rune
+	last      string
+	collapsed string // initials merged, e.g. "cs lewis"
 }
 
 func parseAuthors(raw string) []parsedAuthor {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	parsed := textnorm.ParseAuthorList(raw)
+	if len(parsed) == 0 {
 		return nil
 	}
-	// Handle "Last, First" ONLY when left looks like a single surname (or particle+surname) and right
-	// isn't just a trailing suffix like "Jr." — avoiding flipping multi-author lists like "Neil Gaiman, Terry Pratchett".
-	if !strings.ContainsAny(raw, ";&/") && !strings.Contains(strings.ToLower(raw), " and ") && strings.Count(raw, ",") == 1 {
-		parts := strings.SplitN(raw, ",", 2)
-		left, right := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-		rightNoHon := strings.TrimSpace(reHonorifics.ReplaceAllString(right, " "))
-		if left != "" && rightNoHon != "" {
-			if looksLikeSingleSurname(left) {
-				raw = right + " " + left
-			} else {
-				// Comma-separated multi-author string ("Neil Gaiman, Terry Pratchett")
-				raw = left + " ; " + right
-			}
-		}
-	}
-	chunks := reAuthorSplit.Split(raw, -1)
-	out := make([]parsedAuthor, 0, len(chunks))
-	for _, ch := range chunks {
-		ch = reHonorifics.ReplaceAllString(ch, " ")
-		// Collapse initials like "C. S. Lewis" -> "C.S. Lewis" -> tokens
-		norm := cleanAlphaNumSpaces(ch)
-		if norm == "" || genericAuthors[norm] {
+	out := make([]parsedAuthor, 0, len(parsed))
+	for _, pa := range parsed {
+		norm := textnorm.CleanAlphaNumSpaces(textnorm.StripHonorifics(pa.Name))
+		if norm == "" || textnorm.GenericAuthors[norm] {
 			continue
 		}
 		fields := strings.Fields(norm)
@@ -421,34 +215,17 @@ func parseAuthors(raw string) []parsedAuthor {
 		}
 		last := fields[len(fields)-1]
 		first := ""
-		var firstInit byte
+		var firstInit rune
 		if len(fields) >= 2 {
 			first = fields[0]
-			firstInit = first[0]
-		}
-		// Build collapsed-initial form: ["c", "s", "lewis"] -> "cs lewis"
-		var initBuf strings.Builder
-		var rest []string
-		for i, f := range fields {
-			if i < len(fields)-1 && len(f) == 1 {
-				initBuf.WriteString(f)
-			} else {
-				if initBuf.Len() > 0 {
-					rest = append(rest, initBuf.String())
-					initBuf.Reset()
-				}
-				rest = append(rest, f)
-			}
-		}
-		if initBuf.Len() > 0 {
-			rest = append(rest, initBuf.String())
+			firstInit = []rune(first)[0]
 		}
 		out = append(out, parsedAuthor{
 			full:      norm,
 			first:     first,
 			firstInit: firstInit,
 			last:      last,
-			collapsed: strings.Join(rest, " "),
+			collapsed: textnorm.NormalizeAuthorKey(pa.Name),
 		})
 	}
 	return out
@@ -471,7 +248,7 @@ func AuthorsMatch(a, b string) (bool, bool) {
 				if x.first != "" && y.first != "" {
 					// Match exact first name, OR initial match ONLY when at least one side is a 1-letter initial
 					// (so "John Smith" and "Jane Smith" do not match!).
-					if x.first == y.first || ((len(x.first) == 1 || len(y.first) == 1) && x.firstInit == y.firstInit) {
+					if x.first == y.first || ((len([]rune(x.first)) == 1 || len([]rune(y.first)) == 1) && x.firstInit == y.firstInit) {
 						return true, true
 					}
 					continue
@@ -515,13 +292,13 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 	}
 
 	// Tier 1: Exact ISBN-13 (with ISBN-10 conversion) or ASIN match.
-	isbnE := NormalizeISBN13(epub.ISBN)
-	isbnA := NormalizeISBN13(audio.ISBN)
+	isbnE := textnorm.NormalizeISBN13(epub.ISBN)
+	isbnA := textnorm.NormalizeISBN13(audio.ISBN)
 	if isbnE != "" && isbnE == isbnA {
 		return applyEditionGuards(1.0, "Exact ISBN match", true)
 	}
-	asinE := ExtractASIN(epub.ISBN)
-	asinA := ExtractASIN(audio.ISBN)
+	asinE := textnorm.ExtractASIN(epub.ISBN)
+	asinA := textnorm.ExtractASIN(audio.ISBN)
 	if asinE != "" && asinE == asinA {
 		return applyEditionGuards(1.0, "Exact ASIN match", true)
 	}
@@ -544,9 +321,8 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 	noArtE := stripLeadingArticle(baseE)
 	noArtA := stripLeadingArticle(baseA)
 
-	// Author check
-	epGenAuth := isGenericAuthor(epub.Author)
-	auGenAuth := isGenericAuthor(audio.Author)
+	epGenAuth := textnorm.IsGenericAuthor(epub.Author)
+	auGenAuth := textnorm.IsGenericAuthor(audio.Author)
 	authMatch, strongAuth := AuthorsMatch(epub.Author, audio.Author)
 
 	if !epGenAuth && !auGenAuth && !authMatch {
@@ -576,8 +352,8 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 	mainARaw, hasSubA := splitMainTitleAndSubtitle(audio.Title)
 	mainE := stripLeadingArticle(mainERaw)
 	mainA := stripLeadingArticle(mainARaw)
-	seriesE := cleanAlphaNumSpaces(epub.Series)
-	seriesA := cleanAlphaNumSpaces(audio.Series)
+	seriesE := textnorm.CleanAlphaNumSpaces(epub.Series)
+	seriesA := textnorm.CleanAlphaNumSpaces(audio.Series)
 	knownSeries := seriesE
 	if knownSeries == "" {
 		knownSeries = seriesA
@@ -805,8 +581,10 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 			log.Printf("[matcher] auto-merge %s + %s failed: %v", c.epub.Slug, c.audio.Slug, err)
 			continue
 		}
-		if s.BooksDir != "" {
-			(&library.Service{BooksDir: s.BooksDir, DB: s.DB}).AttachExternalAudioOnDisk(c.epub.Slug, c.audio.Narrator)
+		if s.BooksDir != "" || s.Lib != nil {
+			if aErr := s.libService().AttachExternalAudioOnDisk(c.epub.Slug, c.audio.Narrator); aErr != nil {
+				log.Printf("[matcher] attach external audio on disk for %s: %v", c.epub.Slug, aErr)
+			}
 		}
 		s.cleanupEmptySidecarDir(c.audio.Slug)
 		mergedEPUB[c.epub.Slug] = true
@@ -864,7 +642,6 @@ func (s *Service) cleanupEmptySidecarDir(slug string) {
 	_ = os.RemoveAll(dir)
 }
 
-// AllocateStandaloneAudioSlug picks a free slug when unlinking an external audiobook from an EPUB book.
 func (s *Service) AllocateStandaloneAudioSlug(epubSlug, title, author string) string {
 	if prev, err := s.DB.GetAcceptedAudioSlugForEPUB(epubSlug); err == nil && prev != "" && prev != epubSlug && s.isSlugFree(prev) {
 		return prev

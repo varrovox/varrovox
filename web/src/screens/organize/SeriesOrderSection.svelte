@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { bookCoverUrl } from '../../lib/api';
+  import { isIMEComposing } from '../../lib/format';
   import {
     autoNumberOrderDraft,
     DEFAULT_ORGANIZE_LIST_LIMIT,
@@ -98,7 +99,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    if (e.key === 'Enter' && !isIMEComposing(e)) {
       e.preventDefault();
       onSave();
     }

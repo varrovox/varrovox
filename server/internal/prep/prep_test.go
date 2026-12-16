@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/library"
+	"github.com/varrovox/varrovox/server/internal/model"
 	"github.com/varrovox/varrovox/server/internal/worker"
 )
 
@@ -24,6 +24,9 @@ type stubPrepWorker struct {
 }
 
 func (w *stubPrepWorker) Extract(context.Context, string, string, bool) (*worker.ExtractResult, error) {
+	return &worker.ExtractResult{}, nil
+}
+func (w *stubPrepWorker) ExtractWithOpts(context.Context, worker.ExtractOpts) (*worker.ExtractResult, error) {
 	return &worker.ExtractResult{}, nil
 }
 func (w *stubPrepWorker) Scan(context.Context, string) (map[string]any, error) {
@@ -38,7 +41,7 @@ func (w *stubPrepWorker) Prep(ctx context.Context, slug string, onProgress worke
 	}
 	return json.RawMessage(w.payload), nil
 }
-func (w *stubPrepWorker) Say(context.Context, string, string, bool, string, string, float64, string, *worker.SayOverride) (*worker.SayResult, error) {
+func (w *stubPrepWorker) Say(context.Context, string, string, bool, string, string, float64, string, *model.LexiconEntry) (*worker.SayResult, error) {
 	return &worker.SayResult{}, nil
 }
 func (w *stubPrepWorker) Proof(context.Context, string, bool, string) (*worker.ProofResult, error) {
@@ -48,6 +51,9 @@ func (w *stubPrepWorker) Render(context.Context, string, []int, worker.ProgressF
 	return map[string]any{}, nil
 }
 func (w *stubPrepWorker) Package(context.Context, string, bool, bool, bool, worker.ProgressFunc) (*worker.PackageResult, error) {
+	return &worker.PackageResult{}, nil
+}
+func (w *stubPrepWorker) PackageWithOpts(context.Context, string, worker.PackageOpts, worker.ProgressFunc) (*worker.PackageResult, error) {
 	return &worker.PackageResult{}, nil
 }
 func (w *stubPrepWorker) ImportAudio(context.Context, worker.ImportAudioOpts, worker.ProgressFunc) (*worker.ExtractResult, error) {
@@ -85,7 +91,7 @@ func TestGenerateAndApplyProposalsWithMockAnthropic(t *testing.T) {
 
 	// 1. Truncated response (stop_reason=max_tokens) returns clear error
 	truncSvc := &Service{
-		Cfg: config.Config{LLMProvider: "anthropic", LLMAPIKey: "test-key"},
+		LLM: LLMConfig{Provider: "anthropic", APIKey: "test-key"},
 		Lib: lib,
 		DB:  database,
 		HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
@@ -102,7 +108,7 @@ func TestGenerateAndApplyProposalsWithMockAnthropic(t *testing.T) {
 
 	// 2. Valid proposal generation + accept + re-apply rejection
 	okSvc := &Service{
-		Cfg: config.Config{LLMProvider: "anthropic", LLMAPIKey: "test-key"},
+		LLM: LLMConfig{Provider: "anthropic", APIKey: "test-key"},
 		Lib: lib,
 		DB:  database,
 		HTTPClient: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
@@ -151,16 +157,16 @@ func TestProviderPrecedenceAndLocalWorkerPrep(t *testing.T) {
 	if got := (&Service{}).Provider(); got != "" {
 		t.Fatalf("expected disabled when no worker and no API key, got %q", got)
 	}
-	if got := (&Service{Cfg: config.Config{LLMProvider: "off", LLMAPIKey: "sk-x"}, Worker: w}).Provider(); got != "" {
+	if got := (&Service{LLM: LLMConfig{Provider: "off", APIKey: "sk-x"}, Worker: w}).Provider(); got != "" {
 		t.Fatalf("expected off to disable prep, got %q", got)
 	}
-	if got := (&Service{Cfg: config.Config{LLMProvider: "local", LLMAPIKey: "sk-x"}, Worker: w}).Provider(); got != "local" {
+	if got := (&Service{LLM: LLMConfig{Provider: "local", APIKey: "sk-x"}, Worker: w}).Provider(); got != "local" {
 		t.Fatalf("expected explicit local to override API key, got %q", got)
 	}
-	if got := (&Service{Cfg: config.Config{LLMAPIKey: "sk-x"}, Worker: w}).Provider(); got != "anthropic" {
+	if got := (&Service{LLM: LLMConfig{APIKey: "sk-x"}, Worker: w}).Provider(); got != "anthropic" {
 		t.Fatalf("expected configured API key to select anthropic over default local, got %q", got)
 	}
-	if !(&Service{Cfg: config.Config{LLMProvider: "OpenAI", LLMBaseURL: "http://localhost:11434/v1"}}).Enabled() {
+	if !(&Service{LLM: LLMConfig{Provider: "OpenAI", BaseURL: "http://localhost:11434/v1"}}).Enabled() {
 		t.Fatalf("expected OpenAI provider with base URL to be enabled case-insensitively")
 	}
 
@@ -183,7 +189,7 @@ func TestProviderPrecedenceAndLocalWorkerPrep(t *testing.T) {
 	lib := &library.Service{BooksDir: booksDir, DB: database}
 	_ = lib.SyncAll()
 
-	svc := &Service{Cfg: config.Config{}, Lib: lib, DB: database, Worker: w}
+	svc := &Service{Lib: lib, DB: database, Worker: w}
 	var gotProgress []string
 	props, err := svc.GenerateProposalsWithProgress(context.Background(), "demo", func(ev map[string]any) {
 		if msg, _ := ev["msg"].(string); msg != "" {

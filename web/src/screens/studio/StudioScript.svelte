@@ -13,11 +13,10 @@
     Button,
     ConfirmDialog,
     Field,
-    IconButton,
     RadioList,
-    Select,
     type RadioOption,
   } from '../../lib/ui';
+  import SearchInput from '../../components/SearchInput.svelte';
 
   interface Props {
     chapters: readonly ChapterStatus[];
@@ -53,7 +52,7 @@
   let editingOriginalText = $state('');
   let busySegId = $state('');
   let listEl = $state<HTMLDivElement | null>(null);
-  let searchWrapEl = $state<HTMLDivElement | null>(null);
+  let searchRef = $state<SearchInput | null>(null);
   let selectedChapter = $state('');
 
   type PendingDiscardAction =
@@ -76,17 +75,11 @@
     selectedChapter = activeChapter;
   });
 
-  async function clearSearch() {
-    query = '';
-    await tick();
-    searchWrapEl?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
-  }
-
   async function resetFilters() {
     filterMode = 'all';
     query = '';
     await tick();
-    searchWrapEl?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+    searchRef?.focus({ preventScroll: true });
   }
 
   $effect(() => {
@@ -221,16 +214,18 @@
     }
   }
 
+  async function focusEditButton(segId: string) {
+    await tick();
+    const row = document.getElementById(`seg-${segId}`);
+    const editBtn = row?.querySelector<HTMLButtonElement>('[data-action="edit"] button');
+    (editBtn ?? row)?.focus({ preventScroll: true });
+  }
+
   async function cancelEdit(segId: string) {
     editingSegId = null;
     editingText = '';
     editingOriginalText = '';
-    await tick();
-    const row = document.getElementById(`seg-${segId}`);
-    const editBtn = Array.from(row?.querySelectorAll<HTMLButtonElement>('button') || []).find(
-      (b) => b.textContent?.trim() === 'Edit'
-    );
-    (editBtn ?? row)?.focus({ preventScroll: true });
+    await focusEditButton(segId);
   }
 
   async function handleSave(segId: string) {
@@ -242,44 +237,18 @@
         editingSegId = null;
         editingText = '';
         editingOriginalText = '';
-        await tick();
-        const row = document.getElementById(`seg-${segId}`);
-        const editBtn = Array.from(row?.querySelectorAll<HTMLButtonElement>('button') || []).find(
-          (b) => b.textContent?.trim() === 'Edit'
-        );
-        (editBtn ?? row)?.focus({ preventScroll: true });
+        await focusEditButton(segId);
       }
     } finally {
       busySegId = '';
     }
   }
 
-  async function handleRestore(segId: string) {
+  async function runSentenceAction(segId: string, action: (id: string) => Promise<boolean>) {
     if (busySegId) return;
     busySegId = segId;
     try {
-      const ok = await onRestoreSentence(segId);
-      if (ok) {
-        if (editingSegId === segId) {
-          editingSegId = null;
-          editingText = '';
-          editingOriginalText = '';
-        }
-        await tick();
-        const row = document.getElementById(`seg-${segId}`);
-        const firstBtn = row?.querySelector<HTMLButtonElement>('button');
-        (firstBtn ?? row)?.focus({ preventScroll: true });
-      }
-    } finally {
-      busySegId = '';
-    }
-  }
-
-  async function handleSkip(segId: string) {
-    if (busySegId) return;
-    busySegId = segId;
-    try {
-      const ok = await onSkipSentence(segId);
+      const ok = await action(segId);
       if (ok) {
         if (editingSegId === segId) {
           editingSegId = null;
@@ -301,7 +270,8 @@
   <p class="ss-copy ss-pad">This book has no chapter scripts yet.</p>
 {:else}
   <div class="ss-controls">
-    <Select
+    <Field
+      as="select"
       label="Chapter"
       options={chapterOptions}
       bind:value={selectedChapter}
@@ -316,22 +286,13 @@
       onchange={(v) => (filterMode = v as ScriptFilterMode)}
     />
 
-    <div class={['ss-search', { 'ss-search-clearable': Boolean(query) }]} bind:this={searchWrapEl}>
-      <Field
-        label="Search sentences"
-        hideLabel
-        type="search"
-        inputmode="search"
-        leadingIcon="search"
-        placeholder="Search sentence or ID"
-        bind:value={query}
-      />
-      {#if query}
-        <span class="ss-clear-btn">
-          <IconButton icon="x" label="Clear search" variant="ghost" onclick={() => void clearSearch()} />
-        </span>
-      {/if}
-    </div>
+    <SearchInput
+      bind:this={searchRef}
+      label="Search sentences"
+      placeholder="Search sentence or ID"
+      clearLabel="Clear search"
+      bind:value={query}
+    />
   </div>
 
   {#if loading && !scriptView}
@@ -431,15 +392,17 @@
 
               {#if s.seg_id}
                 {#if !s.skipped}
-                  <Button variant="ghost" disabled={rowBusy} onclick={() => void startEdit(s)}>
-                    Edit
-                  </Button>
+                  <span class="ss-edit-slot" data-action="edit">
+                    <Button variant="ghost" disabled={rowBusy} onclick={() => void startEdit(s)}>
+                      Edit
+                    </Button>
+                  </span>
                 {/if}
                 {#if s.modified && !s.skipped}
                   <Button
                     variant="ghost"
                     busy={rowBusy}
-                    onclick={() => void handleRestore(s.seg_id)}
+                    onclick={() => void runSentenceAction(s.seg_id, onRestoreSentence)}
                   >
                     Restore the original
                   </Button>
@@ -448,7 +411,7 @@
                   variant="ghost"
                   busy={rowBusy}
                   onclick={() =>
-                    s.skipped ? void handleRestore(s.seg_id) : void handleSkip(s.seg_id)}
+                    void runSentenceAction(s.seg_id, s.skipped ? onRestoreSentence : onSkipSentence)}
                 >
                   {s.skipped ? 'Include again' : 'Skip'}
                 </Button>
@@ -491,27 +454,6 @@
     flex-direction: column;
     gap: var(--space-3);
     padding: var(--space-4) 0 var(--space-2);
-  }
-
-  .ss-search {
-    position: relative;
-  }
-
-  .ss-search-clearable :global(.vv-control) {
-    padding-right: var(--space-10);
-  }
-
-  .ss-search :global(.vv-control::-webkit-search-cancel-button),
-  .ss-search :global(.vv-control::-webkit-search-decoration) {
-    -webkit-appearance: none;
-    appearance: none;
-  }
-
-  .ss-clear-btn {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: inline-flex;
   }
 
   .ss-list {
@@ -614,6 +556,10 @@
     align-items: center;
     gap: var(--space-1) var(--space-2);
     margin-left: calc(var(--space-3) * -1);
+  }
+
+  .ss-edit-slot {
+    display: contents;
   }
 
   .ss-playing {

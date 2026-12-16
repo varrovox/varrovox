@@ -13,6 +13,7 @@
     ProgressBar,
     Skeleton,
     focusAfterRowRemoval,
+    focusIsLost,
   } from '../lib/ui';
   import NarratorMoveDialog from './NarratorMoveDialog.svelte';
   import {
@@ -63,7 +64,10 @@
   let swapDialogOpen = $state(false);
   let swapFocusIdx = 0;
 
+  let dialogRef = $state<Dialog | null>(null);
   let sheetScopeEl = $state<HTMLDivElement | null>(null);
+  let enrichHeadingEl = $state<HTMLHeadingElement | null>(null);
+  let suggHeadingEl = $state<HTMLHeadingElement | null>(null);
   let reloadSeq = 0;
   let statsSeq = 0;
   let suggestionsSeq = 0;
@@ -168,8 +172,7 @@
 
       if (retryingFromError) {
         await tick();
-        const heading = sheetScopeEl?.querySelector<HTMLElement>('dialog[open] .vv-dialog-title');
-        heading?.focus({ preventScroll: true });
+        dialogRef?.focusTitle();
       }
     } finally {
       if (seq === reloadSeq) loading = false;
@@ -187,7 +190,7 @@
       hasLoadedStats = true;
       statsError = '';
       await tick();
-      sheetScopeEl?.querySelector<HTMLElement>('#org-enrich-heading')?.focus({ preventScroll: true });
+      enrichHeadingEl?.focus({ preventScroll: true });
     } catch {
       if (sSeq === statsSeq && !hasLoadedStats) {
         statsError = 'Could not load counts';
@@ -216,7 +219,7 @@
       hasLoadedSuggestions = true;
       suggestionsError = '';
       await tick();
-      sheetScopeEl?.querySelector<HTMLElement>('#org-sugg-heading')?.focus({ preventScroll: true });
+      suggHeadingEl?.focus({ preventScroll: true });
     } catch {
       if (cSeq === suggestionsSeq && !hasLoadedSuggestions) {
         suggestionsError = 'Could not load suggestions';
@@ -239,11 +242,8 @@
     } else if (wasEnrichRunning && !running && open) {
       pendingStopFocus = false;
       void tick().then(() => {
-        const ae = document.activeElement;
-        if (!ae || ae === document.body || ae === document.documentElement) {
-          sheetScopeEl
-            ?.querySelector<HTMLElement>('#org-enrich-heading')
-            ?.focus({ preventScroll: true });
+        if (focusIsLost()) {
+          enrichHeadingEl?.focus({ preventScroll: true });
         }
       });
       void reload(true);
@@ -418,21 +418,23 @@
     dismissedCleanupIds = new Set();
     writeIgnoredCleanupIds(dismissedCleanupIds);
     void tick().then(() => {
-      sheetScopeEl?.querySelector<HTMLElement>('#org-sugg-heading')?.focus({ preventScroll: true });
+      suggHeadingEl?.focus({ preventScroll: true });
     });
   }
 </script>
 
 <div class="org-sheet-scope" bind:this={sheetScopeEl}>
   <Dialog
+    bind:this={dialogRef}
     bind:open
     title="Organize and metadata"
     subtitle="Covers, missing details and tidy-up"
     placement="end"
+    width="wide"
   >
     {#if loading && !hasLoadedOnce && !loadError}
       <div class="org-loading" role="status" aria-busy="true">
-        <span class="org-sr-only">Loading organize and metadata details</span>
+        <span class="sr-only">Loading organize and metadata details</span>
         <div class="org-sk-row">
           <Skeleton width="title" />
           <Skeleton width="full" size="sm" />
@@ -452,7 +454,12 @@
       </div>
     {:else}
       <section class="org-section" aria-labelledby="org-enrich-heading">
-        <h3 id="org-enrich-heading" class="org-section-title" tabindex="-1">
+        <h3
+          id="org-enrich-heading"
+          class="org-section-title"
+          tabindex="-1"
+          bind:this={enrichHeadingEl}
+        >
           Missing covers and details
         </h3>
         {#if statsError && !hasLoadedStats}
@@ -543,7 +550,9 @@
 
       <section class="org-section org-section-divided" aria-labelledby="org-sugg-heading">
         <div class="org-section-head">
-          <h3 id="org-sugg-heading" class="org-section-title" tabindex="-1">Suggestions</h3>
+          <h3 id="org-sugg-heading" class="org-section-title" tabindex="-1" bind:this={suggHeadingEl}>
+            Suggestions
+          </h3>
           {#if hasLoadedSuggestions}
             <span class="org-section-count">{visibleCleanup.length}</span>
           {/if}
@@ -665,23 +674,10 @@
 <style>
   .org-sheet-scope {
     display: contents;
-    --dialog-side-w: var(--dialog-side-w-wide);
   }
 
   .org-focus-slot {
     display: contents;
-  }
-
-  .org-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   .org-loading {

@@ -1,7 +1,6 @@
 <script module lang="ts">
   import type { IconName } from '../lib/ui';
-  import { navPathname } from '../lib/navMemory';
-  import type { AppRoute, ShelfTab } from '../lib/readerSync';
+  import { handleNavLink, navPathname, type AppRoute, type ShelfTab } from '../lib/router';
 
   export interface NavSection {
     id: ShelfTab;
@@ -120,12 +119,6 @@
     }
     return parts.join(', ');
   });
-
-  function handleNavClick(e: MouseEvent, path: string) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    e.preventDefault();
-    onNavigate(path);
-  }
 </script>
 
 <header class="qs-topbar">
@@ -153,7 +146,7 @@
             href={section.href}
             class="qs-nav-link"
             aria-current={activeSection === section.id ? 'page' : undefined}
-            onclick={(e) => handleNavClick(e, section.path)}
+            onclick={(e) => handleNavLink(e, () => onNavigate(section.path))}
           >
             {section.label}
           </a>
@@ -197,7 +190,7 @@
           <span>{manageLabel}</span>
         </button>
         {#if attentionDescription}
-          <span id={attentionDescId} class="qs-sr-only">{attentionDescription}</span>
+          <span id={attentionDescId} class="sr-only">{attentionDescription}</span>
         {/if}
       {/if}
     </div>
@@ -404,18 +397,6 @@
 
   .qs-attention-neutral {
     background: var(--color-ink);
-  }
-
-  .qs-sr-only {
-    position: absolute;
-    width: var(--border-hairline);
-    height: var(--border-hairline);
-    padding: 0;
-    margin: calc(var(--border-hairline) * -1);
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
 
   @media (min-width: 640px) {

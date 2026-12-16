@@ -5,28 +5,14 @@ import type {
   MetadataCandidate,
   ServerMeta,
 } from './api';
+import {
+  fmtSeq,
+  isImportedBook,
+  normalizeTags,
+  parseSequenceDraft,
+  sameStringList,
+} from './format.ts';
 import { parseGenres } from './genre.ts';
-
-function isImported(b?: { audio_source?: string } | null): boolean {
-  return b?.audio_source === 'imported';
-}
-
-function normalizeTags(tags?: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of tags || []) {
-    const t = raw.trim().toLowerCase();
-    if (!t || seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
-  }
-  return out;
-}
-
-function fmtSeqValue(n?: number): string {
-  if (!n || n <= 0) return '';
-  return String(Number(n.toFixed(2)));
-}
 
 export interface BookDetailsDraft {
   title: string;
@@ -143,26 +129,11 @@ function parseYearDraft(raw: string): number | null {
   return /^\d{1,4}$/.test(s) ? Number(s) : null;
 }
 
-/**
- * What the Book number field holds, read strictly: empty is 0, "2", "2.5" or "2,5" is a number,
- * anything else null. "2." reads as 2 so the field does not complain halfway through "2.5".
- */
-function parseSeriesIndexDraft(raw: string): number | null {
-  const s = (raw || '').trim();
-  if (!s) return 0;
-  return /^\d{1,4}([.,]\d{0,2})?$/.test(s) ? Number(s.replace(',', '.')) : null;
-}
-
 export interface BookDetailsDraftErrors {
   year?: string;
   series_index?: string;
 }
 
-/**
- * Messages for fields that cannot be saved as typed. A draft with errors is not saved.
- * With `saved`, a field that still shows the saved value is never flagged: an odd number that
- * came from the library (a five-digit year, say) must not block saving the other fields.
- */
 export function validateBookDetailsDraft(
   draft: BookDetailsDraft,
   saved?: BookConfig
@@ -177,22 +148,11 @@ export function validateBookDetailsDraft(
   if (
     (draft.series || '').trim() &&
     !untouched('series_index') &&
-    parseSeriesIndexDraft(draft.series_index) === null
+    parseSequenceDraft(draft.series_index) === null
   ) {
     errors.series_index = 'Enter a number, like 2 or 2.5';
   }
   return errors;
-}
-
-/** Order-independent list equality matching BookDetail.svelte's `sameList`. */
-function sameList(a?: readonly string[], b?: readonly string[]): boolean {
-  const la = [...(a || [])].sort();
-  const lb = [...(b || [])].sort();
-  if (la.length !== lb.length) return false;
-  for (let i = 0; i < la.length; i++) {
-    if (la[i] !== lb[i]) return false;
-  }
-  return true;
 }
 
 export function draftFromBookConfig(cfg: BookConfig): BookDetailsDraft {
@@ -204,7 +164,7 @@ export function draftFromBookConfig(cfg: BookConfig): BookDetailsDraft {
     author: cfg.author || '',
     narrator: cfg.narrator || '',
     series: cfg.series || '',
-    series_index: idx > 0 ? fmtSeqValue(idx) : '',
+    series_index: idx > 0 ? fmtSeq(idx) : '',
     year: year > 0 ? String(year) : '',
     genre: cfg.genre || '',
     isbn: cfg.isbn || '',
@@ -241,7 +201,7 @@ export function rebaseBookDetailsDraft(
     year: carry('year'),
     genre: carry('genre'),
     isbn: carry('isbn'),
-    tags: sameList(normalizeTags(draft.tags || []), was.tags) ? now.tags : [...draft.tags],
+    tags: sameStringList(normalizeTags(draft.tags || []), was.tags) ? now.tags : [...draft.tags],
   };
 }
 
@@ -282,7 +242,7 @@ export function buildBookSettingsPatch(
   // untouched (a saved 1.555 must not look edited). A number that cannot be read is left alone.
   const idxText = (draft.series_index || '').trim();
   const idxParsed =
-    idxText === (savedIdx > 0 ? fmtSeqValue(savedIdx) : '') ? savedIdx : parseSeriesIndexDraft(idxText);
+    idxText === (savedIdx > 0 ? fmtSeq(savedIdx) : '') ? savedIdx : parseSequenceDraft(idxText);
   const nextIdx = nextSeries ? (idxParsed ?? savedIdx) : 0;
 
   if (savedSeries && !nextSeries) {
@@ -318,7 +278,7 @@ export function buildBookSettingsPatch(
 
   const savedTags = normalizeTags(saved.tags || []);
   const nextTags = normalizeTags(draft.tags || []);
-  if (!sameList(nextTags, savedTags)) {
+  if (!sameStringList(nextTags, savedTags)) {
     patch.tags = nextTags;
   }
 
@@ -336,16 +296,13 @@ export function isBookSettingsDirty(saved: BookConfig, draft: BookDetailsDraft):
   );
 }
 
-/**
- * Compute admin Files / Exports section state matching legacy BookDetail.svelte:2626-2729.
- */
 export function computeManageFilesState(
   detail: BookDetail,
   meta: Pick<ServerMeta, 'export_readaloud_enabled' | 'export_m4b_enabled'> | null
 ): ManageFilesState {
   const slug = detail.summary.slug;
   const enc = encodeURIComponent(slug);
-  const imported = isImported(detail.summary) || isImported(detail.config);
+  const imported = isImportedBook(detail.summary) || isImportedBook(detail.config);
   const hasEPUB = detail.summary.has_epub !== false && !detail.summary.is_legacy;
   const isExternal = detail.summary.origin === 'external';
   const needsExtract = Boolean(detail.summary.has_epub && detail.summary.epub_extracted === false);
@@ -417,10 +374,6 @@ export function computeManageFilesState(
   };
 }
 
-/**
- * Find active (queued or running) `package` jobs for a given book slug,
- * mapped to Read-along EPUB and Audiobook (M4B) rows via params_json.
- */
 export function findActivePackageJobs(
   jobs: readonly JobRow[],
   slug: string
@@ -443,9 +396,6 @@ export function findActivePackageJobs(
   return { readaloud, m4b };
 }
 
-/**
- * Default checked fields for a metadata candidate (matches MatchMetadataModal.svelte:135-175).
- */
 export function defaultMatchFieldChecks(
   detail: BookDetail,
   cand: MetadataCandidate,
@@ -560,7 +510,7 @@ export function formatCandidateMeta(cand: MetadataCandidate): string {
 export function formatCandidateSeries(cand: Pick<MetadataCandidate, 'series' | 'series_index'>): string {
   const name = (cand.series || '').trim();
   if (!name) return '';
-  const seq = fmtSeqValue(cand.series_index);
+  const seq = fmtSeq(cand.series_index);
   return seq ? `${name}, book ${seq}` : name;
 }
 

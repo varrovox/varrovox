@@ -18,6 +18,7 @@ import (
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/discover"
+	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/jobs"
 	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/prep"
@@ -65,11 +66,11 @@ func setupDiscoverMultiUserServer(t *testing.T) (*api.Server, func()) {
 	lib := &library.Service{BooksDir: booksDir, LexiconsDir: lexDir, DB: database}
 	_ = lib.SyncAll()
 
-	hub := jobs.NewHub()
+	hub := events.NewHub()
 	fw := &fakeWorker{}
-	prepSvc := &prep.Service{Cfg: cfg, Lib: lib, DB: database}
+	prepSvc := &prep.Service{Lib: lib, DB: database}
 	jm := jobs.NewManager(database, lib, fw, prepSvc, hub)
-	srv := api.New(cfg, database, lib, fw, jm, prepSvc, hub)
+	srv := api.New(cfg, database, lib, fw, nil, jm, prepSvc, hub)
 
 	// Seed local Gutenberg catalog with 1 book (#84 Frankenstein)
 	if err := srv.Discover.Catalog.ReplaceCatalog(t.Context(), []db.GutenbergEntry{
@@ -137,8 +138,9 @@ func setupDiscoverMultiUserServer(t *testing.T) (*api.Server, func()) {
 	}
 
 	return srv, func() {
-		srv.Discover.Close()
+		srv.Close()
 		jm.Close()
+		hub.Close()
 		database.Close()
 	}
 }
@@ -306,19 +308,11 @@ func TestDiscoverPermissionsRequestsAndAutoFulfill(t *testing.T) {
 		t.Fatalf("admin discover import: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Wait briefly for fakeWorker extract job to complete and fulfill the request
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	// Wait for fakeWorker extract job to complete and fulfill the request
+	pollUntil(t, 3*time.Second, "request "+reqDTO.ID+" auto-fulfill", func() bool {
 		r, _ := srv.DB.GetBookRequest(reqDTO.ID)
-		if r != nil && r.Status == "fulfilled" && r.BookSlug == "demo" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	updated, err := srv.DB.GetBookRequest(reqDTO.ID)
-	if err != nil || updated == nil || updated.Status != "fulfilled" || updated.BookSlug != "demo" {
-		t.Fatalf("expected request auto-fulfilled with slug 'demo', got %+v (err=%v)", updated, err)
-	}
+		return r != nil && r.Status == "fulfilled" && r.BookSlug == "demo"
+	})
 
 	// 4. Upload EPUB with explicit request_id also auto-fulfills a modern book request
 	rec = httptest.NewRecorder()
@@ -354,18 +348,10 @@ func TestDiscoverPermissionsRequestsAndAutoFulfill(t *testing.T) {
 		t.Fatalf("upload EPUB with request_id: %d %s", rec.Code, rec.Body.String())
 	}
 
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	pollUntil(t, 3*time.Second, "request "+req2.ID+" auto-fulfill", func() bool {
 		r, _ := srv.DB.GetBookRequest(req2.ID)
-		if r != nil && r.Status == "fulfilled" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	updated2, _ := srv.DB.GetBookRequest(req2.ID)
-	if updated2 == nil || updated2.Status != "fulfilled" {
-		t.Fatalf("expected upload with request_id to auto-fulfill, got %+v", updated2)
-	}
+		return r != nil && r.Status == "fulfilled"
+	})
 
 	// 5. Restricted kid request does NOT auto-fulfill for an untagged book until admin tags it "kids"
 	rec = httptest.NewRecorder()
@@ -479,14 +465,10 @@ func TestDiscoverImportBlocksDuplicateActiveImport(t *testing.T) {
 	}
 
 	// Wait for the first extract job to finish before testing queued/running DB guard
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	pollUntil(t, 3*time.Second, "first gutenberg extract job to finish", func() bool {
 		j, _ := srv.DB.FindActiveGutenbergExtractJob(84)
-		if j == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return j == nil
+	})
 
 	// 2. An active running extract job in SQLite blocks duplicate import with 409 Conflict
 	activeJob := db.JobRow{
@@ -515,4 +497,7 @@ func TestDiscoverImportBlocksDuplicateActiveImport(t *testing.T) {
 	if retryRec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 after failed job, got %d: %s", retryRec.Code, retryRec.Body.String())
 	}
+	var retryJob db.JobRow
+	_ = json.Unmarshal(retryRec.Body.Bytes(), &retryJob)
+	waitForJobStatus(t, srv.DB, retryJob.ID, "done")
 }

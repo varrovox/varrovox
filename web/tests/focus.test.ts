@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { pickFocusIndexAfterRemoval } from '../src/lib/ui/focus.ts';
+import { pickFocusIndexAfterRemoval } from '../src/lib/focus.ts';
 
 test('pickFocusIndexAfterRemoval preserves row indexing across earlier disabled controls', () => {
   // Row 0 is disabled (e.g. active download), row 1 was removed, rows 1 and 2 remain enabled.
