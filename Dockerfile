@@ -22,7 +22,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
         -ldflags="-s -w -X github.com/varrovox/varrovox/server/internal/version.Version=${VARROVOX_VERSION}" \
         -o /out/vv ./cmd/vv
 
-FROM alpine:3.21 AS server-only
+FROM alpine:3.24 AS server-only
 LABEL org.opencontainers.image.source="https://github.com/varrovox/varrovox" \
       org.opencontainers.image.url="https://varrovox.com" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
