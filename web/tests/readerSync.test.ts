@@ -5,6 +5,7 @@ import {
   HIGHLIGHT_LEAD_MS,
   findSegmentAtTime,
   formatRemainingClock,
+  readingSentenceId,
   sanitizeExternalLinkUrl,
   seekStartMSForSeg,
 } from '../src/lib/readerSync.ts';
@@ -253,4 +254,12 @@ test('sanitizeExternalLinkUrl allows only http(s) and mailto URLs', () => {
   assert.equal(sanitizeExternalLinkUrl('data:text/html,<script>alert(1)</script>'), null);
   assert.equal(sanitizeExternalLinkUrl(''), null);
   assert.equal(sanitizeExternalLinkUrl(null), null);
+});
+
+test('readingSentenceId follows narration while playing and the page while paused', () => {
+  // Paused in chapter 15 while reading chapter 5: a bookmark belongs to the page on screen.
+  assert.equal(readingSentenceId(false, 'p015-s0040', 'p005-s0002'), 'p005-s0002');
+  assert.equal(readingSentenceId(true, 'p015-s0040', 'p005-s0002'), 'p015-s0040');
+  assert.equal(readingSentenceId(false, 'p015-s0040', ''), 'p015-s0040');
+  assert.equal(readingSentenceId(true, '', 'p005-s0002'), 'p005-s0002');
 });

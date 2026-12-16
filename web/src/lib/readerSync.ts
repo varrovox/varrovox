@@ -92,6 +92,15 @@ export function formatRemainingClock(currentSec: number, durationSec: number, pl
 }
 
 /**
+ * The sentence a reader-side action such as "Bookmark sentence" applies to: the narrated
+ * sentence while audio plays, otherwise the one on screen. A paused narration position can be
+ * chapters away from the page being read, and its text is not loaded there.
+ */
+export function readingSentenceId(playing: boolean, activeSegId: string, visibleSegId: string): string {
+  return playing ? activeSegId || visibleSegId : visibleSegId || activeSegId;
+}
+
+/**
  * Given the client rects of an active sentence span in foliate-js's multi-column
  * paginated layout, compute the 1-based page for the current playback progress
  * within the sentence.

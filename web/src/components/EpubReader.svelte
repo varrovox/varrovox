@@ -52,6 +52,7 @@
   import {
     findSegmentAtTime,
     HIGHLIGHT_LEAD_MS,
+    readingSentenceId,
     sanitizeExternalLinkUrl,
     seekStartMSForSeg,
     targetPageForWrappedSpan,
@@ -539,7 +540,7 @@
     })
   );
 
-  let currentSentenceId = $derived(activeSegId || visibleSegId);
+  let currentSentenceId = $derived(readingSentenceId(playing, activeSegId, visibleSegId));
 
   let currentBookmark = $derived(
     currentSentenceId
@@ -1324,8 +1325,15 @@
         const content = viewEl.renderer?.getContents?.()?.find((x: any) => x.index === idx);
         const sp = extractFirstVisibleSpan(loc?.range || null, content?.doc || null);
         if (sp) {
-          visibleSegId = sp.id;
-          visibleQuote = (sp.textContent || '').trim();
+          // While the narrated sentence is still on screen it stays the reading focus, so pausing,
+          // rotating or paging back to it keeps "Bookmark sentence" on the highlighted sentence.
+          const activeEl = activeSegId ? content?.doc?.getElementById(activeSegId) : null;
+          let focus: Element = sp;
+          try {
+            if (activeEl && loc?.range?.intersectsNode(activeEl)) focus = activeEl;
+          } catch {}
+          visibleSegId = focus.id;
+          visibleQuote = (focus.textContent || '').trim();
           if (!playing) {
             const found = segLookup.get(sp.id);
             if (found) {
@@ -2196,12 +2204,17 @@
     quoteOverride?: string,
     colorOverride?: string
   ) {
-    const sid = segIdOverride || activeSegId || visibleSegId;
+    // A pronunciation flag is about what was heard, so it follows the narration; bookmarks follow
+    // the page being read.
+    const sid =
+      segIdOverride ||
+      (kind === 'pronunciation_flag' ? activeSegId || visibleSegId : currentSentenceId);
     if (!sid) {
       onNotify('No sentence selected or active yet', true);
       return;
     }
-    const quote = quoteOverride || getSpanText(sid) || visibleQuote || sid;
+    const quote =
+      quoteOverride || getSpanText(sid) || (sid === visibleSegId ? visibleQuote : '') || sid;
     const chFile = segLookup.get(sid)?.chapter.file || visibleChapter?.file || audioChapterFile || '';
     try {
       const { row, offlineQueued } = await offline.createAnnotation(mountedSlug, {
