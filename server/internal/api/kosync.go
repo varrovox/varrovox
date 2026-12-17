@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -25,6 +27,7 @@ import (
 func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, bool) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if !s.checkAuthRateLimit(w, r) {
+		log.Printf("[kosync] rate limited method=%s", r.Method)
 		return auth.User{}, false
 	}
 	if tok := strings.TrimSpace(r.PathValue("token")); tok != "" {
@@ -32,6 +35,7 @@ func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, 
 			return u, true
 		}
 		s.recordAuthFailure(r)
+		log.Printf("[kosync] auth failed (path token, method=%s)", r.Method)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
 		return auth.User{}, false
 	}
@@ -41,6 +45,7 @@ func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, 
 	authKey := strings.TrimSpace(r.Header.Get("x-auth-key"))
 	if authKey == "" {
 		s.recordAuthFailure(r)
+		log.Printf("[kosync] auth failed (missing x-auth-key, method=%s)", r.Method)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
 		return auth.User{}, false
 	}
@@ -61,6 +66,7 @@ func (s *Server) authKoSync(w http.ResponseWriter, r *http.Request) (auth.User, 
 		}
 	}
 	s.recordAuthFailure(r)
+	log.Printf("[kosync] auth failed (header auth, method=%s, has_user=%t)", r.Method, authUser != "")
 	writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Unauthorized"})
 	return auth.User{}, false
 }
@@ -86,7 +92,7 @@ type koSyncProgressPayload struct {
 	Percentage float64 `json:"percentage"`
 	Device     string  `json:"device"`
 	DeviceID   string  `json:"device_id"`
-	Timestamp  int64   `json:"timestamp,omitempty"`
+	Timestamp  float64 `json:"timestamp,omitempty"`
 }
 
 func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request) {
@@ -96,11 +102,13 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 	}
 	var req koSyncProgressPayload
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		log.Printf("[kosync] PUT progress invalid JSON for user=%s: %v", u.ID, err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON"})
 		return
 	}
 	doc := strings.TrimSpace(req.Document)
 	if doc == "" {
+		log.Printf("[kosync] PUT progress missing document for user=%s", u.ID)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Missing document"})
 		return
 	}
@@ -111,6 +119,7 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if book == nil || !s.canAccessSlug(u, book.Slug) {
+		log.Printf("[kosync] PUT progress document=%q not found or inaccessible for user=%s", doc, u.ID)
 		writeJSON(w, http.StatusNotFound, map[string]any{"message": fmt.Sprintf("Document %q not found in library", doc)})
 		return
 	}
@@ -138,8 +147,8 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 	}
 	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	var clientTimestamp time.Time
-	if req.Timestamp > 0 {
-		clientTimestamp = time.Unix(req.Timestamp, 0).UTC()
+	if !math.IsNaN(req.Timestamp) && !math.IsInf(req.Timestamp, 0) && req.Timestamp > 0 {
+		clientTimestamp = time.Unix(int64(req.Timestamp), 0).UTC()
 		updatedAt = clientTimestamp.Format(time.RFC3339Nano)
 	}
 

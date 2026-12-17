@@ -303,6 +303,9 @@ func (m *Manager) runExtract(ctx context.Context, j *db.JobRow, params map[strin
 	if cleanupUpload {
 		uploadToClean = epubPath
 	}
+	if copyEPUB && extRes.Slug != "" && m.DB != nil {
+		_ = m.DB.ClearBookEPUBHashes(extRes.Slug)
+	}
 	m.finishImportedBook(extRes.Slug, params, filepath.Base(epubPath), uploadToClean, cleanupDir)
 	return map[string]any{"extract": extRes, "scan": scanRes}, nil
 }

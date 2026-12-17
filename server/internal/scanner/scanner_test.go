@@ -1163,3 +1163,64 @@ func TestSeedEnvRootsClearsFromEnvWhenRemoved(t *testing.T) {
 		t.Fatalf("expected retained env root dirB to keep FromEnv=true, got %+v", rB)
 	}
 }
+
+func TestScanPreservesLocalOriginalEPUBHashesOverExternalSource(t *testing.T) {
+	tmp := t.TempDir()
+	database, err := db.Open(filepath.Join(tmp, "varrovox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	booksDir := filepath.Join(tmp, "books")
+	cacheDir := filepath.Join(tmp, "cache")
+	ebooksRoot := filepath.Join(tmp, "ebooks")
+	_ = os.MkdirAll(booksDir, 0o755)
+	_ = os.MkdirAll(cacheDir, 0o755)
+
+	extEPUB := filepath.Join(ebooksRoot, "Homer", "The Iliad", "The Iliad - Homer.epub")
+	makeTestEPUB(t, extEPUB, "The Iliad", "Homer", "9780140275360")
+
+	hub := events.NewHub()
+	defer hub.Close()
+	sc := scanner.NewService(database, booksDir, cacheDir, hub, 0)
+	if err := sc.SeedEnvRoots([]string{ebooksRoot}, nil, nil, false, false); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := database.ListLibraryRoots()
+	if err != nil || len(roots) != 1 {
+		t.Fatalf("ListLibraryRoots: %+v err=%v", roots, err)
+	}
+	if _, err := sc.ScanRoot(context.Background(), roots[0].ID); err != nil {
+		t.Fatalf("initial ScanRoot: %v", err)
+	}
+
+	// Materialize a distinct local original.epub (which ResolveOriginalEPUB serves over OPDS).
+	localOrig := filepath.Join(booksDir, "the-iliad", "original.epub")
+	makeTestEPUB(t, localOrig, "The Iliad (Fagles Edition)", "Homer", "9780140275360")
+	wantPartial, err := library.KOReaderPartialMD5(localOrig)
+	if err != nil || wantPartial == "" {
+		t.Fatalf("KOReaderPartialMD5: %v", err)
+	}
+	extPartial, _ := library.KOReaderPartialMD5(extEPUB)
+	if wantPartial == extPartial {
+		t.Fatal("expected distinct partial MD5 for local original.epub vs external source")
+	}
+
+	// Touch external source so ScanRoot re-indexes it; DB hashes must match local original.epub.
+	future := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(extEPUB, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.ScanRoot(context.Background(), roots[0].ID); err != nil {
+		t.Fatalf("rescan ScanRoot: %v", err)
+	}
+	row, err := database.GetBook("the-iliad")
+	if err != nil || row == nil {
+		t.Fatalf("GetBook(the-iliad): %v", err)
+	}
+	if row.EpubPartialMD5 != wantPartial {
+		t.Fatalf("expected scanner to keep local original.epub partial MD5 %q, got %q (external was %q)",
+			wantPartial, row.EpubPartialMD5, extPartial)
+	}
+}

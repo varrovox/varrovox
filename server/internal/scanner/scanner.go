@@ -852,14 +852,6 @@ func (s *Service) indexEPUBUnit(
 		EnrichFromCalibreOPF(root.Path, sidecarDir, meta)
 	}
 	coverPath := CacheEbookCover(s.CacheDir, root.Path, fp, u.path, meta.CoverHref, meta.CoverBytes, sidecarDir)
-	partialMD5 := ""
-	epubSHA := ""
-	if fsutil.IsEPUBExt(u.path) {
-		partialMD5, _ = library.KOReaderPartialMD5(u.path)
-		if sz <= 256<<20 {
-			epubSHA, _ = fsutil.SHA256File(u.path)
-		}
-	}
 
 	slug := ""
 	srcID := "src-" + uuid.NewString()[:12]
@@ -876,6 +868,7 @@ func (s *Service) indexEPUBUnit(
 	}
 
 	existingBook, _ := s.DB.GetBook(slug)
+	epubSHA, epubMD5, partialMD5 := s.resolveScanEPUBHashes(slug, u.path, sz, existingBook)
 	extracted := false
 	hasBookToml := false
 	if s.BooksDir != "" {
@@ -904,6 +897,7 @@ func (s *Service) indexEPUBUnit(
 		Speed:          model.DefaultSpeed,
 		CoverPath:      coverPath,
 		EpubSHA256:     epubSHA,
+		EpubMD5:        epubMD5,
 		EpubPartialMD5: partialMD5,
 		HasEPUB:        true,
 		EpubExtracted:  extracted,
@@ -1472,18 +1466,10 @@ func (s *Service) indexPairedUnit(
 		}
 		coverPath = CacheAudiobookCover(ctx, s.CacheDir, root.Path, audFP, sidecar, embPath, embCodec, ExtractEmbeddedCover)
 	}
-	partialMD5 := ""
-	epubSHA := ""
-	if fsutil.IsEPUBExt(u.epub.path) {
-		partialMD5, _ = library.KOReaderPartialMD5(u.epub.path)
-		if epSz <= 256<<20 {
-			epubSHA, _ = fsutil.SHA256File(u.epub.path)
-		}
-	}
-
 	trackRows := buildTrackRows(slug, probed)
 	_, totalDur := BuildChapterMetaFromTracks(trackRows)
 	existingBook, _ := s.DB.GetBook(slug)
+	epubSHA, epubMD5, partialMD5 := s.resolveScanEPUBHashes(slug, u.epub.path, epSz, existingBook)
 	extracted := false
 	hasBookToml := false
 	if s.BooksDir != "" {
@@ -1523,6 +1509,7 @@ func (s *Service) indexPairedUnit(
 		Speed:           model.DefaultSpeed,
 		CoverPath:       coverPath,
 		EpubSHA256:      epubSHA,
+		EpubMD5:         epubMD5,
 		EpubPartialMD5:  partialMD5,
 		HasEPUB:         true,
 		EpubExtracted:   extracted,
@@ -1707,6 +1694,36 @@ func preserveExistingBookFields(row *db.BookRow, existing *db.BookRow, preferExi
 	}
 	row.Hidden = existing.Hidden
 	row.DedupState = existing.DedupState
+}
+
+// resolveScanEPUBHashes computes the EPUB hashes for the file that ResolveOriginalEPUB actually
+// serves: a local books/<slug>/original.epub takes precedence over the external source file so
+// KoSync hashes stay aligned with OPDS downloads.
+func (s *Service) resolveScanEPUBHashes(slug, extPath string, extSize int64, existing *db.BookRow) (sha256Hex, md5Hex, partialMD5 string) {
+	if s.BooksDir != "" && slug != "" {
+		localOrig := filepath.Join(s.BooksDir, slug, "original.epub")
+		if st, err := os.Stat(localOrig); err == nil && !st.IsDir() {
+			partialMD5, _ = library.KOReaderPartialMD5(localOrig)
+			if existing != nil && partialMD5 != "" && existing.EpubPartialMD5 == partialMD5 && existing.EpubSHA256 != "" {
+				return existing.EpubSHA256, existing.EpubMD5, partialMD5
+			}
+			if st.Size() <= 256<<20 {
+				sha256Hex, _ = fsutil.SHA256File(localOrig)
+			}
+			md5Hex, _ = library.FileMD5(localOrig)
+			return sha256Hex, md5Hex, partialMD5
+		}
+	}
+	if fsutil.IsEPUBExt(extPath) {
+		partialMD5, _ = library.KOReaderPartialMD5(extPath)
+		if extSize <= 256<<20 {
+			sha256Hex, _ = fsutil.SHA256File(extPath)
+		}
+		if existing != nil && existing.EpubMD5 != "" && partialMD5 != "" && existing.EpubPartialMD5 != partialMD5 {
+			md5Hex, _ = library.FileMD5(extPath)
+		}
+	}
+	return sha256Hex, md5Hex, partialMD5
 }
 
 // ProbeStandaloneAudiobookRow rebuilds a standalone external audiobook BookRow directly from its

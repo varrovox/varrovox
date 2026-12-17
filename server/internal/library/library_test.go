@@ -388,3 +388,46 @@ func TestSeedBundledLexicons(t *testing.T) {
 		t.Fatalf("expected same-dir no-op, got n=%d err=%v", n, err)
 	}
 }
+
+func TestSyncBookRefreshesEPUBHashesWhenOriginalChanges(t *testing.T) {
+	svc, bdir := setupLib(t)
+	origPath := filepath.Join(bdir, "original.epub")
+
+	v1 := bytes.Repeat([]byte("PK\x03\x04edition-one-content-"), 200)
+	if err := os.WriteFile(origPath, v1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	row1, err := svc.SyncBook("demo")
+	if err != nil {
+		t.Fatalf("initial SyncBook: %v", err)
+	}
+	wantPartial1, _ := KOReaderPartialMD5(origPath)
+	wantMD51, _ := FileMD5(origPath)
+	if row1.EpubPartialMD5 != wantPartial1 || row1.EpubMD5 != wantMD51 || row1.EpubSHA256 == "" {
+		t.Fatalf("unexpected initial hashes: partial=%q md5=%q sha=%q", row1.EpubPartialMD5, row1.EpubMD5, row1.EpubSHA256)
+	}
+
+	// Replace original.epub (e.g. uploading a new edition over an existing slug) and resync.
+	v2 := bytes.Repeat([]byte("PK\x03\x04edition-two-different-"), 250)
+	if err := os.WriteFile(origPath, v2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	row2, err := svc.SyncBook("demo")
+	if err != nil {
+		t.Fatalf("SyncBook after replace: %v", err)
+	}
+	wantPartial2, _ := KOReaderPartialMD5(origPath)
+	wantMD52, _ := FileMD5(origPath)
+	wantSHA2, _ := fsutil.SHA256File(origPath)
+	if wantPartial2 == wantPartial1 {
+		t.Fatal("test fixture partial hashes unexpectedly collided")
+	}
+	if row2.EpubPartialMD5 != wantPartial2 || row2.EpubMD5 != wantMD52 || row2.EpubSHA256 != wantSHA2 {
+		t.Fatalf("SyncBook kept stale hashes after original.epub changed: got partial=%q md5=%q sha=%q, want partial=%q md5=%q sha=%q",
+			row2.EpubPartialMD5, row2.EpubMD5, row2.EpubSHA256, wantPartial2, wantMD52, wantSHA2)
+	}
+	found, err := svc.DB.GetBookByHash(wantPartial2)
+	if err != nil || found == nil || found.Slug != "demo" {
+		t.Fatalf("GetBookByHash(%q) = %+v, err=%v", wantPartial2, found, err)
+	}
+}

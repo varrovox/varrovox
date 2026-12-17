@@ -120,6 +120,13 @@ func TestSyncTokenOPDSKoSyncAndKobo(t *testing.T) {
 		t.Fatalf("KoSync auth failed: %d", rec.Code)
 	}
 
+	// Trailing slash in KOReader custom_server produces "//" paths; must succeed without 307 redirect.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/kosync/"+tok+"//users/auth", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("KoSync double-slash auth expected 200 (no redirect), got %d %s", rec.Code, rec.Body.String())
+	}
+
 	subCh := srv.Hub.Subscribe()
 	defer srv.Hub.Unsubscribe(subCh)
 
@@ -145,6 +152,19 @@ func TestSyncTokenOPDSKoSyncAndKobo(t *testing.T) {
 		}
 	default:
 		t.Fatalf("expected progress_updated SSE event after KoSync PUT")
+	}
+
+	// Double-slash PUT with float timestamp and double-slash GET also succeed without redirect.
+	koFloatTS := `{"document":"` + partialMD5 + `","progress":"/body/DocFragment[2]/body/p[4]","percentage":0.75,"device":"Kindle","timestamp":1000.0}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("PUT", "/kosync/"+tok+"//syncs/progress", strings.NewReader(koFloatTS)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("KoSync double-slash PUT progress expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/kosync/"+tok+"//syncs/progress/"+partialMD5, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("KoSync double-slash GET progress expected 200, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()

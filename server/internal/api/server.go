@@ -308,6 +308,22 @@ func (s *Server) Handler() http.Handler {
 			}
 			r = r.WithContext(auth.WithUser(r.Context(), user))
 		}
+		// KOReader's Spore client concatenates custom_server + "/syncs/progress", so a trailing
+		// slash in custom_server yields "/kosync/<token>//syncs/progress". Go's ServeMux answers
+		// "//" with 307 Temporary Redirect, which KOReader rejects (expected_status: 200/202/401).
+		// Collapse consecutive slashes in-place for /kosync/* without altering ".." segments.
+		if strings.HasPrefix(r.URL.Path, "/kosync/") && strings.Contains(r.URL.Path, "//") && !strings.Contains(r.URL.Path, "/..") {
+			u := *r.URL
+			for strings.Contains(u.Path, "//") {
+				u.Path = strings.ReplaceAll(u.Path, "//", "/")
+			}
+			if u.RawPath != "" && !strings.Contains(strings.ToLower(u.RawPath), "%2f") {
+				u.RawPath = ""
+			}
+			r2 := *r
+			r2.URL = &u
+			r = &r2
+		}
 		s.Mux.ServeHTTP(w, r)
 	})
 }

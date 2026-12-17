@@ -147,20 +147,23 @@ func (s *Service) SyncBook(slug string) (*db.BookRow, error) {
 
 	var epubSHA, epubMD5, epubPartialMD5 string
 	if hasOrigEPUB {
-		if existing != nil && existing.EpubSHA256 != "" {
+		// KOReaderPartialMD5 reads at most 12 KiB, so always verify it against the canonical
+		// EPUB served by ResolveOriginalEPUB and refresh full-file hashes whenever it changes.
+		if computed, err := KOReaderPartialMD5(origEPUB); err == nil && computed != "" {
+			epubPartialMD5 = computed
+		} else if existing != nil {
+			epubPartialMD5 = existing.EpubPartialMD5
+		}
+		epubChanged := existing == nil || (epubPartialMD5 != "" && existing.EpubPartialMD5 != epubPartialMD5)
+		if !epubChanged && existing.EpubSHA256 != "" {
 			epubSHA = existing.EpubSHA256
 		} else {
 			epubSHA, _ = fsutil.SHA256File(origEPUB)
 		}
-		if existing != nil && existing.EpubMD5 != "" {
+		if !epubChanged && existing.EpubMD5 != "" {
 			epubMD5 = existing.EpubMD5
 		} else {
 			epubMD5, _ = FileMD5(origEPUB)
-		}
-		if existing != nil && existing.EpubPartialMD5 != "" {
-			epubPartialMD5 = existing.EpubPartialMD5
-		} else {
-			epubPartialMD5, _ = KOReaderPartialMD5(origEPUB)
 		}
 	}
 
