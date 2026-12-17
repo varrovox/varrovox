@@ -40,6 +40,7 @@ class ModelPool:
         *,
         need_model: bool = False,
         release_other: bool = True,
+        pacer=None,
     ) -> Kokoro:
         """Return a Kokoro instance backed by pooled G2P, model weights, and voice packs."""
         parse_voice_spec(voice)
@@ -57,6 +58,7 @@ class ModelPool:
             model=self.model,
             pack=pack,
             cache_root=self.cache_root,
+            pacer=pacer,
         )
         if need_model:
             tts.ensure_loaded()

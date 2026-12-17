@@ -30,11 +30,13 @@ import soundfile as sf
 from .book import CACHE, Book, atomic_write_text, env_get
 from .device import (
     KOKORO_REPO as REPO,
+    GPUPacer,
     canonical_voice_cache_name,
     clear_device_cache,
     clear_mlx_cache,
     detect_device,
     hf_download_cached,
+    pacer_from_env,
     parse_voice_spec,
     validate_speed,
 )
@@ -444,6 +446,7 @@ class Kokoro:
         pack=None,
         *,
         cache_root: Path | None = None,
+        pacer: GPUPacer | None = None,
     ):
         parse_voice_spec(voice)
         self.voice = voice
@@ -453,6 +456,7 @@ class Kokoro:
         self.g2p_pipe = g2p_pipe if g2p_pipe is not None else create_g2p_pipeline(lang)
         self.model = model
         self.pack = pack
+        self.pacer: GPUPacer | None = pacer if pacer is not None else pacer_from_env()
         self._vocab: dict[str, int] | None = model.vocab if model is not None else None
         base_cache = Path(cache_root) if cache_root is not None else CACHE
         self.cache_dir = base_cache / canonical_voice_cache_name(voice)
@@ -533,24 +537,38 @@ class Kokoro:
 
     def _infer(self, ps: str) -> tuple[np.ndarray, list[int]]:
         self.ensure_loaded()
+        pacer = self.pacer
 
         if str(getattr(self.model, "device", self.device)) == "mlx":
-            audio, pred_dur = self.model.infer(ps[:510], self.pack, self.speed)
+            if pacer is not None and pacer.enabled:
+                if getattr(self.model, "_supports_stage_pacing", False):
+                    audio, pred_dur = self.model.infer(
+                        ps[:510], self.pack, self.speed, on_stage_done=pacer.pace
+                    )
+                else:
+                    t0 = time.monotonic()
+                    audio, pred_dur = self.model.infer(ps[:510], self.pack, self.speed)
+                    pacer.pace(time.monotonic() - t0)
+            else:
+                audio, pred_dur = self.model.infer(ps[:510], self.pack, self.speed)
             self._infer_count += 1
-            if self._infer_count % 64 == 0:
+            if self._infer_count % 16 == 0:
                 clear_mlx_cache()
             return audio, pred_dur
 
         import torch
         from kokoro import KPipeline
 
+        t0 = time.monotonic() if (pacer is not None and pacer.enabled) else 0.0
         with torch.inference_mode():
             out = KPipeline.infer(self.model, ps[:510], self.pack, self.speed)
         audio = out.audio.detach().cpu().numpy().astype(np.float32)
         pred_dur = [int(x) for x in out.pred_dur.detach().cpu().tolist()] if out.pred_dur is not None else []
+        if pacer is not None and pacer.enabled:
+            pacer.pace(time.monotonic() - t0)
         self._infer_count += 1
         # Keep MPS unified memory allocator bounded during multi-hour chapters without stalling every chunk.
-        if self._infer_count % 64 == 0 and str(self.device).startswith("mps"):
+        if self._infer_count % 32 == 0 and str(self.device).startswith("mps"):
             clear_device_cache(collect=False)
         return audio, pred_dur
 

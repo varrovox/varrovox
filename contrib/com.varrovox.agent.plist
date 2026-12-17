@@ -6,9 +6,8 @@
   Prerequisites on your Mac:
     - Install ffmpeg, espeak-ng, and uv (e.g. `brew install ffmpeg espeak-ng uv`)
     - Clone varrovox and prepare .venv:
-        uv sync
+        uv sync --extra mlx   # installs Apple Silicon MLX backend (~65x RT when idle)
         uv run python -m spacy download en_core_web_sm
-        uv pip install mlx mlx-audio   # optional, enables ~65x RT Metal MLX Kokoro on Apple Silicon
 
   Setup on your Mac:
     1. Store your shared VARROVOX_WORKER_TOKEN in a chmod-600 file:
@@ -50,6 +49,10 @@
     <string>--ac-only</string>
     <string>--idle-timeout</string>
     <string>300</string>
+    <string>--gpu-duty-cycle</string>
+    <string>0.45</string>
+    <string>--idle-after</string>
+    <string>60</string>
   </array>
 
   <key>EnvironmentVariables</key>
@@ -59,6 +62,12 @@
     <key>PYTORCH_ENABLE_MPS_FALLBACK</key>
     <string>1</string>
   </dict>
+
+  <key>Nice</key>
+  <integer>10</integer>
+
+  <key>LowPriorityIO</key>
+  <true/>
 
   <key>RunAtLoad</key>
   <true/>

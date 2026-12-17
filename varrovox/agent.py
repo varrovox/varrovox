@@ -8,6 +8,10 @@ long-polls for single-chapter render leases, synthesizes chapters locally with a
 macOS ergonomics:
 - Runs `caffeinate -i` ONLY while actively processing a lease (normal sleep when idle).
 - Optional `--ac-only` guard pauses claiming while running on battery (`pmset -g batt`).
+- Adaptive GPU duty-cycle pacing (`--gpu-duty-cycle`, default 0.45 on macOS) yields between
+  MLX stages while the user is actively interacting with the Mac, and ramps to 100% speed
+  after `--idle-after` seconds (default 60s) of inactivity.
+- Lowers process CPU niceness and disk I/O priority by default so foreground apps stay snappy.
 - `--idle-timeout` releases Kokoro weights from unified memory / VRAM after inactivity.
 """
 from __future__ import annotations
@@ -39,7 +43,16 @@ from typing import Callable
 
 from .alignment import clamp_segments_to_duration
 from .book import Book, env_get, load_segments_index
-from .device import clear_device_cache, format_exception
+from .device import (
+    DEFAULT_AGENT_IDLE_AFTER_S,
+    DEFAULT_MACOS_AGENT_GPU_DUTY_CYCLE,
+    GPUPacer,
+    clear_device_cache,
+    format_exception,
+    lower_process_priority,
+    validate_gpu_duty_cycle,
+    validate_idle_after,
+)
 from .media import encode_pcm_to_m4a
 from .render import render_chapter
 from .runtime import ModelPool
@@ -708,6 +721,36 @@ def _resolve_chapter(book: Book, lease: dict) -> tuple[int, dict]:
     raise ValueError(f"Chapter {ch_idx} ({ch_file!r}) not found in book.toml")
 
 
+def resolve_agent_pacer(
+    gpu_duty_cycle: float | None = None,
+    idle_after: float | None = None,
+) -> GPUPacer | None:
+    """Resolve adaptive GPU pacing for `varrovox agent`.
+
+    Defaults to `0.45` duty cycle (ramping to 100% after 60s of HID inactivity) on macOS so
+    background Metal rendering doesn't starve WindowServer; defaults to `1.0` (unthrottled)
+    on Linux/Windows unless overridden via CLI flags or `VARROVOX_GPU_DUTY_CYCLE`.
+    """
+    if gpu_duty_cycle is not None:
+        duty = validate_gpu_duty_cycle(gpu_duty_cycle)
+    else:
+        raw_duty = env_get("GPU_DUTY_CYCLE", "").strip()
+        if raw_duty:
+            duty = validate_gpu_duty_cycle(raw_duty)
+        else:
+            duty = DEFAULT_MACOS_AGENT_GPU_DUTY_CYCLE if sys.platform == "darwin" else 1.0
+
+    if idle_after is not None:
+        idle_s = validate_idle_after(idle_after)
+    else:
+        raw_idle = env_get("IDLE_AFTER", "").strip()
+        idle_s = validate_idle_after(raw_idle) if raw_idle else DEFAULT_AGENT_IDLE_AFTER_S
+
+    if duty >= 1.0:
+        return None
+    return GPUPacer(active_duty_cycle=duty, idle_after_s=idle_s)
+
+
 def process_lease(
     client: AgentClient,
     pool: ModelPool,
@@ -718,6 +761,7 @@ def process_lease(
     render_fn=render_chapter,
     progress_interval: float = 1.5,
     keepalive_interval: float | None = None,
+    pacer: GPUPacer | None = None,
 ) -> bool:
     """Execute one claimed chapter render lease end-to-end. Returns True if uploaded cleanly."""
     if not isinstance(lease, dict) or not str(lease.get("lease_id") or "").strip():
@@ -776,6 +820,8 @@ def process_lease(
                     raise BundleSecurityError(f"Lexicon path escapes bundle: {lp!s}")
             lex = Lexicon(lex_paths, m["lang"])
             tts = pool.acquire_tts(m["voice"], m["lang"], float(m.get("speed", 1.0)), need_model=False)
+            if pacer is not None and pacer.enabled:
+                tts.pacer = pacer.with_events(cancel_event=cancel_ev, stop_event=stop_ev)
 
             if not hb.send_start():
                 _log(f"lease {lease_id[:8]} already cancelled before synthesis started")
@@ -877,12 +923,20 @@ def run_agent(
     wait_sec: int = 25,
     device: str | None = None,
     once: bool = False,
+    gpu_duty_cycle: float | None = None,
+    idle_after: float | None = None,
+    low_priority: bool = True,
 ) -> int:
     """Run the outbound pull-worker loop until SIGINT/SIGTERM (or one cycle if `once=True`)."""
     if not url:
         raise ValueError("--url (or VARROVOX_AGENT_URL) is required")
     if not token:
         raise ValueError("--token, --token-file, or VARROVOX_WORKER_TOKEN is required")
+
+    if low_priority:
+        lower_process_priority(nice=10, low_priority_io=True)
+
+    pacer = resolve_agent_pacer(gpu_duty_cycle=gpu_duty_cycle, idle_after=idle_after)
 
     wid = (worker_id or "").strip() or default_worker_id()
     wname = (name or "").strip() or default_worker_name()
@@ -907,9 +961,14 @@ def run_agent(
     prev_int = signal.signal(signal.SIGINT, _on_signal)
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
 
+    pacing_desc = (
+        f"gpu_duty={pacer.active_duty_cycle:.2f} idle_after={int(pacer.idle_after_s)}s"
+        if pacer is not None
+        else "gpu_duty=1.00"
+    )
     _log(
         f"starting worker_id={wid!r} name={wname!r} url={_redact_url_userinfo(url)} "
-        f"caps={caps} ac_only={ac_only} idle_timeout={int(idle_timeout)}s"
+        f"caps={caps} ac_only={ac_only} idle_timeout={int(idle_timeout)}s {pacing_desc}"
     )
 
     last_work_at = time.monotonic()
@@ -965,7 +1024,7 @@ def run_agent(
                 continue
 
             try:
-                process_lease(client, pool, lease, stop_event=stop_event)
+                process_lease(client, pool, lease, stop_event=stop_event, pacer=pacer)
             except Exception as exc:
                 _log(f"unexpected error handling lease: {_redact_text_userinfo(exc)}")
             last_work_at = time.monotonic()

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -460,6 +461,160 @@ class TestDeviceAndErrorFormatting(unittest.TestCase):
             self.assertEqual(k2.hits, 1)
             self.assertEqual(dur2, [1, 2, 1])
             np.testing.assert_allclose(audio2, audio1, atol=1e-3)
+
+    def test_configure_mlx_memory_limits(self):
+        recorded: list[int] = []
+        fake_mx = types.SimpleNamespace(set_cache_limit=lambda n: recorded.append(n))
+
+        with (
+            mock.patch.dict(sys.modules, {"mlx": types.SimpleNamespace(core=fake_mx), "mlx.core": fake_mx}),
+            mock.patch.dict(os.environ, {"VARROVOX_MLX_CACHE_LIMIT_MB": "", "E2A_MLX_CACHE_LIMIT_MB": ""}, clear=False),
+        ):
+            limit = mlx_kokoro.configure_mlx_memory_limits()
+            self.assertEqual(limit, mlx_kokoro.DEFAULT_MLX_CACHE_LIMIT_MB * 1024 * 1024)
+            self.assertEqual(recorded, [256 * 1024 * 1024])
+
+        recorded.clear()
+        with (
+            mock.patch.dict(sys.modules, {"mlx": types.SimpleNamespace(core=fake_mx), "mlx.core": fake_mx}),
+            mock.patch.dict(os.environ, {"VARROVOX_MLX_CACHE_LIMIT_MB": "512"}, clear=False),
+        ):
+            limit = mlx_kokoro.configure_mlx_memory_limits()
+            self.assertEqual(limit, 512 * 1024 * 1024)
+            self.assertEqual(recorded, [512 * 1024 * 1024])
+
+        recorded.clear()
+        with (
+            mock.patch.dict(sys.modules, {"mlx": types.SimpleNamespace(core=fake_mx), "mlx.core": fake_mx}),
+            mock.patch.dict(os.environ, {"VARROVOX_MLX_CACHE_LIMIT_MB": "unlimited"}, clear=False),
+        ):
+            self.assertIsNone(mlx_kokoro.configure_mlx_memory_limits())
+            self.assertEqual(recorded, [])
+
+        # Fallback to mx.metal.set_cache_limit for older MLX releases
+        metal_recorded: list[int] = []
+        legacy_mx = types.SimpleNamespace(metal=types.SimpleNamespace(set_cache_limit=lambda n: metal_recorded.append(n)))
+        with (
+            mock.patch.dict(sys.modules, {"mlx": types.SimpleNamespace(core=legacy_mx), "mlx.core": legacy_mx}),
+            mock.patch.dict(os.environ, {"VARROVOX_MLX_CACHE_LIMIT_MB": "128"}, clear=False),
+        ):
+            self.assertEqual(mlx_kokoro.configure_mlx_memory_limits(), 128 * 1024 * 1024)
+            self.assertEqual(metal_recorded, [128 * 1024 * 1024])
+
+    def test_gpu_pacer_adaptive_active_idle_and_cancel(self):
+        slept: list[float] = []
+        idle_val = [5.0]  # active user (< 60s)
+        pacer = device_mod.GPUPacer(
+            active_duty_cycle=0.5,
+            idle_after_s=60.0,
+            max_sleep_s=0.30,
+            idle_poll_interval_s=0.0,
+            idle_seconds_fn=lambda: idle_val[0],
+            sleep_fn=slept.append,
+        )
+        # Active user: duty=0.5 => sleep equals elapsed, capped at max_sleep_s
+        self.assertAlmostEqual(pacer.pace(0.04), 0.04, places=5)
+        self.assertAlmostEqual(pacer.pace(0.50), 0.30, places=5)
+        self.assertEqual(len(slept), 2)
+
+        # Idle user (>= 60s): ramps to 100% speed (zero sleep)
+        idle_val[0] = 65.0
+        self.assertEqual(pacer.pace(0.04), 0.0)
+        self.assertEqual(len(slept), 2)
+
+        # Headless / unavailable idle sensor with idle_after > 0: no throttling
+        headless = device_mod.GPUPacer(
+            active_duty_cycle=0.4,
+            idle_after_s=60.0,
+            idle_poll_interval_s=0.0,
+            idle_seconds_fn=lambda: None,
+            sleep_fn=slept.append,
+        )
+        self.assertEqual(headless.pace(0.05), 0.0)
+
+        # Fixed cap (idle_after_s == 0): throttles even when sensor returns None
+        fixed = device_mod.GPUPacer(
+            active_duty_cycle=0.5,
+            idle_after_s=0.0,
+            idle_poll_interval_s=0.0,
+            idle_seconds_fn=lambda: None,
+            sleep_fn=slept.append,
+        )
+        self.assertAlmostEqual(fixed.pace(0.05), 0.05, places=5)
+
+        # Pre-cancelled event returns immediately with zero sleep
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        bound = fixed.with_events(cancel_event=cancel_ev)
+        self.assertEqual(bound.pace(0.05), 0.0)
+
+        # Validation rejects invalid duty cycles or negative idle_after
+        with self.assertRaises(ValueError):
+            device_mod.validate_gpu_duty_cycle(0.0)
+        with self.assertRaises(ValueError):
+            device_mod.validate_gpu_duty_cycle(1.5)
+        with self.assertRaises(ValueError):
+            device_mod.validate_idle_after(-1.0)
+
+    def test_kokoro_mlx_stage_pacing_and_fallback_pacing(self):
+        slept: list[float] = []
+        pacer = device_mod.GPUPacer(
+            active_duty_cycle=0.5,
+            idle_after_s=0.0,
+            idle_poll_interval_s=0.0,
+            sleep_fn=slept.append,
+        )
+
+        class _StageAwareMLXModel:
+            device = "mlx"
+            vocab = {"a": 1}
+            _supports_stage_pacing = True
+
+            def infer(self, ps: str, pack, speed: float, *, on_stage_done=None):
+                assert on_stage_done is not None
+                on_stage_done(0.02)
+                on_stage_done(0.03)
+                return np.full(1200, 0.1, dtype=np.float32), [1, 2, 1]
+
+        class _LegacyMLXModel:
+            device = "mlx"
+            vocab = {"a": 1}
+
+            def infer(self, ps: str, pack, speed: float):
+                return np.full(1200, 0.1, dtype=np.float32), [1, 2, 1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            k_stage = tts_mod.Kokoro(
+                "bf_emma",
+                "b",
+                device="mlx",
+                g2p_pipe=object(),
+                model=_StageAwareMLXModel(),
+                pack="fake-pack",
+                cache_root=Path(tmp) / "c1",
+                pacer=pacer,
+            )
+            k_stage.synth_with_dur("a")
+            self.assertEqual(len(slept), 2)
+            self.assertAlmostEqual(slept[0], 0.02, places=5)
+            self.assertAlmostEqual(slept[1], 0.03, places=5)
+
+            slept.clear()
+            k_legacy = tts_mod.Kokoro(
+                "bf_emma",
+                "b",
+                device="mlx",
+                g2p_pipe=object(),
+                model=_LegacyMLXModel(),
+                pack="fake-pack",
+                cache_root=Path(tmp) / "c2",
+                pacer=pacer,
+            )
+            k_legacy.synth_with_dur("a")
+            tts_mod.flush_tts_cache_writes()
+            # Legacy model without _supports_stage_pacing still gets paced once after infer()
+            self.assertEqual(len(slept), 1)
+            self.assertGreater(slept[0], 0.0)
 
 
 if __name__ == "__main__":

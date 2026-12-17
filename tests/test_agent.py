@@ -203,6 +203,37 @@ class TestMacOSErgonomics(unittest.TestCase):
         self.assertEqual(detect_capabilities("xpu"), ["kokoro-xpu", "render"])
         self.assertEqual(detect_capabilities("cpu"), ["kokoro-cpu", "render"])
 
+    def test_resolve_agent_pacer_defaults_and_overrides(self):
+        import os
+
+        clean_env = {"VARROVOX_GPU_DUTY_CYCLE": "", "E2A_GPU_DUTY_CYCLE": "", "VARROVOX_IDLE_AFTER": "", "E2A_IDLE_AFTER": ""}
+        with mock.patch.dict(os.environ, clean_env, clear=False):
+            with mock.patch.object(agent_mod.sys, "platform", "darwin"):
+                p = agent_mod.resolve_agent_pacer()
+                self.assertIsNotNone(p)
+                assert p is not None
+                self.assertAlmostEqual(p.active_duty_cycle, 0.45)
+                self.assertAlmostEqual(p.idle_after_s, 60.0)
+                self.assertIsNone(agent_mod.resolve_agent_pacer(gpu_duty_cycle=1.0))
+
+            with mock.patch.object(agent_mod.sys, "platform", "linux"):
+                self.assertIsNone(agent_mod.resolve_agent_pacer())
+                p_exp = agent_mod.resolve_agent_pacer(gpu_duty_cycle=0.5, idle_after=0.0)
+                self.assertIsNotNone(p_exp)
+                assert p_exp is not None
+                self.assertAlmostEqual(p_exp.active_duty_cycle, 0.5)
+                self.assertEqual(p_exp.idle_after_s, 0.0)
+
+        with (
+            mock.patch.object(agent_mod.sys, "platform", "linux"),
+            mock.patch.dict(os.environ, {"VARROVOX_GPU_DUTY_CYCLE": "0.6", "VARROVOX_IDLE_AFTER": "30"}, clear=False),
+        ):
+            p_env = agent_mod.resolve_agent_pacer()
+            self.assertIsNotNone(p_env)
+            assert p_env is not None
+            self.assertAlmostEqual(p_env.active_duty_cycle, 0.6)
+            self.assertAlmostEqual(p_env.idle_after_s, 30.0)
+
 
 class TestProcessLeaseEndToEnd(unittest.TestCase):
     def test_claim_render_heartbeat_and_multipart_upload(self):
@@ -666,6 +697,66 @@ class TestHybridM4BPackaging(unittest.TestCase):
         pool = mock.MagicMock()
         self.assertFalse(agent_mod.process_lease(client, pool, {}))
         self.assertFalse(agent_mod.process_lease(client, pool, {"lease_id": "   "}))
+
+    def test_process_lease_attaches_lease_scoped_pacer(self):
+        from varrovox.device import GPUPacer
+
+        bundle = _valid_bundle_bytes()
+
+        def fake_opener(req, _timeout):
+            path = req.full_url.removeprefix("http://homeserver:8080")
+            if path.endswith("/bundle"):
+                return _FakeHTTPResponse(200, bundle)
+            if path.endswith("/heartbeat"):
+                return _FakeHTTPResponse(200, json.dumps({"ok": True, "cancelled": False}).encode())
+            if path.endswith("/result"):
+                return _FakeHTTPResponse(200, json.dumps({"ok": True}).encode())
+            raise AssertionError(path)
+
+        seen_pacer = []
+
+        def fake_render(book, ch, tts, lex, seg_index=None, on_chunk=None):
+            seen_pacer.append(getattr(tts, "pacer", None))
+            return np.zeros(24000, dtype=np.float32), []
+
+        def fake_encode(_audio, m4a_path: Path) -> int:
+            m4a_path.write_bytes(b"FAKE-M4A")
+            return 1000
+
+        client = AgentClient("http://homeserver:8080", "tok", "mac", opener=fake_opener)
+        pool = _FakePool()
+        base_pacer = GPUPacer(active_duty_cycle=0.5, idle_after_s=45.0)
+        stop_ev = threading.Event()
+        lease = {
+            "lease_id": "lease-pace",
+            "kind": "render",
+            "slug": "demo",
+            "chapter": 1,
+            "chapter_file": "01-ch1.md",
+            "title": "Chapter One",
+            "stem": "01-ch1",
+            "lease_ttl_sec": 60,
+            "bundle_url": "/worker/leases/lease-pace/bundle",
+        }
+        with mock.patch.object(agent_mod, "encode_pcm_to_m4a", side_effect=fake_encode):
+            ok = process_lease(
+                client,
+                pool,
+                lease,
+                stop_event=stop_ev,
+                use_caffeinate=False,
+                render_fn=fake_render,
+                pacer=base_pacer,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(seen_pacer), 1)
+        attached = seen_pacer[0]
+        self.assertIsInstance(attached, GPUPacer)
+        self.assertIsNot(attached, base_pacer)
+        self.assertAlmostEqual(attached.active_duty_cycle, 0.5)
+        self.assertAlmostEqual(attached.idle_after_s, 45.0)
+        self.assertIs(attached._stop_event, stop_ev)
+        self.assertIsNotNone(attached._cancel_event)
 
 
 if __name__ == "__main__":

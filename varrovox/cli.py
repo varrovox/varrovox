@@ -124,6 +124,23 @@ def main(argv=None):
     s.add_argument("--idle-timeout", type=float, default=300.0, help="Seconds idle before unloading Kokoro weights (default: 300)")
     s.add_argument("--wait-sec", type=int, default=25, help="Long-poll claim duration in seconds (1..30, default: 25)")
     s.add_argument("--device", help="Synthesis backend/device override (mlx, mps, cuda, xpu, cpu)")
+    s.add_argument(
+        "--gpu-duty-cycle",
+        type=float,
+        default=None,
+        help="Target GPU duty cycle (0.1..1.0) while user is active; 1.0 disables pacing (macOS default: 0.45, or VARROVOX_GPU_DUTY_CYCLE)",
+    )
+    s.add_argument(
+        "--idle-after",
+        type=float,
+        default=None,
+        help="Seconds of macOS user inactivity before ramping GPU to 100%% speed; 0 = always pace (default: 60, or VARROVOX_IDLE_AFTER)",
+    )
+    s.add_argument(
+        "--no-low-priority",
+        action="store_true",
+        help="Keep default OS CPU/disk I/O priority instead of lowering background worker priority",
+    )
     s.add_argument("--once", action="store_true", help="Process at most one poll/lease then exit")
 
     args = p.parse_args(argv)
@@ -149,6 +166,9 @@ def main(argv=None):
             wait_sec=args.wait_sec,
             device=args.device,
             once=args.once,
+            gpu_duty_cycle=args.gpu_duty_cycle,
+            idle_after=args.idle_after,
+            low_priority=not args.no_low_priority,
         )
 
     if args.cmd == "extract":

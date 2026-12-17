@@ -1,10 +1,15 @@
 """Accelerator detection, VRAM cache clearing, HuggingFace cached downloads, and voice/speed specs."""
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import gc
 import math
+import os
 import re
 import sys
+import threading
+import time
 from typing import Callable, TypeVar
 
 from .book import env_get
@@ -12,6 +17,19 @@ from .book import env_get
 KOKORO_REPO = "hexgrad/Kokoro-82M"
 SPEED_MIN = 0.5
 SPEED_MAX = 2.0
+GPU_DUTY_CYCLE_MIN = 0.1
+GPU_DUTY_CYCLE_MAX = 1.0
+DEFAULT_MACOS_AGENT_GPU_DUTY_CYCLE = 0.45
+DEFAULT_AGENT_IDLE_AFTER_S = 60.0
+
+_COREGRAPHICS_LOCK = threading.Lock()
+_COREGRAPHICS_FN = None
+_COREGRAPHICS_TRIED = False
+
+# macOS <sys/resource.h> constants for setiopolicy_np
+_IOPOL_TYPE_DISK = 0
+_IOPOL_SCOPE_PROCESS = 0
+_IOPOL_THROTTLE = 3
 
 SAFE_VOICE_RE = re.compile(r"^[A-Za-z0-9_,=-]{1,120}$")
 _VOICE_PART_RE = re.compile(r"^([A-Za-z0-9_-]{1,40})(?:=([1-9][0-9]{0,3}))?$")
@@ -160,3 +178,200 @@ def hf_from_pretrained_cached(loader: Callable[..., T], model_id: str, *, offlin
         if offline:
             raise
         return loader(model_id, **kwargs)
+
+
+def validate_gpu_duty_cycle(duty_cycle: float | int | str) -> float:
+    val = float(duty_cycle)
+    if not math.isfinite(val) or val < GPU_DUTY_CYCLE_MIN or val > GPU_DUTY_CYCLE_MAX:
+        raise ValueError(
+            f"Invalid GPU duty cycle {duty_cycle!r}: must be between {GPU_DUTY_CYCLE_MIN} and {GPU_DUTY_CYCLE_MAX}"
+        )
+    return val
+
+
+def validate_idle_after(seconds: float | int | str) -> float:
+    val = float(seconds)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"Invalid idle_after {seconds!r}: must be >= 0")
+    return val
+
+
+def macos_user_idle_seconds() -> float | None:
+    """Return seconds since the last macOS keyboard/mouse/trackpad event, or `None` if unavailable."""
+    global _COREGRAPHICS_FN, _COREGRAPHICS_TRIED
+    if sys.platform != "darwin":
+        return None
+    if not _COREGRAPHICS_TRIED:
+        with _COREGRAPHICS_LOCK:
+            if not _COREGRAPHICS_TRIED:
+                try:
+                    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+                    fn = cg.CGEventSourceSecondsSinceLastEventType
+                    fn.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+                    fn.restype = ctypes.c_double
+                    _COREGRAPHICS_FN = fn
+                except Exception:
+                    _COREGRAPHICS_FN = None
+                finally:
+                    _COREGRAPHICS_TRIED = True
+    fn = _COREGRAPHICS_FN
+    if fn is None:
+        return None
+    try:
+        # kCGEventSourceStateCombinedSessionState = 0, kCGAnyInputEventType = 0xFFFFFFFF
+        idle = float(fn(0, 0xFFFFFFFF))
+        if math.isfinite(idle) and idle >= 0.0:
+            return idle
+    except Exception:
+        pass
+    return None
+
+
+def lower_process_priority(*, nice: int = 10, low_priority_io: bool = True) -> None:
+    """Best-effort CPU nice + macOS disk I/O throttling for background worker daemons."""
+    if hasattr(os, "nice") and nice > 0:
+        try:
+            cur = os.nice(0)
+            if cur < nice:
+                os.nice(nice - cur)
+        except OSError:
+            pass
+    if low_priority_io and sys.platform == "darwin":
+        try:
+            libc_path = ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib"
+            libc = ctypes.CDLL(libc_path)
+            setiopolicy = libc.setiopolicy_np
+            setiopolicy.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            setiopolicy.restype = ctypes.c_int
+            setiopolicy(_IOPOL_TYPE_DISK, _IOPOL_SCOPE_PROCESS, _IOPOL_THROTTLE)
+        except Exception:
+            pass
+
+
+class GPUPacer:
+    """Adaptive GPU duty-cycle pacer that yields between compute bursts while a desktop user is active.
+
+    When `idle_after_s > 0`, polls `idle_seconds_fn` (macOS HID idle seconds by default):
+    - Active desktop user (`idle_s < idle_after_s`): sleeps `elapsed * (1 - d) / d` (capped at
+      `max_sleep_s`) after each GPU burst so `WindowServer` retains smooth GPU and memory-bandwidth
+      access without long stutter freezes.
+    - Idle user (`idle_s >= idle_after_s`): sleeps 0s (100% full GPU throughput).
+    - No desktop sensor (`idle_s is None`): sleeps 0s when `idle_after_s > 0`.
+    When `idle_after_s == 0`, always enforces `active_duty_cycle` regardless of user idle state.
+    """
+
+    def __init__(
+        self,
+        active_duty_cycle: float = DEFAULT_MACOS_AGENT_GPU_DUTY_CYCLE,
+        *,
+        idle_after_s: float = DEFAULT_AGENT_IDLE_AFTER_S,
+        max_sleep_s: float = 0.35,
+        idle_poll_interval_s: float = 0.25,
+        idle_seconds_fn: Callable[[], float | None] | None = None,
+        cancel_event: threading.Event | None = None,
+        stop_event: threading.Event | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+    ):
+        self.active_duty_cycle = validate_gpu_duty_cycle(active_duty_cycle)
+        self.idle_after_s = validate_idle_after(idle_after_s)
+        self.max_sleep_s = max(0.0, float(max_sleep_s))
+        self.idle_poll_interval_s = max(0.0, float(idle_poll_interval_s))
+        self._idle_seconds_fn = idle_seconds_fn if idle_seconds_fn is not None else macos_user_idle_seconds
+        self._cancel_event = cancel_event
+        self._stop_event = stop_event
+        self._sleep_fn = sleep_fn
+        self._last_idle_check_at = -1.0
+        self._last_idle_val: float | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.active_duty_cycle < 1.0
+
+    def with_events(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> "GPUPacer":
+        return GPUPacer(
+            active_duty_cycle=self.active_duty_cycle,
+            idle_after_s=self.idle_after_s,
+            max_sleep_s=self.max_sleep_s,
+            idle_poll_interval_s=self.idle_poll_interval_s,
+            idle_seconds_fn=self._idle_seconds_fn,
+            cancel_event=cancel_event if cancel_event is not None else self._cancel_event,
+            stop_event=stop_event if stop_event is not None else self._stop_event,
+            sleep_fn=self._sleep_fn,
+        )
+
+    def _current_idle_seconds(self) -> float | None:
+        if self.idle_poll_interval_s > 0.0:
+            now = time.monotonic()
+            if self._last_idle_check_at >= 0.0 and (now - self._last_idle_check_at) < self.idle_poll_interval_s:
+                return self._last_idle_val
+            val = self._idle_seconds_fn()
+            self._last_idle_check_at = now
+            self._last_idle_val = val
+            return val
+        return self._idle_seconds_fn()
+
+    def is_user_active(self) -> bool:
+        if self.idle_after_s <= 0.0:
+            return True
+        idle_s = self._current_idle_seconds()
+        if idle_s is None:
+            return False
+        return idle_s < self.idle_after_s
+
+    def sleep_duration_for(self, elapsed_s: float) -> float:
+        if not self.enabled or not math.isfinite(elapsed_s) or elapsed_s <= 0.0:
+            return 0.0
+        if not self.is_user_active():
+            return 0.0
+        d = self.active_duty_cycle
+        return min(self.max_sleep_s, elapsed_s * (1.0 - d) / d)
+
+    def _is_cancelled(self) -> bool:
+        return bool(
+            (self._cancel_event is not None and self._cancel_event.is_set())
+            or (self._stop_event is not None and self._stop_event.is_set())
+        )
+
+    def pace(self, elapsed_s: float) -> float:
+        """Sleep proportionally to `elapsed_s` if pacing is active; returns seconds slept."""
+        if self._is_cancelled():
+            return 0.0
+        wait_s = self.sleep_duration_for(elapsed_s)
+        if wait_s <= 0.0:
+            return 0.0
+        if self._sleep_fn is not None:
+            self._sleep_fn(wait_s)
+            return wait_s
+        if self._cancel_event is None and self._stop_event is None:
+            time.sleep(wait_s)
+            return wait_s
+        deadline = time.monotonic() + wait_s
+        while True:
+            if self._is_cancelled():
+                return max(0.0, wait_s - max(0.0, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return wait_s
+            slice_s = min(remaining, 0.05) if (self._cancel_event is not None and self._stop_event is not None) else remaining
+            primary = self._cancel_event if self._cancel_event is not None else self._stop_event
+            assert primary is not None
+            if primary.wait(timeout=slice_s):
+                return max(0.0, wait_s - max(0.0, deadline - time.monotonic()))
+
+
+def pacer_from_env() -> GPUPacer | None:
+    """Build a `GPUPacer` only when `VARROVOX_GPU_DUTY_CYCLE` is explicitly set below 1.0."""
+    raw_duty = env_get("GPU_DUTY_CYCLE", "").strip()
+    if not raw_duty:
+        return None
+    duty = validate_gpu_duty_cycle(raw_duty)
+    if duty >= 1.0:
+        return None
+    raw_idle = env_get("IDLE_AFTER", "").strip()
+    idle_after = validate_idle_after(raw_idle) if raw_idle else DEFAULT_AGENT_IDLE_AFTER_S
+    return GPUPacer(active_duty_cycle=duty, idle_after_s=idle_after)

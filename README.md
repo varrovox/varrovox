@@ -81,9 +81,9 @@ make build                       # compiles web/ SPA (embedded into Go) -> bin/v
 
 > **Linux CPU / Intel Arc source builds:** On Linux `x86_64`, `uv sync` installs PyPI's CUDA-enabled PyTorch wheels (~3.5+ GB). For a smaller CPU-only or Intel Arc XPU `.venv`, install `torch` from `https://download.pytorch.org/whl/cpu` (or `/whl/xpu`) as shown in [Dockerfile](Dockerfile), then invoke `.venv/bin/varrovox ...` or `uv run --no-sync varrovox ...` so `uv run` does not re-sync PyPI's CUDA wheel from `uv.lock`.
 
-> **Re-syncing Python dependencies:** `uv sync` removes unlisted packages (such as `en_core_web_sm` or `mlx`) by default; use `uv sync --inexact` after `git pull`, or re-run the spaCy download step.
+> **Re-syncing Python dependencies:** `uv sync` removes unlisted packages (such as `en_core_web_sm`) by default; use `uv sync --inexact` (or `uv sync --extra mlx --inexact` on Apple Silicon) after `git pull`, or re-run the spaCy download step.
 
-> **Apple Silicon acceleration:** Install `mlx` and `mlx-audio` into `.venv/` (`uv pip install mlx mlx-audio`) to automatically enable Varrovox's fused Metal MLX Kokoro backend (~65× real time on Apple M4 Pro, ~2× faster than PyTorch MPS). Override any accelerator via `VARROVOX_DEVICE=mlx|cuda|xpu|mps|cpu`.
+> **Apple Silicon acceleration:** Sync with the optional `mlx` extra (`uv sync --extra mlx --inexact`) to automatically enable Varrovox's fused Metal MLX Kokoro backend (~65× real time on Apple M4 Pro, ~2× faster than PyTorch MPS). Override any accelerator via `VARROVOX_DEVICE=mlx|cuda|xpu|mps|cpu`, or tune the Metal buffer cache limit via `VARROVOX_MLX_CACHE_LIMIT_MB` (default `256`).
 
 ---
 
@@ -92,7 +92,7 @@ make build                       # compiles web/ SPA (embedded into Go) -> bin/v
 Run the always-on server on a low-power NAS or mini-PC and transparently offload Kokoro chapter rendering to a faster workstation or Mac laptop—with automatic fallback to the local worker whenever the remote machine sleeps or disconnects.
 
 1. Set a random secret `VARROVOX_WORKER_TOKEN` on the server (when unset, `/worker/*` stays disabled / `404`). If the server runs under default [docker-compose.yml](docker-compose.yml) (which binds `127.0.0.1:8080`), expose port `8080` on your LAN/Tailscale IP or reverse-proxy `/worker/*` over HTTPS so the remote worker can reach it.
-2. On the faster machine, install **Python 3.12** (`uv`), **`ffmpeg`**, and **`espeak-ng`**, clone the repo, and set up `.venv` (`uv sync` + `uv run python -m spacy download en_core_web_sm`, plus `uv pip install mlx mlx-audio` on Apple Silicon). Then start the outbound pull-based agent:
+2. On the faster machine, install **Python 3.12** (`uv`), **`ffmpeg`**, and **`espeak-ng`**, clone the repo, and set up `.venv` (`uv sync --extra mlx` on Apple Silicon or `uv sync` elsewhere, plus `uv run python -m spacy download en_core_web_sm`). Then start the outbound pull-based agent:
 
 ```bash
 export VARROVOX_WORKER_TOKEN="<your-32-byte-token>"   # or pass --token-file ~/.config/varrovox/worker.token
@@ -101,7 +101,7 @@ uv run varrovox agent \
   --ac-only
 ```
 
-- Uses `caffeinate -i` only while actively rendering on macOS, pauses on battery with `--ac-only` (macOS only; Linux hosts default to always-on), and unloads Kokoro weights after `--idle-timeout` (default `300s`).
+- Uses `caffeinate -i` only while actively rendering on macOS, pauses on battery with `--ac-only` (macOS only; Linux hosts default to always-on), lowers background CPU/disk I/O priority, adaptively paces GPU usage on macOS while you are actively using the machine (`--gpu-duty-cycle 0.45`, ramping back to 100% after `--idle-after 60` seconds of inactivity; pass `--gpu-duty-cycle 1.0` to disable), and unloads Kokoro weights after `--idle-timeout` (default `300s`).
 - A ready-to-edit macOS `launchd` template is included at [contrib/com.varrovox.agent.plist](contrib/com.varrovox.agent.plist).
 
 ---

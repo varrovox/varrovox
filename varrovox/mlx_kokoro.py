@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
@@ -33,6 +35,11 @@ from .device import KOKORO_REPO, hf_download_cached, parse_voice_spec
 _MLX_AVAILABLE: bool | None = None
 _BILSTM_KERNEL = None
 _FAST_MODULE_CLASSES: tuple | None = None
+
+# Default MLX Metal buffer recycling cache ceiling (MiB). Kokoro-82M chunks have variable
+# phoneme/frame lengths (`sum(pred_dur)`), so leaving MLX's cache at its ~75%-of-RAM default
+# causes dead unrecycled buffers to accumulate into multi-GB swap pressure on desktop Macs.
+DEFAULT_MLX_CACHE_LIMIT_MB = 256
 
 # Fused 1024-thread Metal BiLSTM kernel for Kokoro's hidden_size=256 BiLSTMs.
 # Grid: (1024, 2, B) -> tg.y=0 runs forward (0..T-1), tg.y=1 runs backward (T-1..0) in parallel.
@@ -122,6 +129,37 @@ def _get_bilstm_kernel():
             source=_BILSTM_H256_SOURCE,
         )
     return _BILSTM_KERNEL
+
+
+def configure_mlx_memory_limits() -> int | None:
+    """Cap MLX's Metal buffer cache so variable-length chunks don't balloon into swap.
+
+    Controlled by `VARROVOX_MLX_CACHE_LIMIT_MB` (default: 256 MiB; set to `unlimited`
+    or `none` to leave MLX's system default untouched, or `0` to disable buffer caching).
+    Returns the configured byte limit, or `None` if left uncapped / unavailable.
+    """
+    raw = env_get("MLX_CACHE_LIMIT_MB", str(DEFAULT_MLX_CACHE_LIMIT_MB)).strip().lower()
+    if raw in ("unlimited", "none", "off", "-1"):
+        return None
+    try:
+        mb = float(raw)
+    except ValueError:
+        mb = float(DEFAULT_MLX_CACHE_LIMIT_MB)
+    if mb < 0:
+        return None
+    limit_bytes = int(round(mb * 1024 * 1024))
+    try:
+        import mlx.core as mx
+
+        if hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(limit_bytes)
+        elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
+            mx.metal.set_cache_limit(limit_bytes)
+        else:
+            return None
+        return limit_bytes
+    except Exception:
+        return None
 
 
 def _resolve_vocoder_dtype():
@@ -355,6 +393,7 @@ class MLXKokoroModel:
     """Optimized hybrid FP32-frontend / FP16-vocoder Kokoro-82M wrapper on Apple MLX."""
 
     device = "mlx"
+    _supports_stage_pacing = True
 
     def __init__(self, repo_id: str = KOKORO_REPO):
         import mlx.core as mx
@@ -362,6 +401,7 @@ class MLXKokoroModel:
         from mlx_audio.tts.models.kokoro.istftnet import ConvWeighted, leaky_relu
         from mlx_audio.tts.models.kokoro.kokoro import Model, ModelConfig
 
+        configure_mlx_memory_limits()
         self.repo_id = repo_id
         self._frontend_dt = mx.float32
         self._vocoder_dt = _resolve_vocoder_dtype()
@@ -406,8 +446,21 @@ class MLXKokoroModel:
         self.vocab: dict[str, int] = dict(model.vocab)
         self.context_length: int = int(model.context_length)
 
-    def infer(self, phonemes: str, pack, speed: float = 1.0) -> tuple[np.ndarray, list[int]]:
-        """Synthesize one `<=510`-phoneme chunk and return `(audio_float32, pred_dur_ints)`."""
+    def infer(
+        self,
+        phonemes: str,
+        pack,
+        speed: float = 1.0,
+        *,
+        on_stage_done: Callable[[float], None] | None = None,
+    ) -> tuple[np.ndarray, list[int]]:
+        """Synthesize one `<=510`-phoneme chunk and return `(audio_float32, pred_dur_ints)`.
+
+        Evaluates in bounded pipeline stages (rather than one monolithic Metal graph) to
+        reduce peak GPU memory and give macOS `WindowServer` regular preemption points.
+        When `on_stage_done` is provided, invokes `on_stage_done(stage_elapsed_s)` after
+        each stage completes so background daemons can pace GPU duty cycle smoothly.
+        """
         import mlx.core as mx
 
         ps = phonemes[:510]
@@ -441,6 +494,16 @@ class MLXKokoroModel:
         vdt = self._vocoder_dt
         lrelu = self._leaky_relu
 
+        stage_t0 = time.monotonic()
+
+        def _eval_stage(*arrays) -> None:
+            nonlocal stage_t0
+            mx.eval(*arrays)
+            if on_stage_done is not None:
+                elapsed = time.monotonic() - stage_t0
+                on_stage_done(elapsed)
+                stage_t0 = time.monotonic()
+
         # Stage A: BERT + duration predictor + text encoder (FP32)
         bert_dur, _ = model.bert(input_ids, attention_mask=mx.ones((1, T_tok), dtype=mx.int32))
         d_en = model.bert_encoder(bert_dur).transpose(0, 2, 1)
@@ -451,7 +514,7 @@ class MLXKokoroModel:
         duration = mx.nan_to_num(duration, nan=1.0, posinf=100.0, neginf=1.0)
         pred_dur = mx.clip(mx.round(duration), a_min=1, a_max=100).astype(mx.int32)[0]
         t_en = model.text_encoder(input_ids, input_lengths, text_mask)
-        mx.eval(pred_dur, d, t_en)
+        _eval_stage(pred_dur, d, t_en)
 
         counts = [int(c) for c in pred_dur.tolist()]
         idx_np = np.repeat(np.arange(T_tok, dtype=np.int32), counts)
@@ -459,27 +522,36 @@ class MLXKokoroModel:
             return np.zeros(0, dtype=np.float32), counts
         idx_mx = mx.array(idx_np)
 
-        # Stage B: Gather alignment + F0/N prediction (FP32)
+        # Stage B: Gather alignment + F0/N prediction + harmonic source STFT (FP32)
         en = d[:, idx_mx, :].transpose(0, 2, 1)
         asr = t_en[:, :, idx_mx].astype(vdt)
+        del d, t_en, idx_mx
         F0_pred, N_pred = model.predictor.F0Ntrain(en, s)
+        del en
 
-        # Harmonic source + analysis STFT in FP32
         F0_fp32 = F0_pred.astype(mx.float32)
         f0_up = gen.f0_upsamp(F0_fp32[:, None].transpose(0, 2, 1))
+        del F0_fp32
         har_source, _, _ = gen.m_source(f0_up)
+        del f0_up
         har_source = mx.squeeze(har_source.transpose(0, 2, 1), axis=1)
         har_spec, har_phase = gen.stft.transform(har_source)
+        del har_source
         har = mx.concatenate([har_spec, har_phase], axis=1).swapaxes(2, 1).astype(vdt)
+        del har_spec, har_phase
+        _eval_stage(F0_pred, N_pred, har, asr)
 
-        # Stage C: ISTFTNet Decoder + Generator conv body (FP16 by default)
+        # Stage C1: ISTFTNet Decoder (FP16 by default)
         F0_v = F0_pred.astype(vdt)
         N_v = N_pred.astype(vdt)
+        del F0_pred, N_pred
         F0_c = dec.F0_conv(F0_v[:, None, :].swapaxes(2, 1), mx.conv1d).swapaxes(2, 1)
         N_c = dec.N_conv(N_v[:, None, :].swapaxes(2, 1), mx.conv1d).swapaxes(2, 1)
+        del F0_v, N_v
         x = mx.concatenate([asr, F0_c, N_c], axis=1)
         x = dec.encode(x, s_dec)
         asr_res = dec.asr_res[0](asr.swapaxes(2, 1), mx.conv1d).swapaxes(2, 1)
+        del asr
         res = True
         for block in dec.decode:
             if res:
@@ -487,7 +559,11 @@ class MLXKokoroModel:
             x = block(x, s_dec)
             if hasattr(block, "upsample_type") and block.upsample_type != "none":
                 res = False
+        del asr_res, F0_c, N_c
+        _eval_stage(x)
 
+        # Stage C2: Generator upsampling + dilated ResBlocks (flush per stage / final resblock
+        # so no single Metal command buffer hogs the GPU for hundreds of milliseconds)
         for i in range(gen.num_upsamples):
             x = lrelu(x, negative_slope=0.1)
             x_source = gen.noise_convs[i](har).swapaxes(2, 1)
@@ -500,11 +576,23 @@ class MLXKokoroModel:
             if i == gen.num_upsamples - 1:
                 x = gen.reflection_pad(x)
             x = x + x_source
+            del x_source
+            is_last_up = i == gen.num_upsamples - 1
+            if is_last_up:
+                har = None
+                _eval_stage(x)
             xs = None
             for j in range(gen.num_kernels):
                 r = gen.resblocks[i * gen.num_kernels + j](x, s_dec)
                 xs = r if xs is None else xs + r
+                del r
+                if is_last_up:
+                    _eval_stage(xs)
             x = xs * (1.0 / gen.num_kernels)
+            del xs
+            if not is_last_up:
+                _eval_stage(x)
+        del har
 
         x = lrelu(x, negative_slope=0.01)
         post = gen.conv_post(x.swapaxes(2, 1), mx.conv1d).swapaxes(2, 1).astype(mx.float32)
@@ -513,5 +601,5 @@ class MLXKokoroModel:
         spec = mx.exp(post[:, : gen.post_n_fft // 2 + 1, :])
         phase = mx.sin(post[:, gen.post_n_fft // 2 + 1 :, :])
         audio = gen.stft.inverse(spec, phase)[0, 0]
-        mx.eval(audio)
+        _eval_stage(audio)
         return np.array(audio, dtype=np.float32), counts
