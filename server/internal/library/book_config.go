@@ -549,6 +549,32 @@ func (s *Service) ClearExternalAlignmentOnDisk(slug string) error {
 	return nil
 }
 
+// ClearBorrowedSeriesOnDisk removes a series value from book.toml when it matches
+// a series that was copied onto an EPUB from a now-unlinked external audiobook.
+func (s *Service) ClearBorrowedSeriesOnDisk(slug, borrowedSeries string) error {
+	if strings.TrimSpace(borrowedSeries) == "" {
+		return nil
+	}
+	dir, err := s.BookDir(slug)
+	if err != nil {
+		return err
+	}
+	tomlPath := filepath.Join(dir, "book.toml")
+	cur, err := ReadBookToml(tomlPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !strings.EqualFold(strings.TrimSpace(cur.Series), strings.TrimSpace(borrowedSeries)) {
+		return nil
+	}
+	cur.Series = ""
+	cur.SeriesIndex = 0
+	return writeBookToml(tomlPath, cur)
+}
+
 const maxPauseSeconds = 30.0
 
 func sanitizePauseConfig(p PauseConfig) (PauseConfig, error) {

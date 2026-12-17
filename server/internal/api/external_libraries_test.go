@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -843,6 +844,149 @@ func TestExternalMatchAcceptLinkUnlinkAndZeroCopyAlign(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/final-empire/align", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("POST align with 1 offline track = %d, want 409 (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUnlinkRestoresAudiobookMetadataCoverAndClearsBorrowedSeries(t *testing.T) {
+	outer := t.TempDir()
+	ebooksRoot := filepath.Join(outer, "ebooks")
+	audioRoot := filepath.Join(outer, "audiobooks")
+	epubDir := filepath.Join(ebooksRoot, "Homer", "The Odyssey (5)")
+	audioDir := filepath.Join(audioRoot, "Homer, Emily Wilson - translator", "The Odyssey")
+	_ = os.MkdirAll(epubDir, 0o755)
+	_ = os.MkdirAll(audioDir, 0o755)
+
+	// Minimal valid EPUB with NO series in its own OPF metadata (Fagles translation)
+	epubPath := filepath.Join(epubDir, "The Odyssey - Homer.epub")
+	{
+		f, err := os.Create(epubPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		add := func(name, body string) {
+			w, _ := zw.Create(name)
+			_, _ = w.Write([]byte(body))
+		}
+		add("mimetype", "application/epub+zip")
+		add("META-INF/container.xml", `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)
+		add("content.opf", `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>The Odyssey</dc:title><dc:creator>Homer</dc:creator><dc:subject>Fagles</dc:subject><dc:date>1996</dc:date></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>`)
+		add("ch1.xhtml", `<html><body><p>Sing to me of the man, Muse.</p></body></html>`)
+		_ = zw.Close()
+		_ = f.Close()
+	}
+
+	audioPath := filepath.Join(audioDir, "The Odyssey - Audible Iliad & Odyssey, Book 2.m4b")
+	_ = os.WriteFile(audioPath, []byte("fake-m4b-audio-bytes"), 0o644)
+	// Valid 1x1 PNG sidecar cover for the audiobook
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+		0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+		0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+		0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	_ = os.WriteFile(filepath.Join(audioDir, "cover.png"), pngBytes, 0o644)
+
+	srv, sc, _ := newExternalTestServer(t, outer)
+	sc.ProbeTrack = func(_ context.Context, p string) (*scanner.ProbedTrack, error) {
+		return &scanner.ProbedTrack{
+			Path:       p,
+			Ext:        ".m4b",
+			Codec:      "aac",
+			DurationMS: 48751710,
+			Tags: map[string]string{
+				"album":        "The Odyssey",
+				"album_artist": "Homer",
+				"composer":     "Claire Danes",
+				"series":       "Audible Iliad & Odyssey",
+				"series-part":  "2",
+				"date":         "2018",
+				"genre":        "Classics",
+				"description":  "Translated by Emily Wilson.",
+			},
+		}, nil
+	}
+	if err := sc.SeedEnvRoots([]string{ebooksRoot}, []string{audioRoot}, nil, false, false); err != nil {
+		t.Fatal(err)
+	}
+	roots, _ := srv.DB.ListLibraryRoots()
+	var epRootID, auRootID string
+	for _, r := range roots {
+		if r.Kind == "ebooks" {
+			epRootID = r.ID
+		} else {
+			auRootID = r.ID
+		}
+	}
+
+	_ = srv.DB.UpsertBook(db.BookRow{
+		Slug: "the-odyssey", Title: "The Odyssey", Author: "Homer", Genre: "Fagles", Year: 1996,
+		CoverPath: "cover.jpg", Origin: "external", HasEPUB: true, EpubExtracted: true, AudioSource: "tts",
+	})
+	_ = srv.DB.UpsertBookSource(db.BookSourceRow{
+		ID: "src-od-ep", BookSlug: "the-odyssey", RootID: epRootID, MediaKind: "epub", SourcePath: epubPath,
+	})
+	_ = srv.DB.UpsertBook(db.BookRow{
+		Slug: "the-odyssey-homer", Title: "The Odyssey", Author: "Homer", Narrator: "Claire Danes",
+		Series: "Audible Iliad & Odyssey", SeriesIndex: 2, Genre: "Classics", Year: 2018,
+		Origin: "external", HasEPUB: false, HasAlignment: true, AudioSource: "imported",
+		ChapterCount: 28, RenderedChapters: 28, TotalDurationMS: 48751710,
+	})
+	_ = srv.DB.UpsertBookSource(db.BookSourceRow{
+		ID: "src-od-au", BookSlug: "the-odyssey-homer", RootID: auRootID, MediaKind: "audiobook", SourcePath: audioPath, FastFingerprint: "fp-odyssey-wilson",
+	})
+	_ = srv.DB.ReplaceBookAudioTracks("the-odyssey-homer", []db.BookAudioTrackRow{
+		{BookSlug: "the-odyssey-homer", TrackID: "t000", TrackIndex: 0, SourcePath: audioPath, Ext: ".m4b", Codec: "aac", DurationMS: 48751710},
+	})
+
+	// Merge them (copies audiobook series "Audible Iliad & Odyssey" onto the-odyssey EPUB)
+	if err := srv.DB.MergeExternalAudioIntoEPUB("the-odyssey", "the-odyssey-homer", false, "match-od", 0.98, "Exact author & title match"); err != nil {
+		t.Fatalf("MergeExternalAudioIntoEPUB: %v", err)
+	}
+	// Simulate extracted book.toml carrying the borrowed series
+	bdir := filepath.Join(srv.Lib.BooksDir, "the-odyssey")
+	_ = os.MkdirAll(bdir, 0o755)
+	_ = os.WriteFile(filepath.Join(bdir, "book.toml"), []byte("title = \"The Odyssey\"\nauthor = \"Homer\"\nseries = \"Audible Iliad & Odyssey\"\nnarrator = \"Claire Danes\"\naudio_source = \"imported\"\n"), 0o644)
+
+	// Unlink via API
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/books/the-odyssey/unlink", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST unlink = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		AudioSlug string `json:"audio_slug"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.AudioSlug != "the-odyssey-homer" {
+		t.Fatalf("audio_slug = %q, want the-odyssey-homer", resp.AudioSlug)
+	}
+
+	// Restored audiobook must have its own re-probed metadata & thumbnail (NOT Fagles / 1996 / blank cover!)
+	au, _ := srv.DB.GetBook("the-odyssey-homer")
+	if au == nil {
+		t.Fatal("missing restored audiobook")
+	}
+	if au.Genre != "Classics" || au.Year != 2018 || au.Narrator != "Claire Danes" || au.Series != "Audible Iliad & Odyssey" {
+		t.Fatalf("restored audiobook did not re-probe own metadata: genre=%q year=%d narrator=%q series=%q", au.Genre, au.Year, au.Narrator, au.Series)
+	}
+	if !strings.HasPrefix(au.CoverPath, "@cache/covers/") {
+		t.Fatalf("expected restored audiobook to recover cached cover thumbnail, got %q", au.CoverPath)
+	}
+	if !strings.Contains(au.Description, "Emily Wilson") {
+		t.Fatalf("expected restored audiobook description from tags, got %q", au.Description)
+	}
+
+	// Unlinked EPUB must have the audiobook-borrowed "Audible Iliad & Odyssey" series cleared!
+	ep, _ := srv.DB.GetBook("the-odyssey")
+	if ep == nil || ep.Series != "" {
+		t.Fatalf("expected borrowed series cleared from unlinked EPUB, got %+v", ep)
+	}
+	if links, _ := srv.DB.ListBookSeriesLinksForBook("the-odyssey"); len(links) != 0 {
+		t.Fatalf("expected no remaining series links on unlinked EPUB, got %+v", links)
 	}
 }
 

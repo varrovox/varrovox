@@ -1105,41 +1105,51 @@ func (s *Server) handleUnlinkBook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("book %q has no linked external audiobook to unlink", slug))
 		return
 	}
-	chaptersMeta, totalDur := scanner.BuildChapterMetaFromTracks(tracks)
+	var audioSrc, epubSrc *db.BookSourceRow
+	if srcs, sErr := s.DB.ListBookSourcesForBook(slug); sErr == nil {
+		for i := range srcs {
+			switch srcs[i].MediaKind {
+			case "audiobook":
+				if audioSrc == nil {
+					audioSrc = &srcs[i]
+				}
+			case "epub":
+				if epubSrc == nil {
+					epubSrc = &srcs[i]
+				}
+			}
+		}
+	}
 
+	var audioRow db.BookRow
 	newAudioSlug := ""
 	if s.Scanner != nil {
 		newAudioSlug = s.Scanner.AllocateStandaloneAudioSlug(slug, epubBook.Title, epubBook.Author)
+		audioRow = s.Scanner.ProbeStandaloneAudiobookRow(r.Context(), newAudioSlug, tracks, audioSrc, *epubBook)
 	} else {
+		chaptersMeta, totalDur := scanner.BuildChapterMetaFromTracks(tracks)
 		newAudioSlug = slug + "-audiobook"
-	}
-
-	// Only reuse cached covers (@cache/covers/...); never copy a book-relative cover.jpg path that doesn't exist for newAudioSlug.
-	audioCover := ""
-	if strings.HasPrefix(epubBook.CoverPath, "@cache/") {
-		audioCover = epubBook.CoverPath
-	}
-
-	audioRow := db.BookRow{
-		Slug:             newAudioSlug,
-		Title:            epubBook.Title,
-		Author:           epubBook.Author,
-		Series:           epubBook.Series,
-		SeriesIndex:      epubBook.SeriesIndex,
-		Narrator:         epubBook.Narrator,
-		AudioSource:      "imported",
-		Origin:           "external",
-		Year:             epubBook.Year,
-		Genre:            epubBook.Genre,
-		CoverPath:        audioCover,
-		HasEPUB:          false,
-		EpubExtracted:    false,
-		HasAlignment:     len(chaptersMeta) > 0,
-		ChapterCount:     len(chaptersMeta),
-		RenderedChapters: len(chaptersMeta),
-		TotalDurationMS:  totalDur,
-		ChaptersMeta:     chaptersMeta,
-		Tags:             epubBook.Tags,
+		audioCover := ""
+		if strings.HasPrefix(epubBook.CoverPath, "@cache/") {
+			audioCover = epubBook.CoverPath
+		}
+		audioRow = db.BookRow{
+			Slug:             newAudioSlug,
+			Title:            epubBook.Title,
+			Author:           epubBook.Author,
+			Narrator:         epubBook.Narrator,
+			AudioSource:      "imported",
+			Origin:           "external",
+			CoverPath:        audioCover,
+			HasEPUB:          false,
+			EpubExtracted:    false,
+			HasAlignment:     len(chaptersMeta) > 0,
+			ChapterCount:     len(chaptersMeta),
+			RenderedChapters: len(chaptersMeta),
+			TotalDurationMS:  totalDur,
+			ChaptersMeta:     chaptersMeta,
+			Tags:             epubBook.Tags,
+		}
 	}
 
 	if err := s.DB.UnlinkExternalAudioFromEPUB(slug, newAudioSlug, audioRow, ""); err != nil {
@@ -1148,6 +1158,14 @@ func (s *Server) handleUnlinkBook(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.Lib.ClearExternalAlignmentOnDisk(slug); err != nil {
 		log.Printf("[libraries] clear external alignment on %s: %v", slug, err)
+	}
+	if s.Scanner != nil && s.Scanner.ShouldClearBorrowedEPUBSeries(epubBook, epubSrc, audioRow.Series) {
+		if err := s.Lib.ClearBorrowedSeriesOnDisk(slug, audioRow.Series); err != nil {
+			log.Printf("[libraries] clear borrowed series on disk for %s: %v", slug, err)
+		}
+		if err := s.DB.ClearBookScanSeries(slug); err != nil {
+			log.Printf("[libraries] clear borrowed scan series in DB for %s: %v", slug, err)
+		}
 	}
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	detail, _ := s.Lib.GetBookDetail(slug)

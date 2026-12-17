@@ -922,12 +922,12 @@ func (d *DB) UnlinkExternalAudioFromEPUB(epubSlug, newAudioSlug string, audioRow
 	audioRow.UpdatedAt = now
 	if _, err := tx.Exec(`
 		INSERT INTO books (
-			slug, title, subtitle, author, series, series_index, narrator, audio_source, origin, year, genre, isbn, voice, lang, speed,
+			slug, title, subtitle, author, series, series_index, narrator, audio_source, origin, year, genre, description, isbn, voice, lang, speed,
 			cover_path, epub_sha256, epub_md5, epub_partial_md5, has_epub, epub_extracted, is_legacy, has_scan, has_alignment, has_m4b, has_readaloud,
 			hidden, missing, chapter_count, rendered_chapters, total_duration_ms, scan_unknowns, tags_json, chapters_json, added_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		audioRow.Slug, audioRow.Title, audioRow.Subtitle, audioRow.Author, audioRow.Series, audioRow.SeriesIndex, audioRow.Narrator, audioRow.AudioSource, audioRow.Origin, audioRow.Year, audioRow.Genre, audioRow.ISBN, audioRow.Voice, audioRow.Lang, audioRow.Speed,
+		audioRow.Slug, audioRow.Title, audioRow.Subtitle, audioRow.Author, audioRow.Series, audioRow.SeriesIndex, audioRow.Narrator, audioRow.AudioSource, audioRow.Origin, audioRow.Year, audioRow.Genre, audioRow.Description, audioRow.ISBN, audioRow.Voice, audioRow.Lang, audioRow.Speed,
 		audioRow.CoverPath, audioRow.EpubSHA256, audioRow.EpubMD5, audioRow.EpubPartialMD5, 0, 0, 0, 0, boolToInt(audioRow.HasAlignment), 0, 0,
 		0, 0, audioRow.ChapterCount, audioRow.RenderedChapters, audioRow.TotalDurationMS, 0,
 		encodeNormalizedStringSlice(audioRow.Tags), encodeChaptersMeta(audioRow.ChaptersMeta), audioRow.AddedAt, audioRow.UpdatedAt,

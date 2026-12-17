@@ -67,6 +67,10 @@ from .text import parse_script_blocks
 
 _UNINDEXED_SEEK_EXTS = {".mp3", ".aac"}
 _UNINDEXED_SEEK_CODECS = {"mp3", "aac_latm"}
+MIN_OVERALL_MATCH_PCT = 70.0
+MIN_SINGLE_CHAPTER_SPAN_MATCH_PCT = 85.0
+MIN_AUDIO_COVERAGE_PCT = 35.0
+MIN_AUDIO_COVERAGE_CHECK_MS = 10 * 60_000
 
 
 def _load_book_segments(book: Book) -> tuple[list[BookSegment], list[str]]:
@@ -463,6 +467,65 @@ def _chapter_done_event(
     }
 
 
+def _validate_alignment_quality(
+    timings: list[_ChapterTiming],
+    windows: list[tuple[int, int]],
+    total_audio_ms: int,
+    word_times: dict[int, tuple[int, int]],
+    *,
+    min_match_pct: float = MIN_OVERALL_MATCH_PCT,
+) -> tuple[float, float]:
+    """Validate that alignment represents a genuine same-edition match before writing outputs.
+
+    Catches different translations (typically 25-66% shared words), unmarked abridged editions,
+    and illustrated/excerpt EPUBs where only a tiny fraction of a long audiobook matches.
+    Returns `(overall_match_pct, audio_coverage_pct)`.
+    """
+    total_book_words = sum(ct.total_words for ct in timings)
+    total_matched_words = sum(ct.matched_words for ct in timings)
+    overall_match_pct = round(100.0 * total_matched_words / total_book_words, 1) if total_book_words else 0.0
+    aligned_audio_ms = sum(max(0, we - ws) for ws, we in windows)
+    audio_coverage_pct = (
+        round(min(100.0, 100.0 * aligned_audio_ms / total_audio_ms), 1)
+        if total_audio_ms > 0
+        else 100.0
+    )
+
+    if min_match_pct > 0 and total_book_words >= 50 and overall_match_pct < min_match_pct:
+        # Allow a single-chapter EPUB whose spoken body matched verbatim (>=85% inside its matched span)
+        # while unread front/back matter (e.g. an Appendix in the same HTML file) lowered the whole-file %.
+        single_ch_appendix_ok = False
+        if len(timings) == 1 and audio_coverage_pct >= 80.0:
+            ct0 = timings[0]
+            matched_wis = [
+                wi
+                for seg, _, _, _ in ct0.raw_segments
+                for wi in range(seg.word_start, seg.word_end)
+                if wi in word_times
+            ]
+            if matched_wis:
+                span_words = matched_wis[-1] - matched_wis[0] + 1
+                if span_words >= 50 and (100.0 * ct0.matched_words / span_words) >= MIN_SINGLE_CHAPTER_SPAN_MATCH_PCT:
+                    single_ch_appendix_ok = True
+        if not single_ch_appendix_ok:
+            raise RuntimeError(
+                f"Alignment match too low ({overall_match_pct:.1f}% word match across "
+                f"{len(timings)} chapter(s), minimum {min_match_pct:.0f}%). "
+                f"The audiobook and EPUB are likely different translations, an abridged edition, "
+                f"or different books. Unlink them and pair matching editions."
+            )
+
+    if min_match_pct > 0 and total_audio_ms >= MIN_AUDIO_COVERAGE_CHECK_MS and audio_coverage_pct < MIN_AUDIO_COVERAGE_PCT:
+        raise RuntimeError(
+            f"Aligned text covers only {audio_coverage_pct:.1f}% of the audiobook "
+            f"({aligned_audio_ms / 60000:.1f} min of {total_audio_ms / 60000:.1f} min, "
+            f"{total_matched_words} matched words across {len(timings)} chapter(s)). "
+            f"The EPUB may be an illustrated/image-heavy edition, excerpt, or different edition from the audiobook."
+        )
+
+    return overall_match_pct, audio_coverage_pct
+
+
 def align_book(
     book: Book,
     audio_inputs: list[Path],
@@ -474,6 +537,7 @@ def align_book(
     use_cache: bool = True,
     zero_copy: bool = False,
     track_ids: list[str] | None = None,
+    min_match_pct: float = MIN_OVERALL_MATCH_PCT,
     json_progress: bool = False,
     emit: Callable[[dict], None] | None = None,
     transcriber: CTCTranscriber | None = None,
@@ -601,6 +665,13 @@ def align_book(
     match_wall = time.time() - t_match0
 
     windows = _compute_chapter_audio_windows(timings, probe.tracks)
+    overall_match_pct, audio_coverage_pct = _validate_alignment_quality(
+        timings,
+        windows,
+        probe.total_duration_ms,
+        word_times,
+        min_match_pct=min_match_pct,
+    )
     total_timings = len(timings)
     aligned_chapters: list[dict] = []
     chapter_reports: list[dict] = []
@@ -740,9 +811,6 @@ def align_book(
     write_alignment(book.alignment_path, align_doc)
 
     total_wall = time.time() - t_start
-    total_book_words = sum(ct.total_words for ct in timings)
-    total_matched_words = sum(ct.matched_words for ct in timings)
-    overall_match_pct = round(100.0 * total_matched_words / total_book_words, 1) if total_book_words else 0.0
     aligned_idxs = {ct.chapter_idx for ct in timings}
     unaligned_chapters = [
         {"index": i + 1, "title": ch["title"], "file": ch["file"]}
@@ -761,6 +829,7 @@ def align_book(
         "total_chapters": len(book.chapters),
         "unaligned_chapters": unaligned_chapters,
         "audio_s": round(probe.total_duration_ms / 1000.0, 2),
+        "audio_coverage_pct": audio_coverage_pct,
         "asr_wall_s": round(asr_wall, 2),
         "match_wall_s": round(match_wall, 2),
         "wall_s": round(total_wall, 2),

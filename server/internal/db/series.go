@@ -608,6 +608,42 @@ func (d *DB) SetBookSeriesMemberships(bookSlug string, inputs []BookSeriesInput)
 	return tx.Commit()
 }
 
+// ClearBookScanSeries removes non-manual (scan-derived) series memberships from a book without
+// locking the "series" field, updates books.series/series_index to any remaining manual series
+// (or empty), and prunes any auto-created series left empty.
+func (d *DB) ClearBookScanSeries(bookSlug string) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM book_series WHERE book_slug = ? AND source != 'manual'`, bookSlug); err != nil {
+		return err
+	}
+	var primaryName string
+	var primarySeq float64
+	err = tx.QueryRow(`
+		SELECT s.name, bs.sequence
+		FROM book_series bs
+		JOIN series s ON s.id = bs.series_id
+		WHERE bs.book_slug = ?
+		ORDER BY bs.is_primary DESC, s.sort_name COLLATE NOCASE ASC
+		LIMIT 1
+	`, bookSlug).Scan(&primaryName, &primarySeq)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE books SET series = ?, series_index = ?, updated_at = ? WHERE slug = ?`,
+		primaryName, primarySeq, nowUTC(), bookSlug); err != nil {
+		return err
+	}
+	if err := pruneEmptyAutoSeriesTx(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func scanBookSeriesLinks(rows *sql.Rows) ([]BookSeriesLink, error) {
 	out := []BookSeriesLink{}
 	for rows.Next() {

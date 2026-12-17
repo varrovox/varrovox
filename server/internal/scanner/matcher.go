@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -59,6 +60,84 @@ func IsGraphicOrComicBook(b db.BookRow) bool {
 		IsGraphicOrComicText(b.Subtitle) ||
 		IsGraphicOrComicText(b.Author) ||
 		IsGraphicOrComicText(b.Genre)
+}
+
+// ExtractBookTranslators gathers explicit translator names from a book's metadata fields,
+// optional source path (e.g. "/media/audiobooks/Homer, Emily Wilson - translator/..."),
+// and any extra translator credits (e.g. from OPF role="trl" or front-matter inspection).
+func ExtractBookTranslators(b db.BookRow, sourcePath string, extra ...string) []string {
+	var names []string
+	for _, x := range extra {
+		if x = strings.TrimSpace(x); x != "" {
+			names = appendUnique(names, x)
+		}
+	}
+	for _, fld := range []string{b.Author, b.Title, b.Subtitle, b.Description} {
+		for _, tr := range ExtractTranslatorNames(fld) {
+			names = appendUnique(names, tr)
+		}
+	}
+	if sourcePath != "" {
+		// Inspect path segments individually so folder names like "Homer, Emily Wilson - translator" match cleanly.
+		for _, seg := range strings.Split(filepath.ToSlash(sourcePath), "/") {
+			for _, tr := range ExtractTranslatorNames(seg) {
+				names = appendUnique(names, tr)
+			}
+		}
+	}
+	return names
+}
+
+// CompareTranslators compares translator credits between an EPUB and an audiobook.
+// Returns (conflict, oneSided, epubLabel, audioLabel).
+func CompareTranslators(epubAuthor string, epubNames []string, audioAuthor string, audioNames []string) (conflict bool, oneSided bool, epubLabel string, audioLabel string) {
+	epSurnames, epLabels := TranslatorSurnames(epubNames, epubAuthor)
+	auSurnames, auLabels := TranslatorSurnames(audioNames, audioAuthor)
+	if len(epSurnames) == 0 && len(auSurnames) == 0 {
+		return false, false, "", ""
+	}
+	if len(epSurnames) > 0 {
+		epubLabel = epLabels[epSurnames[0]]
+	}
+	if len(auSurnames) > 0 {
+		audioLabel = auLabels[auSurnames[0]]
+	}
+	if len(epSurnames) == 0 || len(auSurnames) == 0 {
+		return false, true, epubLabel, audioLabel
+	}
+	epSet := make(map[string]bool, len(epSurnames))
+	for _, s := range epSurnames {
+		epSet[s] = true
+	}
+	for _, s := range auSurnames {
+		if epSet[s] {
+			return false, false, epubLabel, audioLabel
+		}
+	}
+	return true, false, epubLabel, audioLabel
+}
+
+// CheckLengthMismatch detects severe length discrepancies between an EPUB's estimated prose
+// word count and an audiobook's duration (unmarked abridged audiobooks, image-heavy/excerpt EPUBs,
+// or unlabeled omnibus audiobooks).
+func CheckLengthMismatch(estimatedWords int, audioDurationMS int64) (bool, string) {
+	if estimatedWords <= 0 || audioDurationMS < 10*60*1000 {
+		return false, ""
+	}
+	audioMin := float64(audioDurationMS) / 60000.0
+	wpm := float64(estimatedWords) / audioMin
+	estHours := float64(estimatedWords) / (155.0 * 60.0)
+	audHours := audioMin / 60.0
+	// Unabridged human narration averages ~155 wpm; >340 wpm (>2.2x) even with generous unread notes strongly indicates abridgement.
+	if estimatedWords >= 5000 && wpm > 340.0 {
+		return true, fmt.Sprintf("Possible abridged audio: ~%.1fh text vs %.1fh audio", estHours, audHours)
+	}
+	// Very low words/min (<45 wpm on >=30m audio) indicates an illustrated/excerpt EPUB or multi-book omnibus audiobook.
+	// Require >=100 words so 0-image synthetic test stubs (while real image-only EPUBs are already caught by InspectEPUBProfile) don't false-positive.
+	if estimatedWords >= 100 && audioMin >= 30.0 && wpm < 45.0 {
+		return true, fmt.Sprintf("Length mismatch: ~%.1fh text vs %.1fh audio", estHours, audHours)
+	}
+	return false, ""
 }
 
 // NormalizeTitleForMatch strips Calibre IDs, format tags, edition tags, and punctuation.
@@ -274,15 +353,57 @@ func AuthorsMatch(a, b string) (bool, bool) {
 // ScoreBookPair evaluates how likely an EPUB book and an external audiobook represent the same work.
 // Returns (score in [0,1], human-readable reason, whether auto-merge is permitted).
 func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
+	score, reason, autoOK, exactID := scoreBookPairBase(epub, audio)
+	if score == 0 {
+		return 0, "", false
+	}
+	return applyTranslatorGuard(score, reason, autoOK, exactID, epub, "", nil, audio, "")
+}
+
+func applyTranslatorGuard(
+	score float64,
+	reason string,
+	autoOK bool,
+	exactID bool,
+	epub db.BookRow,
+	epubPath string,
+	epubExtraTranslators []string,
+	audio db.BookRow,
+	audioPath string,
+) (float64, string, bool) {
+	epTrls := ExtractBookTranslators(epub, epubPath, epubExtraTranslators...)
+	auTrls := ExtractBookTranslators(audio, audioPath)
+	conflict, oneSided, epLbl, auLbl := CompareTranslators(epub.Author, epTrls, audio.Author, auTrls)
+	if conflict {
+		if score > 0.76 {
+			score = 0.76
+		}
+		reason += fmt.Sprintf(" (Different translation: %s vs %s)", epLbl, auLbl)
+		autoOK = false
+	} else if oneSided && !exactID {
+		lbl := epLbl
+		if lbl == "" {
+			lbl = auLbl
+		}
+		if score > 0.85 {
+			score = 0.85
+		}
+		reason += fmt.Sprintf(" (Verify translation: %s)", lbl)
+		autoOK = false
+	}
+	return score, reason, autoOK
+}
+
+func scoreBookPairBase(epub, audio db.BookRow) (float64, string, bool, bool) {
 	// Guardrail: never match a box set / omnibus against a single book.
 	if IsBoxSetOrOmnibus(epub.Title) != IsBoxSetOrOmnibus(audio.Title) {
-		return 0, "", false
+		return 0, "", false, false
 	}
 
 	abridged := IsAbridgedTitle(audio.Title) || (IsAbridgedTitle(epub.Title) != IsAbridgedTitle(audio.Title))
 	dramatized := IsDramatizedTitle(audio.Title) != IsDramatizedTitle(epub.Title)
 	graphic := IsGraphicOrComicBook(epub) != IsGraphicOrComicBook(audio)
-	applyEditionGuards := func(score float64, reason string, allowAuto bool) (float64, string, bool) {
+	applyEditionGuards := func(score float64, reason string, allowAuto bool, exactID bool) (float64, string, bool, bool) {
 		if abridged {
 			if score > 0.85 {
 				score = 0.85
@@ -304,35 +425,35 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 			reason += " (Graphic Novel/Comic)"
 			allowAuto = false
 		}
-		return score, reason, allowAuto
+		return score, reason, allowAuto, exactID
 	}
 
 	// Tier 1: Exact ISBN-13 (with ISBN-10 conversion) or ASIN match.
 	isbnE := textnorm.NormalizeISBN13(epub.ISBN)
 	isbnA := textnorm.NormalizeISBN13(audio.ISBN)
 	if isbnE != "" && isbnE == isbnA {
-		return applyEditionGuards(1.0, "Exact ISBN match", true)
+		return applyEditionGuards(1.0, "Exact ISBN match", true, true)
 	}
 	asinE := textnorm.ExtractASIN(epub.ISBN)
 	asinA := textnorm.ExtractASIN(audio.ISBN)
 	if asinE != "" && asinE == asinA {
-		return applyEditionGuards(1.0, "Exact ASIN match", true)
+		return applyEditionGuards(1.0, "Exact ASIN match", true, true)
 	}
 
 	// Guardrail: explicit conflicting book/volume numbers across title & series_index (e.g. Book 1 vs Book 2).
 	numE := effectiveBookNumber(epub.Title, epub.SeriesIndex)
 	numA := effectiveBookNumber(audio.Title, audio.SeriesIndex)
 	if numE > 0 && numA > 0 && numE != numA {
-		return 0, "", false
+		return 0, "", false, false
 	}
 	if epub.SeriesIndex > 0 && audio.SeriesIndex > 0 && epub.SeriesIndex != audio.SeriesIndex {
-		return 0, "", false
+		return 0, "", false, false
 	}
 
 	baseE := NormalizeTitleForMatch(epub.Title)
 	baseA := NormalizeTitleForMatch(audio.Title)
 	if baseE == "" || baseA == "" {
-		return 0, "", false
+		return 0, "", false, false
 	}
 	noArtE := stripLeadingArticle(baseE)
 	noArtA := stripLeadingArticle(baseA)
@@ -342,23 +463,23 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 	authMatch, strongAuth := AuthorsMatch(epub.Author, audio.Author)
 
 	if !epGenAuth && !auGenAuth && !authMatch {
-		return 0, "", false
+		return 0, "", false, false
 	}
 	if epGenAuth || auGenAuth {
 		// Missing/generic author on one side: only allow a manual suggestion when title matches exactly and is distinctive.
 		toks := significantTitleTokens(baseE)
 		if (baseE == baseA || noArtE == noArtA) && (len(baseE) >= 8 || len(toks) >= 2) {
-			return applyEditionGuards(0.80, "Exact title match (verify author)", false)
+			return applyEditionGuards(0.80, "Exact title match (verify author)", false, false)
 		}
-		return 0, "", false
+		return 0, "", false, false
 	}
 
 	// Tier 2: High-confidence exact title match with matching author.
 	if baseE == baseA || noArtE == noArtA {
 		if strongAuth {
-			return applyEditionGuards(0.98, "Exact author & title match", true)
+			return applyEditionGuards(0.98, "Exact author & title match", true, false)
 		}
-		return applyEditionGuards(0.92, "Author surname & exact title match", true)
+		return applyEditionGuards(0.92, "Author surname & exact title match", true, false)
 	}
 
 	// Check main-title match ONLY when ONE side has no subtitle and equals the other's main title before `:`/`-`/`(`
@@ -379,9 +500,9 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 		hasSeriesCue := (knownSeries != "" && (strings.Contains(baseE, knownSeries) || strings.Contains(baseA, knownSeries))) ||
 			reSeriesNumTag.MatchString(epub.Title) || reSeriesNumTag.MatchString(audio.Title)
 		if hasSeriesCue && strongAuth {
-			return applyEditionGuards(0.92, "Exact author & main title (series tag stripped)", true)
+			return applyEditionGuards(0.92, "Exact author & main title (series tag stripped)", true, false)
 		}
-		return applyEditionGuards(0.86, "Same author & matching main title", false)
+		return applyEditionGuards(0.86, "Same author & matching main title", false, false)
 	}
 
 	// Check stripping known series metadata from titles (when both sides share explicit Series metadata).
@@ -389,7 +510,7 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 		coreE := stripLeadingArticle(stripSeriesText(baseE, seriesE))
 		coreA := stripLeadingArticle(stripSeriesText(baseA, seriesA))
 		if coreE != "" && coreE == coreA && len(coreE) >= 3 {
-			return applyEditionGuards(0.93, "Exact author, series & title match", strongAuth)
+			return applyEditionGuards(0.93, "Exact author, series & title match", strongAuth, false)
 		}
 	}
 
@@ -397,7 +518,7 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 	toksE := significantTitleTokens(baseE)
 	toksA := significantTitleTokens(baseA)
 	if len(toksE) == 0 || len(toksA) == 0 {
-		return 0, "", false
+		return 0, "", false, false
 	}
 	setE := make(map[string]bool, len(toksE))
 	for _, t := range toksE {
@@ -410,7 +531,7 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 		}
 	}
 	if overlap == 0 {
-		return 0, "", false
+		return 0, "", false, false
 	}
 
 	union := len(setE) + len(toksA) - overlap
@@ -423,13 +544,13 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 
 	// Require at least 2 shared meaningful tokens OR a single distinctive >=6 char word covering the full shorter title.
 	if overlap < 2 && !(overlap == 1 && minLen == 1 && len(toksE[0]) >= 6 && len(toksA[0]) >= 6) {
-		return 0, "", false
+		return 0, "", false, false
 	}
 
 	// Blend Jaccard (0.65) and containment (0.35) into fuzzy suggestion band [0.72, 0.88].
 	combined := 0.65*jaccard + 0.35*containment
 	if combined < 0.72 {
-		return 0, "", false
+		return 0, "", false, false
 	}
 	score := 0.72 + (combined-0.72)*(0.88-0.72)/(1.0-0.72)
 	if score > 0.88 {
@@ -439,7 +560,7 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 	if jaccard >= 0.99 {
 		reason = "Same author & matching title tokens"
 	}
-	return applyEditionGuards(score, reason, false)
+	return applyEditionGuards(score, reason, false, false)
 }
 
 // MatchCrossLibrary scans unmatched EPUB-only and external Audiobook-only books, auto-merges
@@ -470,6 +591,7 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 	var epubs []db.BookRow
 	var audios []db.BookRow
 	epubPathBySlug := map[string]string{}
+	audioPathBySlug := map[string]string{}
 	for _, b := range books {
 		if b.Hidden || b.Missing {
 			continue
@@ -505,6 +627,14 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 			}
 			epubs = append(epubs, b)
 		} else if b.Origin == "external" && trackCounts[b.Slug] > 0 {
+			if srcs, err := s.DB.ListBookSourcesForBook(b.Slug); err == nil {
+				for _, src := range srcs {
+					if src.MediaKind == "audiobook" && src.SourcePath != "" {
+						audioPathBySlug[b.Slug] = src.SourcePath
+						break
+					}
+				}
+			}
 			audios = append(audios, b)
 		}
 	}
@@ -521,23 +651,19 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 		autoMerge bool
 	}
 
-	type epubCheckResult struct {
-		unsuitable bool
-		reason     string
-	}
-	epubSuitability := map[string]epubCheckResult{}
-	checkEPUB := func(slug string) (bool, string) {
-		if res, ok := epubSuitability[slug]; ok {
-			return res.unsuitable, res.reason
+	epubProfiles := map[string]EPUBMatchProfile{}
+	inspectEPUB := func(slug string) EPUBMatchProfile {
+		if prof, ok := epubProfiles[slug]; ok {
+			return prof
 		}
 		p := epubPathBySlug[slug]
 		if p == "" || !fsutil.IsEPUBExt(p) {
-			epubSuitability[slug] = epubCheckResult{}
-			return false, ""
+			epubProfiles[slug] = EPUBMatchProfile{}
+			return EPUBMatchProfile{}
 		}
-		bad, rsn := InspectEPUBMatchability(p)
-		epubSuitability[slug] = epubCheckResult{unsuitable: bad, reason: rsn}
-		return bad, rsn
+		prof := InspectEPUBProfile(p)
+		epubProfiles[slug] = prof
+		return prof
 	}
 
 	var cands []candidate
@@ -546,17 +672,34 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 			if rejected[[2]string{ep.Slug, au.Slug}] {
 				continue
 			}
-			score, reason, autoOK := ScoreBookPair(ep, au)
+			score, reason, autoOK, exactID := scoreBookPairBase(ep, au)
 			if score < 0.72 {
 				continue
 			}
-			if bad, epReason := checkEPUB(ep.Slug); bad {
+			prof := inspectEPUB(ep.Slug)
+			if prof.Unsuitable {
 				autoOK = false
 				if score > 0.78 {
 					score = 0.78
 				}
-				if !strings.Contains(reason, epReason) {
-					reason += " (" + epReason + ")"
+				if !strings.Contains(reason, prof.Reason) {
+					reason += " (" + prof.Reason + ")"
+				}
+			}
+			score, reason, autoOK = applyTranslatorGuard(
+				score, reason, autoOK, exactID,
+				ep, epubPathBySlug[ep.Slug], prof.Translators,
+				au, audioPathBySlug[au.Slug],
+			)
+			if !prof.Unsuitable {
+				if lenMismatch, lenReason := CheckLengthMismatch(prof.EstimatedWords, au.TotalDurationMS); lenMismatch {
+					autoOK = false
+					if score > 0.78 {
+						score = 0.78
+					}
+					if !strings.Contains(reason, lenReason) {
+						reason += " (" + lenReason + ")"
+					}
 				}
 			}
 			cands = append(cands, candidate{

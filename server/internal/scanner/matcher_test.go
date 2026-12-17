@@ -497,3 +497,248 @@ func TestGraphicNovelAndImageOnlyEPUBGuards(t *testing.T) {
 		t.Fatalf("expected 0 suggestions for 0-chapter extracted EPUB, got %+v", emptySuggs)
 	}
 }
+
+func TestTranslatorExtractionAndMatchingGuards(t *testing.T) {
+	// 1. Unit tests for ExtractTranslatorNames across real-world metadata/path patterns
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{"Homer, Emily Wilson - translator", []string{"Emily Wilson"}},
+		{"Robert Fagles's translation is a jaw-droppingly beautiful rendering of Homer's Odyssey.", []string{"Robert Fagles"}},
+		{"Translated from the Russian by Richard Pevear and Larissa Volokhonsky", []string{"Richard Pevear", "Larissa Volokhonsky"}},
+		{"Translated with an Introduction and Notes by Robin Kirkpatrick", []string{"Robin Kirkpatrick"}},
+		{"The great war epic, translated by acclaimed classicist Robert Fagles.", []string{"Robert Fagles"}},
+		{"Translated by E. V. Rieu", []string{"E. V. Rieu"}},
+		{"Translated into more than 40 languages around the world.", nil},
+		{"The Penguin Classics Edition of the original novel.", nil},
+	}
+	for _, tc := range cases {
+		got := scanner.ExtractTranslatorNames(tc.in)
+		if len(got) != len(tc.want) {
+			t.Fatalf("ExtractTranslatorNames(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("ExtractTranslatorNames(%q)[%d] = %q, want %q", tc.in, i, got[i], tc.want[i])
+			}
+		}
+	}
+
+	// 2. End-to-end MatchCrossLibrary:
+	//    - Conflicting translators (Fagles EPUB vs Emily Wilson audio folder) -> demoted to pending, never auto-merged!
+	//    - One-sided translator (Kirkpatrick in EPUB front-matter vs unlabeled Dante audiobook) -> demoted to pending!
+	//    - Matching translators (Fagles EPUB vs Fagles audiobook) -> auto-merges cleanly!
+	tmp := t.TempDir()
+	ebooksRoot := filepath.Join(tmp, "ebooks")
+
+	prose := strings.Repeat("Sing to me of the man, Muse, the man of twists and turns driven off course. ", 80)
+
+	faglesEPUB := filepath.Join(ebooksRoot, "Homer", "The Odyssey (5)", "The Odyssey - Homer.epub")
+	writeTestEPUBZip(t, faglesEPUB, "The Odyssey", "Homer", map[string]string{
+		"title.xhtml": `<html><body><h1>The Odyssey</h1><p>Translated by Robert Fagles</p></body></html>`,
+		"ch1.xhtml":   `<html><body><p>` + prose + `</p></body></html>`,
+	}, 1, nil)
+
+	danteEPUB := filepath.Join(ebooksRoot, "Dante Alighieri", "The Divine Comedy (102)", "The Divine Comedy - Dante Alighieri.epub")
+	writeTestEPUBZip(t, danteEPUB, "The Divine Comedy", "Dante Alighieri", map[string]string{
+		"title.xhtml": `<html><body><h1>The Divine Comedy</h1><p>Translated with an Introduction and Notes by Robin Kirkpatrick</p></body></html>`,
+		"ch1.xhtml":   `<html><body><p>` + prose + `</p></body></html>`,
+	}, 1, nil)
+
+	iliadEPUB := filepath.Join(ebooksRoot, "Homer", "The Iliad (4)", "The Iliad - Homer.epub")
+	writeTestEPUBZip(t, iliadEPUB, "The Iliad", "Homer", map[string]string{
+		"title.xhtml": `<html><body><h1>The Iliad</h1><p>Translated by Robert Fagles</p></body></html>`,
+		"ch1.xhtml":   `<html><body><p>` + prose + `</p></body></html>`,
+	}, 1, nil)
+
+	database, err := db.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	_ = database.UpsertLibraryRoot(db.LibraryRootRow{ID: "r-eb", Name: "Ebooks", Path: ebooksRoot, Kind: "ebooks", Enabled: true})
+	_ = database.UpsertLibraryRoot(db.LibraryRootRow{ID: "r-ab", Name: "Audiobooks", Path: "/media/audiobooks", Kind: "audiobooks", Enabled: true})
+
+	// Pair A: Odyssey (Fagles EPUB vs Emily Wilson audio folder)
+	_ = database.UpsertBook(db.BookRow{
+		Slug: "the-odyssey", Title: "The Odyssey", Author: "Homer",
+		Description: "Robert Fagles's translation is a jaw-droppingly beautiful rendering.",
+		Origin: "external", HasEPUB: true, AudioSource: "tts",
+	})
+	_ = database.UpsertBookSource(db.BookSourceRow{ID: "src-od-ep", BookSlug: "the-odyssey", RootID: "r-eb", MediaKind: "epub", SourcePath: faglesEPUB})
+
+	_ = database.UpsertBook(db.BookRow{
+		Slug: "the-odyssey-wilson", Title: "The Odyssey", Author: "Homer", Narrator: "Claire Danes",
+		Origin: "external", HasEPUB: false, HasAlignment: true, AudioSource: "imported", ChapterCount: 28, RenderedChapters: 28,
+	})
+	_ = database.UpsertBookSource(db.BookSourceRow{
+		ID: "src-od-au", BookSlug: "the-odyssey-wilson", RootID: "r-ab", MediaKind: "audiobook",
+		SourcePath: "/media/audiobooks/Homer, Emily Wilson - translator/The Odyssey/The Odyssey - Audible Iliad & Odyssey, Book 2.m4b",
+	})
+	_ = database.ReplaceBookAudioTracks("the-odyssey-wilson", []db.BookAudioTrackRow{
+		{BookSlug: "the-odyssey-wilson", TrackID: "t000", TrackIndex: 0, SourcePath: "/media/audiobooks/Homer, Emily Wilson - translator/The Odyssey/The Odyssey.m4b", Ext: ".m4b", Codec: "aac", DurationMS: 48000000},
+	})
+
+	// Pair B: Divine Comedy (Kirkpatrick in EPUB frontmatter vs unlabeled Ralph Cosham audio)
+	_ = database.UpsertBook(db.BookRow{
+		Slug: "the-divine-comedy-epub", Title: "The Divine Comedy", Author: "Dante Alighieri",
+		Origin: "external", HasEPUB: true, AudioSource: "tts",
+	})
+	_ = database.UpsertBookSource(db.BookSourceRow{ID: "src-dc-ep", BookSlug: "the-divine-comedy-epub", RootID: "r-eb", MediaKind: "epub", SourcePath: danteEPUB})
+
+	_ = database.UpsertBook(db.BookRow{
+		Slug: "the-divine-comedy-audio", Title: "The Divine Comedy", Author: "Dante Alighieri", Narrator: "Ralph Cosham",
+		Origin: "external", HasEPUB: false, HasAlignment: true, AudioSource: "imported", ChapterCount: 100, RenderedChapters: 100,
+	})
+	_ = database.UpsertBookSource(db.BookSourceRow{
+		ID: "src-dc-au", BookSlug: "the-divine-comedy-audio", RootID: "r-ab", MediaKind: "audiobook",
+		SourcePath: "/media/audiobooks/Dante Alighieri/The Divine Comedy (Unabridged)/The Divine Comedy.m4b",
+	})
+	_ = database.ReplaceBookAudioTracks("the-divine-comedy-audio", []db.BookAudioTrackRow{
+		{BookSlug: "the-divine-comedy-audio", TrackID: "t000", TrackIndex: 0, SourcePath: "/media/audiobooks/Dante Alighieri/The Divine Comedy.m4b", Ext: ".m4b", Codec: "aac", DurationMS: 47000000},
+	})
+
+	// Pair C: Iliad (Fagles EPUB vs Fagles audiobook -> same translator, MUST auto-merge)
+	_ = database.UpsertBook(db.BookRow{
+		Slug: "the-iliad", Title: "The Iliad", Author: "Homer",
+		Origin: "external", HasEPUB: true, AudioSource: "tts",
+	})
+	_ = database.UpsertBookSource(db.BookSourceRow{ID: "src-il-ep", BookSlug: "the-iliad", RootID: "r-eb", MediaKind: "epub", SourcePath: iliadEPUB})
+
+	_ = database.UpsertBook(db.BookRow{
+		Slug: "the-iliad-fagles-audio", Title: "The Iliad", Author: "Homer", Narrator: "Derek Jacobi",
+		Description: "Translated by Robert Fagles.",
+		Origin: "external", HasEPUB: false, HasAlignment: true, AudioSource: "imported", ChapterCount: 24, RenderedChapters: 24,
+	})
+	_ = database.UpsertBookSource(db.BookSourceRow{
+		ID: "src-il-au", BookSlug: "the-iliad-fagles-audio", RootID: "r-ab", MediaKind: "audiobook",
+		SourcePath: "/media/audiobooks/Homer/The Iliad/The Iliad.m4b",
+	})
+	_ = database.ReplaceBookAudioTracks("the-iliad-fagles-audio", []db.BookAudioTrackRow{
+		{BookSlug: "the-iliad-fagles-audio", TrackID: "t000", TrackIndex: 0, SourcePath: "/media/audiobooks/Homer/The Iliad.m4b", Ext: ".m4b", Codec: "aac", DurationMS: 48000000},
+	})
+
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	msum, err := sc.MatchCrossLibrary()
+	if err != nil {
+		t.Fatalf("MatchCrossLibrary: %v", err)
+	}
+	if msum.AutoMerged != 1 {
+		t.Fatalf("AutoMerged = %d, want 1 (only matching-translator Iliad)", msum.AutoMerged)
+	}
+	if il, _ := database.GetBook("the-iliad"); il == nil || !il.HasExternalAudio {
+		t.Fatalf("expected matching-translator Iliad to auto-merge, got %+v", il)
+	}
+	if od, _ := database.GetBook("the-odyssey"); od == nil || od.HasExternalAudio {
+		t.Fatalf("conflicting-translator Odyssey must NOT auto-merge, got %+v", od)
+	}
+	odSuggs, _ := database.ListMatchSuggestions("pending", "the-odyssey")
+	if len(odSuggs) != 1 || !strings.Contains(odSuggs[0].Reason, "Different translation") {
+		t.Fatalf("expected pending suggestion with 'Different translation' for Odyssey, got %+v", odSuggs)
+	}
+	if dc, _ := database.GetBook("the-divine-comedy-epub"); dc == nil || dc.HasExternalAudio {
+		t.Fatalf("one-sided translator Divine Comedy must NOT auto-merge, got %+v", dc)
+	}
+	dcSuggs, _ := database.ListMatchSuggestions("pending", "the-divine-comedy-epub")
+	if len(dcSuggs) != 1 || !strings.Contains(dcSuggs[0].Reason, "Verify translation") {
+		t.Fatalf("expected pending suggestion with 'Verify translation' for Divine Comedy, got %+v", dcSuggs)
+	}
+}
+
+func TestLengthMismatchAndIllustratedEPUBGuards(t *testing.T) {
+	// 1. Direct CheckLengthMismatch sanity checks
+	if bad, rsn := scanner.CheckLengthMismatch(90000, 229*60*1000); !bad || !strings.Contains(rsn, "Possible abridged") {
+		t.Fatalf("expected 90k words vs 3.8h audio to flag abridged, got (%v, %q)", bad, rsn)
+	}
+	if bad, rsn := scanner.CheckLengthMismatch(250, 265*60*1000); !bad || !strings.Contains(rsn, "Length mismatch") {
+		t.Fatalf("expected 250 words vs 4.4h audio to flag length mismatch, got (%v, %q)", bad, rsn)
+	}
+	if bad, rsn := scanner.CheckLengthMismatch(90000, 580*60*1000); bad {
+		t.Fatalf("normal 90k-word novel vs 9.7h audio must not flag, got %q", rsn)
+	}
+	if bad, rsn := scanner.CheckLengthMismatch(120000, 520*60*1000); bad {
+		t.Fatalf("annotated 120k-word classic vs 8.7h audio (~230 wpm) must not flag, got %q", rsn)
+	}
+
+	tmp := t.TempDir()
+	ebooksRoot := filepath.Join(tmp, "ebooks")
+
+	// 2. Illustrated/scanned EPUB like The Last Hero (18 image-only spines + 2 tiny trailing text spines)
+	lastHeroSpines := map[string]string{}
+	for i := 1; i <= 18; i++ {
+		lastHeroSpines[fmt.Sprintf("p%02d.xhtml", i)] = fmt.Sprintf(`<html><body><p><img src="page-%d.jpg"/></p></body></html>`, i)
+	}
+	lastHeroSpines["p19.xhtml"] = `<html><body><p>` + strings.Repeat("Illustrations by Paul Kidby and brief endnote text about the hero. ", 12) + `</p></body></html>`
+	lastHeroSpines["p20.xhtml"] = `<html><body><p>Copyright notice and publisher credits.</p></body></html>`
+	lastHeroEPUB := filepath.Join(ebooksRoot, "Terry Pratchett", "The Last Hero.epub")
+	writeTestEPUBZip(t, lastHeroEPUB, "The Last Hero", "Terry Pratchett", lastHeroSpines, 18, nil)
+
+	prof := scanner.InspectEPUBProfile(lastHeroEPUB)
+	if !prof.Unsuitable || !strings.Contains(prof.Reason, "Illustrated/Image-only") {
+		t.Fatalf("InspectEPUBProfile(Last Hero) = %+v, want Unsuitable Illustrated/Image-only", prof)
+	}
+
+	// 3. Unmarked abridged audio paired against a full novel EPUB (~12,000 words = ~1.3h vs 20 min abridged audio -> 600 wpm)
+	//    and a normal unabridged novel (~10,000 words vs 60 min audio -> 167 wpm).
+	fullChapter := strings.Repeat("Edmond Dantes sailed cleanly into the harbor of Marseilles beneath a bright Mediterranean sky while merchants gathered along the stone quay. ", 300)
+	monteEPUB := filepath.Join(ebooksRoot, "Alexandre Dumas", "The Count of Monte Cristo.epub")
+	writeTestEPUBZip(t, monteEPUB, "The Count of Monte Cristo", "Alexandre Dumas", map[string]string{
+		"ch1.xhtml": `<html><body><p>` + fullChapter + `</p></body></html>`,
+		"ch2.xhtml": `<html><body><p>` + fullChapter + `</p></body></html>`,
+	}, 0, nil)
+
+	normalEPUB := filepath.Join(ebooksRoot, "Jane Austen", "Pride and Prejudice.epub")
+	writeTestEPUBZip(t, normalEPUB, "Pride and Prejudice", "Jane Austen", map[string]string{
+		"ch1.xhtml": `<html><body><p>` + fullChapter + `</p></body></html>`,
+		"ch2.xhtml": `<html><body><p>` + fullChapter + `</p></body></html>`,
+	}, 0, nil)
+
+	database, err := db.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	_ = database.UpsertLibraryRoot(db.LibraryRootRow{ID: "r-eb", Name: "Ebooks", Path: ebooksRoot, Kind: "ebooks", Enabled: true})
+	_ = database.UpsertLibraryRoot(db.LibraryRootRow{ID: "r-ab", Name: "Audiobooks", Path: "/media/audiobooks", Kind: "audiobooks", Enabled: true})
+
+	// Monte Cristo: ~12,600 words (~81m expected) vs 20m unmarked abridged audio -> MUST NOT auto-merge
+	_ = database.UpsertBook(db.BookRow{Slug: "monte-epub", Title: "The Count of Monte Cristo", Author: "Alexandre Dumas", Origin: "external", HasEPUB: true, AudioSource: "tts"})
+	_ = database.UpsertBookSource(db.BookSourceRow{ID: "src-mc-ep", BookSlug: "monte-epub", RootID: "r-eb", MediaKind: "epub", SourcePath: monteEPUB})
+	_ = database.UpsertBook(db.BookRow{Slug: "monte-audio", Title: "The Count of Monte Cristo", Author: "Alexandre Dumas", Origin: "external", HasEPUB: false, HasAlignment: true, AudioSource: "imported", ChapterCount: 3, RenderedChapters: 3, TotalDurationMS: 20 * 60 * 1000})
+	_ = database.ReplaceBookAudioTracks("monte-audio", []db.BookAudioTrackRow{{BookSlug: "monte-audio", TrackID: "t000", TrackIndex: 0, SourcePath: "/media/audiobooks/monte.m4b", Ext: ".m4b", Codec: "aac", DurationMS: 20 * 60 * 1000}})
+
+	// Last Hero: illustrated EPUB vs 4.4h audio -> MUST NOT auto-merge
+	_ = database.UpsertBook(db.BookRow{Slug: "hero-epub", Title: "The Last Hero", Author: "Terry Pratchett", Origin: "external", HasEPUB: true, AudioSource: "tts"})
+	_ = database.UpsertBookSource(db.BookSourceRow{ID: "src-lh-ep", BookSlug: "hero-epub", RootID: "r-eb", MediaKind: "epub", SourcePath: lastHeroEPUB})
+	_ = database.UpsertBook(db.BookRow{Slug: "hero-audio", Title: "The Last Hero", Author: "Terry Pratchett", Origin: "external", HasEPUB: false, HasAlignment: true, AudioSource: "imported", ChapterCount: 1, RenderedChapters: 1, TotalDurationMS: 265 * 60 * 1000})
+	_ = database.ReplaceBookAudioTracks("hero-audio", []db.BookAudioTrackRow{{BookSlug: "hero-audio", TrackID: "t000", TrackIndex: 0, SourcePath: "/media/audiobooks/hero.mp3", Ext: ".mp3", Codec: "mp3", DurationMS: 265 * 60 * 1000}})
+
+	// Pride & Prejudice: ~12,600 words vs 80m audio (~158 wpm) -> MUST auto-merge!
+	_ = database.UpsertBook(db.BookRow{Slug: "pp-epub", Title: "Pride and Prejudice", Author: "Jane Austen", Origin: "external", HasEPUB: true, AudioSource: "tts"})
+	_ = database.UpsertBookSource(db.BookSourceRow{ID: "src-pp-ep", BookSlug: "pp-epub", RootID: "r-eb", MediaKind: "epub", SourcePath: normalEPUB})
+	_ = database.UpsertBook(db.BookRow{Slug: "pp-audio", Title: "Pride and Prejudice", Author: "Jane Austen", Origin: "external", HasEPUB: false, HasAlignment: true, AudioSource: "imported", ChapterCount: 10, RenderedChapters: 10, TotalDurationMS: 80 * 60 * 1000})
+	_ = database.ReplaceBookAudioTracks("pp-audio", []db.BookAudioTrackRow{{BookSlug: "pp-audio", TrackID: "t000", TrackIndex: 0, SourcePath: "/media/audiobooks/pp.m4b", Ext: ".m4b", Codec: "aac", DurationMS: 80 * 60 * 1000}})
+
+	sc := scanner.NewService(database, filepath.Join(tmp, "books"), filepath.Join(tmp, "cache"), nil, 0)
+	msum, err := sc.MatchCrossLibrary()
+	if err != nil {
+		t.Fatalf("MatchCrossLibrary: %v", err)
+	}
+	if msum.AutoMerged != 1 {
+		t.Fatalf("AutoMerged = %d, want 1 (only normal-length Pride and Prejudice)", msum.AutoMerged)
+	}
+	if pp, _ := database.GetBook("pp-epub"); pp == nil || !pp.HasExternalAudio {
+		t.Fatalf("expected normal-length Pride and Prejudice to auto-merge, got %+v", pp)
+	}
+	if mc, _ := database.GetBook("monte-epub"); mc == nil || mc.HasExternalAudio {
+		t.Fatalf("unmarked abridged Monte Cristo must NOT auto-merge, got %+v", mc)
+	}
+	mcSuggs, _ := database.ListMatchSuggestions("pending", "monte-epub")
+	if len(mcSuggs) != 1 || !strings.Contains(mcSuggs[0].Reason, "Possible abridged") {
+		t.Fatalf("expected pending abridged suggestion for Monte Cristo, got %+v", mcSuggs)
+	}
+	if lh, _ := database.GetBook("hero-epub"); lh == nil || lh.HasExternalAudio {
+		t.Fatalf("illustrated Last Hero must NOT auto-merge, got %+v", lh)
+	}
+}

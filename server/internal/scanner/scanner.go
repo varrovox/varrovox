@@ -1709,6 +1709,164 @@ func preserveExistingBookFields(row *db.BookRow, existing *db.BookRow, preferExi
 	row.DedupState = existing.DedupState
 }
 
+// ProbeStandaloneAudiobookRow rebuilds a standalone external audiobook BookRow directly from its
+// source audio files and cached/sidecar/embedded artwork during unlink, avoiding carryover of
+// EPUB-only metadata (like genre, year, or EPUB title suffixes) or missing covers.
+func (s *Service) ProbeStandaloneAudiobookRow(
+	ctx context.Context,
+	slug string,
+	tracks []db.BookAudioTrackRow,
+	audioSrc *db.BookSourceRow,
+	fallback db.BookRow,
+) db.BookRow {
+	chaptersMeta, totalDur := BuildChapterMetaFromTracks(tracks)
+
+	rootPath := ""
+	if s.DB != nil && audioSrc != nil && audioSrc.RootID != "" {
+		if root, err := s.DB.GetLibraryRoot(audioSrc.RootID); err == nil && root != nil {
+			rootPath = filepath.Clean(root.Path)
+		}
+	}
+
+	var existingPaths []string
+	for _, tr := range tracks {
+		if tr.SourcePath == "" {
+			continue
+		}
+		if st, err := os.Stat(tr.SourcePath); err == nil && !st.IsDir() {
+			existingPaths = append(existingPaths, tr.SourcePath)
+		}
+	}
+
+	bookDir := ""
+	unitName := ""
+	parentDirName := ""
+	srcPath := ""
+	if audioSrc != nil && audioSrc.SourcePath != "" {
+		srcPath = filepath.Clean(audioSrc.SourcePath)
+	} else if len(tracks) > 0 && tracks[0].SourcePath != "" {
+		srcPath = filepath.Clean(tracks[0].SourcePath)
+	}
+	if srcPath != "" {
+		if fsutil.IsAudioExt(srcPath) {
+			bookDir = filepath.Dir(srcPath)
+			if rootPath != "" && filepath.Clean(bookDir) == rootPath {
+				unitName = strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
+			} else {
+				unitName = filepath.Base(bookDir)
+				parent := filepath.Dir(bookDir)
+				if parent != "" && parent != "." && parent != string(filepath.Separator) && (rootPath == "" || filepath.Clean(parent) != rootPath) {
+					parentDirName = filepath.Base(parent)
+				}
+			}
+		} else {
+			bookDir = srcPath
+			unitName = filepath.Base(bookDir)
+			parent := filepath.Dir(bookDir)
+			if parent != "" && parent != "." && parent != string(filepath.Separator) && (rootPath == "" || filepath.Clean(parent) != rootPath) {
+				parentDirName = filepath.Base(parent)
+			}
+		}
+	}
+
+	fp := ""
+	if audioSrc != nil {
+		fp = audioSrc.FastFingerprint
+	}
+	sidecarCover := ""
+	if rootPath != "" && bookDir != "" && filepath.Clean(bookDir) != rootPath {
+		sidecarCover = FindAudiobookSidecarCover(rootPath, bookDir)
+	}
+
+	row := db.BookRow{
+		Slug:             slug,
+		Title:            fallback.Title,
+		Author:           fallback.Author,
+		Narrator:         fallback.Narrator,
+		AudioSource:      "imported",
+		Origin:           "external",
+		HasEPUB:          false,
+		EpubExtracted:    false,
+		HasAlignment:     len(chaptersMeta) > 0,
+		ChapterCount:     len(chaptersMeta),
+		RenderedChapters: len(chaptersMeta),
+		TotalDurationMS:  totalDur,
+		ChaptersMeta:     chaptersMeta,
+		Tags:             fallback.Tags,
+	}
+
+	var probed []*ProbedTrack
+	if len(existingPaths) > 0 {
+		if res, err := s.probeTracksParallel(ctx, existingPaths); err == nil && len(res) > 0 {
+			probed = res
+		}
+	}
+	if len(probed) > 0 {
+		meta := InferAudiobookMetadata(probed, unitName, parentDirName)
+		if meta.Title != "" && meta.Title != "Untitled Audiobook" {
+			row.Title = meta.Title
+		}
+		if meta.Author != "" {
+			row.Author = meta.Author
+		}
+		if meta.Narrator != "" {
+			row.Narrator = meta.Narrator
+		}
+		row.Series = meta.Series
+		row.SeriesIndex = meta.SeriesIndex
+		row.Year = meta.Year
+		row.Genre = meta.Genre
+		row.Description = meta.Description
+		if fp == "" {
+			if len(probed) == 1 {
+				fp = probed[0].FastFingerprint
+			} else if computedFP, _, _, fErr := FastFingerprintFiles(existingPaths); fErr == nil {
+				fp = computedFP
+			}
+		}
+		embPath, embCodec := "", ""
+		for _, tr := range probed {
+			if tr.HasAttachedPic {
+				embPath = tr.Path
+				embCodec = tr.AttachedPicCodec
+				break
+			}
+		}
+		row.CoverPath = CacheAudiobookCover(ctx, s.CacheDir, rootPath, fp, sidecarCover, embPath, embCodec, ExtractEmbeddedCover)
+	} else {
+		row.CoverPath = CacheAudiobookCover(ctx, s.CacheDir, rootPath, fp, sidecarCover, "", "", nil)
+	}
+
+	return row
+}
+
+// ShouldClearBorrowedEPUBSeries reports whether an EPUB's current series was likely copied from
+// the unlinked audiobook during merge (and is NOT present in the EPUB's own OPF/Calibre metadata).
+func (s *Service) ShouldClearBorrowedEPUBSeries(epubBook *db.BookRow, epubSrc *db.BookSourceRow, audioSeries string) bool {
+	if epubBook == nil || strings.TrimSpace(epubBook.Series) == "" || strings.TrimSpace(audioSeries) == "" {
+		return false
+	}
+	if db.HasLockedField(epubBook.LockedFields, "series") {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(epubBook.Series), strings.TrimSpace(audioSeries)) {
+		return false
+	}
+	if epubSrc == nil || epubSrc.SourcePath == "" || !fsutil.IsEPUBExt(epubSrc.SourcePath) {
+		return false
+	}
+	meta, err := ParseEPUBMetadata(epubSrc.SourcePath)
+	if err != nil || meta == nil {
+		return false
+	}
+	if s.DB != nil && epubSrc.RootID != "" {
+		if root, rErr := s.DB.GetLibraryRoot(epubSrc.RootID); rErr == nil && root != nil {
+			EnrichFromCalibreOPF(root.Path, filepath.Dir(epubSrc.SourcePath), meta)
+		}
+	}
+	return !strings.EqualFold(strings.TrimSpace(meta.Series), strings.TrimSpace(epubBook.Series))
+}
+
 func (s *Service) isSlugFree(cand string) bool {
 	if existing, _ := s.DB.GetBook(cand); existing != nil {
 		return false

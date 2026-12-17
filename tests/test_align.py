@@ -816,6 +816,87 @@ class TestAlignmentPipeline(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"no extractable text chapters to render.*image-only"):
                 render_mod.render(b)
 
+    def test_alignment_quality_gate_rejects_mismatched_translation_and_low_coverage(self):
+        # 1. Different translation / abridged (~35% word match across 2 chapters) -> must fail before writing alignment
+        ch1_segs = [align.BookSegment(chapter_idx=0, seg_id=f"p1-s{i:04d}", kind="para", text="", extra_ids=(), spine_index=0, spine_href="c1.xhtml", word_start=i * 10, word_end=(i + 1) * 10) for i in range(10)]
+        ch2_segs = [align.BookSegment(chapter_idx=1, seg_id=f"p2-s{i:04d}", kind="para", text="", extra_ids=(), spine_index=1, spine_href="c2.xhtml", word_start=100 + i * 10, word_end=100 + (i + 1) * 10) for i in range(10)]
+        word_times_low = {wi: (wi * 300, wi * 300 + 250) for wi in range(0, 200, 3)}  # ~33.5% matched
+        t_low = [
+            align._ChapterTiming(
+                chapter_idx=0, matched_words=34, total_words=100, matched_segments=10, total_segments=10,
+                raw_segments=[(s, s.word_start * 300, s.word_end * 300, False) for s in ch1_segs],
+                first_ms=0, last_ms=30000,
+            ),
+            align._ChapterTiming(
+                chapter_idx=1, matched_words=33, total_words=100, matched_segments=10, total_segments=10,
+                raw_segments=[(s, s.word_start * 300, s.word_end * 300, False) for s in ch2_segs],
+                first_ms=31000, last_ms=60000,
+            ),
+        ]
+        with self.assertRaisesRegex(RuntimeError, r"Alignment match too low \(33\.5%"):
+            align._validate_alignment_quality(t_low, [(0, 30000), (31000, 60000)], 60000, word_times_low)
+
+        # Explicit opt-out (min_match_pct=0) allows callers to force low-match alignment when requested
+        pct, cov = align._validate_alignment_quality(t_low, [(0, 30000), (31000, 60000)], 60000, word_times_low, min_match_pct=0)
+        self.assertEqual(pct, 33.5)
+        self.assertGreater(cov, 95.0)
+
+        # 2. Illustrated/excerpt EPUB: high word match (92%) on tiny 2-min fragment out of a 20-min audiobook -> must reject!
+        word_times_high = {wi: (wi * 300, wi * 300 + 250) for wi in range(92)}
+        t_tiny = [
+            align._ChapterTiming(
+                chapter_idx=0, matched_words=92, total_words=100, matched_segments=10, total_segments=10,
+                raw_segments=[(s, s.word_start * 300, s.word_end * 300, False) for s in ch1_segs],
+                first_ms=0, last_ms=120000,
+            ),
+        ]
+        with self.assertRaisesRegex(RuntimeError, r"Aligned text covers only 10\.0% of the audiobook"):
+            align._validate_alignment_quality(t_tiny, [(0, 120000)], 20 * 60_000, word_times_high)
+
+        # 3. Single-chapter EPUB with unread trailing Appendix (like The Abolition of Man):
+        #    first 62% of file matches at 95% verbatim (overall 59%), covers 100% of audio -> MUST PASS!
+        app_segs = [align.BookSegment(chapter_idx=0, seg_id=f"p1-s{i:04d}", kind="para", text="", extra_ids=(), spine_index=0, spine_href="c1.xhtml", word_start=i * 10, word_end=(i + 1) * 10) for i in range(12)]
+        wt_app = {wi: (wi * 300, wi * 300 + 250) for wi in range(120) if wi % 20 != 0}  # 114/120 = 95% in matched span
+        t_app = [
+            align._ChapterTiming(
+                chapter_idx=0, matched_words=114, total_words=195, matched_segments=12, total_segments=20,
+                raw_segments=[(s, s.word_start * 300, s.word_end * 300, False) for s in app_segs],
+                first_ms=0, last_ms=90 * 60_000,
+            ),
+        ]
+        pct_app, cov_app = align._validate_alignment_quality(t_app, [(0, 90 * 60_000)], 90 * 60_000, wt_app)
+        self.assertEqual(pct_app, 58.5)
+        self.assertEqual(cov_app, 100.0)
+
+        # 4. End-to-end align_book leaves no alignment.json or audio outputs on disk when quality gate rejects
+        _require_ffmpeg(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            epub_path = tmp_p / "book.epub"
+            _make_test_epub(epub_path)
+            bdir = epub_mod.extract(epub_path, slug="flames-mismatch", books_dir=tmp_p / "books")
+            b = book_mod.Book.load(bdir)
+            m4a = tmp_p / "audio.m4a"
+            _make_m4a(m4a, duration_s=8.0)
+
+            # Feed a transcript with ~30% overlapping words + mostly different words (simulating another translation)
+            segs, bwords = align._load_book_segments(b)
+            # Keep every 3rd word from ch2/ch3 (the story chapters) and replace the rest with unrelated words
+            story_words = [
+                bwords[wi] if (i % 3 == 0) else f"otherword{i}"
+                for i, wi in enumerate(range(segs[0].word_start, len(bwords)))
+            ]
+            dt = max(10, 7500 // max(len(story_words), 1))
+            fake_words = [
+                ctc.AudioWord(word=w, start_ms=i * dt, end_ms=(i + 1) * dt - 2, track_idx=0)
+                for i, w in enumerate(story_words)
+            ]
+            tr = _FakeTranscriber({0: fake_words})
+            with self.assertRaisesRegex(RuntimeError, r"Alignment match too low"):
+                align.align_book(b, [m4a], transcriber=tr, use_cache=False)
+            self.assertFalse(b.alignment_path.exists())
+            self.assertFalse((b.out / "audio").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

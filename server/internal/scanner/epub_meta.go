@@ -32,6 +32,7 @@ import (
 type EPUBMeta struct {
 	Title       string
 	Author      string
+	Translators []string
 	Series      string
 	SeriesIndex float64
 	Year        int
@@ -48,7 +49,111 @@ var (
 	slugNonAlnum       = regexp.MustCompile(`[^a-z0-9]+`)
 	reGraphicOrComic   = regexp.MustCompile(`(?i)\b(?:graphic\s+novels?|comic(?:\s+books?|\s+adaptation)?s?|manga)\b`)
 	reHTMLHiddenBlocks = regexp.MustCompile(`(?is)<(?:head|style|script|title)\b[^>]*>.*?</(?:head|style|script|title)>|<!--.*?-->`)
+	reHTMLTags         = regexp.MustCompile(`(?s)<[^>]+>`)
+	// Translator patterns: case-insensitive cue, case-sensitive Title-Cased personal name(s) so normal prose never false-positives.
+	reTranslatorSuffix     = regexp.MustCompile(`([A-Z](?:[\p{L}'’-]+|\.)(?:\s+(?:[A-Z][\p{L}'’-]+|[A-Z]\.|de|la|du|van|von|di|da)){1,3})\s*(?:[-–—,/|]|[\(\[])\s*(?i:translators?|trans\.?)\b`)
+	reTranslatorBy         = regexp.MustCompile(`(?i:\b(?:translated(?:,?\s+(?:from\s+(?:the\s+)?[\p{L}]{3,20}(?:\s+[\p{L}]{3,20})?|with\s+(?:an?\s+)?(?:introduction|notes|commentary|preface|foreword|afterword)(?:\s+and\s+(?:notes|commentary|introduction|glossary))?|and\s+(?:edited|annotated|introduced)),?){0,2}|new\s+translation|translation|trans\.?)\s+by\s+(?:(?:the\s+)?(?:(?:acclaimed|renowned|celebrated|eminent|distinguished|noted|award-winning|leading|famous|classicist|scholar|poet|professor|dr\.?|prof\.?|sir)\s+){0,4}))([A-Z](?:[\p{L}'’-]+|\.)(?:\s+(?:[A-Z][\p{L}'’-]+|[A-Z]\.|de|la|du|van|von|di|da)){1,3}(?:\s*(?:&|and)\s+[A-Z](?:[\p{L}'’-]+|\.)(?:\s+(?:[A-Z][\p{L}'’-]+|[A-Z]\.|de|la|du|van|von|di|da)){1,3})?)`)
+	reTranslatorPossessive = regexp.MustCompile(`([A-Z](?:[\p{L}'’-]+|\.)(?:\s+(?:[A-Z][\p{L}'’-]+|[A-Z]\.)){1,2})(?:'s|’s)\s+(?i:translation\b)`)
+	reTranslatorAndSplit   = regexp.MustCompile(`\s*(?:&|\band\b)\s*`)
 )
+
+var nonTranslatorNameTokens = map[string]bool{
+	"the": true, "a": true, "an": true, "and": true, "of": true, "in": true, "on": true, "for": true,
+	"penguin": true, "oxford": true, "vintage": true, "modern": true, "library": true, "classic": true,
+	"classics": true, "edition": true, "editions": true, "deluxe": true, "series": true, "press": true,
+	"university": true, "books": true, "book": true, "audible": true, "audio": true, "audiobook": true,
+	"introduction": true, "notes": true, "preface": true, "foreword": true, "afterword": true,
+	"english": true, "greek": true, "latin": true, "russian": true, "french": true, "italian": true,
+	"german": true, "spanish": true, "japanese": true, "chinese": true, "arabic": true, "hebrew": true,
+	"complete": true, "unabridged": true, "abridged": true, "revised": true, "new": true, "original": true,
+	"translator": true, "translators": true, "translation": true, "author": true, "editor": true,
+}
+
+func isPlausiblePersonName(raw string) bool {
+	cleaned := textnorm.CleanWhitespace(strings.Trim(raw, " \t\r\n.,;:()[]\"'"))
+	fields := strings.Fields(cleaned)
+	if len(fields) < 2 || len(fields) > 5 {
+		return false
+	}
+	nonInitWords := 0
+	for _, f := range fields {
+		low := strings.ToLower(strings.TrimRight(f, "."))
+		if nonTranslatorNameTokens[low] {
+			return false
+		}
+		if len([]rune(low)) >= 2 {
+			nonInitWords++
+		}
+	}
+	lastWord := strings.TrimRight(fields[len(fields)-1], ".")
+	return nonInitWords >= 2 || (nonInitWords >= 1 && len([]rune(lastWord)) >= 3)
+}
+
+// ExtractTranslatorNames extracts explicit translator person names from titles, folder paths,
+// author credits ("Homer, Emily Wilson - translator"), descriptions ("Robert Fagles's translation"),
+// or front-matter text ("Translated from the Russian by Richard Pevear and Larissa Volokhonsky").
+func ExtractTranslatorNames(text string) []string {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	var out []string
+	addSplit := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		parts := reTranslatorAndSplit.Split(raw, -1)
+		for _, p := range parts {
+			p = textnorm.CleanWhitespace(strings.Trim(p, " \t\r\n.,;:()[]\"'"))
+			if isPlausiblePersonName(p) {
+				out = appendUnique(out, p)
+			}
+		}
+	}
+	for _, re := range []*regexp.Regexp{reTranslatorSuffix, reTranslatorBy, reTranslatorPossessive} {
+		for _, m := range re.FindAllStringSubmatch(text, 8) {
+			if len(m) >= 2 {
+				addSplit(m[1])
+			}
+		}
+	}
+	return out
+}
+
+// TranslatorSurnames returns normalized lowercase surnames for translator names, excluding any
+// surname that belongs to the book's own author(s).
+func TranslatorSurnames(names []string, authorStr string) (surnames []string, labels map[string]string) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	authorSurnames := map[string]bool{}
+	for _, pa := range textnorm.ParseAuthorList(authorStr) {
+		norm := textnorm.CleanAlphaNumSpaces(textnorm.StripHonorifics(pa.Name))
+		if fields := strings.Fields(norm); len(fields) > 0 {
+			authorSurnames[fields[len(fields)-1]] = true
+		}
+	}
+	seen := map[string]bool{}
+	labels = map[string]string{}
+	for _, raw := range names {
+		for _, pa := range textnorm.ParseAuthorList(raw) {
+			cleaned := textnorm.CleanWhitespace(pa.Name)
+			norm := textnorm.CleanAlphaNumSpaces(textnorm.StripHonorifics(cleaned))
+			fields := strings.Fields(norm)
+			if len(fields) == 0 {
+				continue
+			}
+			last := fields[len(fields)-1]
+			if len(last) < 3 || nonTranslatorNameTokens[last] || authorSurnames[last] || seen[last] {
+				continue
+			}
+			seen[last] = true
+			surnames = append(surnames, last)
+			labels[last] = cleaned
+		}
+	}
+	return surnames, labels
+}
 
 // IsGraphicOrComicText reports whether a title, creator, or genre string identifies a graphic novel, comic, or manga edition.
 func IsGraphicOrComicText(s string) bool {
@@ -150,7 +255,12 @@ func parseOPFDetails(opfBytes []byte, opfBase string) (*opfDetails, error) {
 	var inMetadata, inManifest, inSpine bool
 	var currentTag string
 	var currentMetaProp string
+	var currentMetaRefines string
+	var currentElemID string
+	var currentElemRole string
 	var textBuf strings.Builder
+	byElemID := map[string]string{}
+	roleRefines := map[string]string{}
 
 	type manifestItem struct {
 		id        string
@@ -172,8 +282,22 @@ func parseOPFDetails(opfBytes []byte, opfBase string) (*opfDetails, error) {
 				meta.Title = textnorm.CleanWhitespace(val)
 			}
 		case "creator":
-			if meta.Author == "" {
-				meta.Author = textnorm.CleanWhitespace(val)
+			cleaned := textnorm.CleanWhitespace(val)
+			if currentElemID != "" {
+				byElemID[currentElemID] = cleaned
+			}
+			if strings.EqualFold(currentElemRole, "trl") {
+				meta.Translators = appendUnique(meta.Translators, cleaned)
+			} else if meta.Author == "" {
+				meta.Author = cleaned
+			}
+		case "contributor":
+			cleaned := textnorm.CleanWhitespace(val)
+			if currentElemID != "" {
+				byElemID[currentElemID] = cleaned
+			}
+			if strings.EqualFold(currentElemRole, "trl") {
+				meta.Translators = appendUnique(meta.Translators, cleaned)
 			}
 		case "language":
 			if meta.Language == "" {
@@ -207,6 +331,10 @@ func parseOPFDetails(opfBytes []byte, opfBase string) (*opfDetails, error) {
 					if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f < 100000 {
 						meta.SeriesIndex = f
 					}
+				}
+			case "role":
+				if currentMetaRefines != "" {
+					roleRefines[strings.TrimPrefix(currentMetaRefines, "#")] = strings.ToLower(strings.TrimSpace(val))
 				}
 			}
 		}
@@ -258,7 +386,7 @@ func parseOPFDetails(opfBytes []byte, opfBase string) (*opfDetails, error) {
 				}
 			case "meta":
 				if inMetadata {
-					var nameAttr, contentAttr, propAttr string
+					var nameAttr, contentAttr, propAttr, refinesAttr string
 					for _, a := range t.Attr {
 						switch a.Name.Local {
 						case "name":
@@ -267,6 +395,8 @@ func parseOPFDetails(opfBytes []byte, opfBase string) (*opfDetails, error) {
 							contentAttr = strings.TrimSpace(a.Value)
 						case "property":
 							propAttr = strings.TrimSpace(a.Value)
+						case "refines":
+							refinesAttr = strings.TrimSpace(a.Value)
 						}
 					}
 					switch strings.ToLower(nameAttr) {
@@ -288,15 +418,27 @@ func parseOPFDetails(opfBytes []byte, opfBase string) (*opfDetails, error) {
 					if propAttr != "" {
 						currentTag = "meta"
 						currentMetaProp = strings.ToLower(propAttr)
+						currentMetaRefines = refinesAttr
 						textBuf.Reset()
 					}
 				}
 			default:
 				if inMetadata {
 					switch loc {
-					case "title", "creator", "language", "date", "description", "subject", "identifier":
+					case "title", "creator", "contributor", "language", "date", "description", "subject", "identifier":
 						currentTag = loc
 						currentMetaProp = ""
+						currentMetaRefines = ""
+						currentElemID = ""
+						currentElemRole = ""
+						for _, a := range t.Attr {
+							switch strings.ToLower(a.Name.Local) {
+							case "id":
+								currentElemID = strings.TrimSpace(a.Value)
+							case "role":
+								currentElemRole = strings.TrimSpace(a.Value)
+							}
+						}
 						textBuf.Reset()
 					}
 				}
@@ -318,7 +460,18 @@ func parseOPFDetails(opfBytes []byte, opfBase string) (*opfDetails, error) {
 				flushText(currentTag, textBuf.String())
 				currentTag = ""
 				currentMetaProp = ""
+				currentMetaRefines = ""
+				currentElemID = ""
+				currentElemRole = ""
 				textBuf.Reset()
+			}
+		}
+	}
+
+	for id, role := range roleRefines {
+		if role == "trl" {
+			if name := byElemID[id]; name != "" {
+				meta.Translators = appendUnique(meta.Translators, name)
 			}
 		}
 	}
@@ -553,29 +706,46 @@ func countHTMLBodyWords(raw []byte) int {
 	return words
 }
 
+// EPUBMatchProfile summarizes fast bounded inspection of an EPUB archive for cross-library matching:
+// graphic-novel/image-only suitability, estimated prose word count, and detected translator credits.
+type EPUBMatchProfile struct {
+	Unsuitable     bool
+	Reason         string
+	EstimatedWords int
+	Translators    []string
+}
+
 // InspectEPUBMatchability performs a fast bounded inspection of an EPUB archive to detect
 // graphic-novel/comic editions or image-only EPUBs that cannot be aligned against a prose audiobook.
 func InspectEPUBMatchability(epubPath string) (unsuitable bool, reason string) {
+	prof := InspectEPUBProfile(epubPath)
+	return prof.Unsuitable, prof.Reason
+}
+
+// InspectEPUBProfile performs a fast bounded inspection of an EPUB archive to detect
+// graphic-novel/image-only editions, estimate total prose word count, and extract translator credits.
+func InspectEPUBProfile(epubPath string) EPUBMatchProfile {
+	var prof EPUBMatchProfile
 	if epubPath == "" {
-		return false, ""
+		return prof
 	}
 	zr, err := zip.OpenReader(epubPath)
 	if err != nil {
-		return false, ""
+		return prof
 	}
 	defer zr.Close()
 
 	containerBytes, err := readZipEntryBounded(zr, "META-INF/container.xml", 1<<20)
 	if err != nil {
-		return false, ""
+		return prof
 	}
 	opfPath := fsutil.ParseContainerOPFPath(containerBytes)
 	if opfPath == "" || !isSafeZipHref(opfPath) {
-		return false, ""
+		return prof
 	}
 	opfBytes, err := readZipEntryBounded(zr, opfPath, 4<<20)
 	if err != nil {
-		return false, ""
+		return prof
 	}
 	opfBase := path.Dir(opfPath)
 	if opfBase == "." {
@@ -583,10 +753,20 @@ func InspectEPUBMatchability(epubPath string) (unsuitable bool, reason string) {
 	}
 	det, err := parseOPFDetails(opfBytes, opfBase)
 	if err != nil || det == nil || det.meta == nil {
-		return false, ""
+		return prof
+	}
+	for _, tr := range det.meta.Translators {
+		prof.Translators = appendUnique(prof.Translators, tr)
+	}
+	for _, fld := range []string{det.meta.Title, det.meta.Author, det.meta.Description} {
+		for _, tr := range ExtractTranslatorNames(fld) {
+			prof.Translators = appendUnique(prof.Translators, tr)
+		}
 	}
 	if IsGraphicOrComicText(det.meta.Title) || IsGraphicOrComicText(det.meta.Author) || IsGraphicOrComicText(det.meta.Genre) {
-		return true, "Graphic Novel/Comic"
+		prof.Unsuitable = true
+		prof.Reason = "Graphic Novel/Comic"
+		return prof
 	}
 
 	zipByName := make(map[string]*zip.File, len(zr.File))
@@ -610,42 +790,54 @@ func InspectEPUBMatchability(epubPath string) (unsuitable bool, reason string) {
 	if zipImages > imgCount {
 		imgCount = zipImages
 	}
-	// Require at least 3 images before flagging as image-only so tiny text fixtures/pamphlets are never misclassified.
-	if imgCount < 3 {
-		return false, ""
-	}
 
 	candidates := det.spineHrefs
 	if len(candidates) == 0 {
 		candidates = fallbackHTML
 	}
 	if len(candidates) == 0 {
-		return true, "Image-only EPUB"
+		if imgCount >= 3 {
+			prof.Unsuitable = true
+			prof.Reason = "Image-only EPUB"
+		}
+		return prof
 	}
 
-	// Sample up to 20 spine documents (first 10 + 10 evenly spaced across the rest) so illustrated
-	// novels with image-heavy frontmatter still reach prose chapters while 200-page manga stay O(1).
+	var totalSpineBytes uint64
+	for _, href := range candidates {
+		if zf := zipByName[path.Clean(strings.TrimPrefix(href, "/"))]; zf != nil {
+			totalSpineBytes += zf.UncompressedSize64
+		}
+	}
+
+	// Sample up to 40 spine documents (first 10 + 30 evenly spaced across the rest) so illustrated
+	// novels, long classics, and 200-page manga all stay bounded and fast.
 	var sampled []string
-	const maxDocs = 20
+	const maxDocs = 40
 	if len(candidates) <= maxDocs {
 		sampled = candidates
 	} else {
 		sampled = make([]string, 0, maxDocs)
 		sampled = append(sampled, candidates[:10]...)
 		rest := candidates[10:]
-		for i := 0; i < 10; i++ {
-			idx := i * len(rest) / 10
+		for i := 0; i < maxDocs-10; i++ {
+			idx := i * len(rest) / (maxDocs - 10)
 			sampled = append(sampled, rest[idx])
 		}
 	}
 
-	const maxBytesPerDoc = 64 << 10
-	const maxTotalBytes = 512 << 10
+	const maxBytesPerDoc = 128 << 10
+	const maxTotalBytes = 2 << 20
 	const minProseWords = 40
 	totalRead := 0
 	totalWords := 0
-	for _, href := range sampled {
+	sparseDocs := 0
+	docsRead := 0
+	truncated := len(sampled) < len(candidates)
+
+	for idx, href := range sampled {
 		if totalRead >= maxTotalBytes {
+			truncated = true
 			break
 		}
 		zf := zipByName[path.Clean(strings.TrimPrefix(href, "/"))]
@@ -662,13 +854,47 @@ func InspectEPUBMatchability(epubPath string) (unsuitable bool, reason string) {
 		}
 		raw, _ := io.ReadAll(io.LimitReader(rc, int64(limit)))
 		_ = rc.Close()
+		if uint64(len(raw)) < zf.UncompressedSize64 {
+			truncated = true
+		}
 		totalRead += len(raw)
-		totalWords += countHTMLBodyWords(raw)
-		if totalWords >= minProseWords {
-			return false, ""
+		docsRead++
+		w := countHTMLBodyWords(raw)
+		totalWords += w
+		if w < 15 {
+			sparseDocs++
+		}
+		// Inspect early front-matter documents for explicit "Translated by ..." credits when OPF omitted them.
+		if idx < 5 && len(prof.Translators) == 0 && len(raw) > 0 {
+			snippet := raw
+			if len(snippet) > 12<<10 {
+				snippet = snippet[:12<<10]
+			}
+			plain := reHTMLTags.ReplaceAllString(reHTMLHiddenBlocks.ReplaceAllString(string(snippet), " "), " ")
+			for _, tr := range ExtractTranslatorNames(plain) {
+				prof.Translators = appendUnique(prof.Translators, tr)
+			}
 		}
 	}
-	return true, "Image-only EPUB"
+
+	estWords := totalWords
+	if truncated && totalRead > 0 && totalSpineBytes > uint64(totalRead) {
+		estWords = int(math.Round(float64(totalWords) * float64(totalSpineBytes) / float64(totalRead)))
+	}
+	prof.EstimatedWords = estWords
+
+	if imgCount >= 3 && totalWords < minProseWords {
+		prof.Unsuitable = true
+		prof.Reason = "Image-only EPUB"
+		return prof
+	}
+	// Catch heavily illustrated/scanned books (like comic/picture editions with only a handful of trailing text pages).
+	if imgCount >= 10 && docsRead >= 5 && sparseDocs*4 >= docsRead*3 && estWords < 2000 {
+		prof.Unsuitable = true
+		prof.Reason = "Illustrated/Image-only EPUB"
+		return prof
+	}
+	return prof
 }
 
 func coverCacheShortKey(baseFP, sidecarPath string) string {
