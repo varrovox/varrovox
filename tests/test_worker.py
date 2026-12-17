@@ -501,6 +501,88 @@ class TestDeviceAndErrorFormatting(unittest.TestCase):
             self.assertEqual(mlx_kokoro.configure_mlx_memory_limits(), 128 * 1024 * 1024)
             self.assertEqual(metal_recorded, [128 * 1024 * 1024])
 
+    def test_configure_xpu_memory_limits_and_periodic_xpu_cache_clearing(self):
+        recorded: list[tuple[float, object]] = []
+        fake_torch = types.SimpleNamespace(
+            xpu=types.SimpleNamespace(
+                is_available=lambda: True,
+                set_per_process_memory_fraction=lambda frac, dev=None: recorded.append((frac, dev)),
+            ),
+            inference_mode=contextlib.nullcontext,
+        )
+
+        with (
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch.dict(os.environ, {"VARROVOX_XPU_MEMORY_FRACTION": "", "E2A_XPU_MEMORY_FRACTION": ""}, clear=False),
+        ):
+            self.assertEqual(device_mod.configure_xpu_memory_limits("xpu"), device_mod.DEFAULT_XPU_MEMORY_FRACTION)
+            self.assertEqual(recorded, [(0.80, "xpu")])
+            self.assertIsNone(device_mod.configure_xpu_memory_limits("cpu"))
+
+        recorded.clear()
+        with (
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch.dict(os.environ, {"VARROVOX_XPU_MEMORY_FRACTION": "0.75"}, clear=False),
+        ):
+            self.assertEqual(device_mod.configure_xpu_memory_limits("xpu:0"), 0.75)
+            self.assertEqual(recorded, [(0.75, "xpu:0")])
+
+        recorded.clear()
+        with (
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch.dict(os.environ, {"VARROVOX_XPU_MEMORY_FRACTION": "unlimited"}, clear=False),
+        ):
+            self.assertIsNone(device_mod.configure_xpu_memory_limits("xpu"))
+            self.assertEqual(recorded, [])
+
+        # Verify Kokoro._infer flushes XPU allocator cache every 16 chunks
+        class _FakeOutTensor:
+            def __init__(self, arr):
+                self._arr = arr
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self._arr
+
+            def tolist(self):
+                return self._arr.tolist()
+
+        class _FakeKPipeline:
+            @staticmethod
+            def infer(_model, ps, _pack, _speed):
+                return types.SimpleNamespace(
+                    audio=_FakeOutTensor(np.zeros(240, dtype=np.float32)),
+                    pred_dur=_FakeOutTensor(np.ones(len(ps) + 2, dtype=np.int32)),
+                )
+
+        class _FakeXPUModel:
+            device = "xpu:0"
+            vocab = {"a": 1}
+
+        clear_calls: list[bool] = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(sys.modules, {"torch": fake_torch, "kokoro": types.SimpleNamespace(KPipeline=_FakeKPipeline)}),
+            mock.patch.object(tts_mod, "clear_device_cache", side_effect=lambda *, collect=True: clear_calls.append(collect)),
+        ):
+            k = tts_mod.Kokoro(
+                "bm_lewis",
+                "b",
+                device="xpu",
+                g2p_pipe=object(),
+                model=_FakeXPUModel(),
+                pack="pack",
+                cache_root=Path(tmp),
+            )
+            for _ in range(32):
+                k._infer("a")
+            self.assertEqual(clear_calls, [False, False])
+
     def test_gpu_pacer_adaptive_active_idle_and_cancel(self):
         slept: list[float] = []
         idle_val = [5.0]  # active user (< 60s)

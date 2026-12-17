@@ -108,6 +108,73 @@ for line in sys.stdin:
 	}
 }
 
+func TestLocalWorkerRecyclesAfterFatalAcceleratorError(t *testing.T) {
+	pythonBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not in PATH")
+	}
+	root := t.TempDir()
+	pkgDir := filepath.Join(root, "varrovox")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(pkgDir, "__init__.py"), []byte(""), 0o644)
+	_ = os.WriteFile(filepath.Join(pkgDir, "cli.py"), []byte(`import json, os, sys
+print(json.dumps({"type": "ready", "pid": os.getpid()}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    cmd = req.get("cmd")
+    if cmd == "shutdown":
+        print(json.dumps({"id": rid, "type": "result", "ok": True, "data": {"bye": True}}), flush=True)
+        break
+    if cmd == "render" and req.get("book") == "normal_err":
+        print(json.dumps({"id": rid, "type": "result", "ok": False, "error": "ValueError: bad chapter"}), flush=True)
+        continue
+    if cmd == "render" and req.get("book") == "xpu_oom":
+        print(json.dumps({"id": rid, "type": "result", "ok": False, "error": "RuntimeError: level_zero backend failed with error: 38 (UR_RESULT_ERROR_OUT_OF_HOST_MEMORY)"}), flush=True)
+        continue
+    print(json.dumps({"id": rid, "type": "result", "ok": True, "data": {"pid": os.getpid()}}), flush=True)
+`), 0o644)
+
+	w := NewLocalWorker(pythonBin, root, root, root, root, 5*time.Second)
+	defer w.Close()
+
+	// Warm start
+	if _, err := w.Render(context.Background(), "ok", []int{1}, nil); err != nil {
+		t.Fatalf("initial render failed: %v", err)
+	}
+	pid1 := w.Status().PID
+	if pid1 == 0 {
+		t.Fatal("expected running worker PID")
+	}
+
+	// Non-accelerator error keeps the warm worker alive (same PID)
+	if _, err := w.Render(context.Background(), "normal_err", []int{1}, nil); err == nil {
+		t.Fatal("expected error for normal_err")
+	}
+	if !w.Status().Running || w.Status().PID != pid1 {
+		t.Fatalf("expected warm worker PID %d to stay alive after non-accelerator error, got %+v", pid1, w.Status())
+	}
+
+	// Fatal Level Zero / XPU error recycles the subprocess so poisoned GPU context cannot wedge later jobs
+	if _, err := w.Render(context.Background(), "xpu_oom", []int{1}, nil); err == nil || !strings.Contains(err.Error(), "UR_RESULT_ERROR_OUT_OF_HOST_MEMORY") {
+		t.Fatalf("expected level_zero error, got %v", err)
+	}
+	if w.Status().Running {
+		t.Fatalf("expected worker to be recycled after fatal accelerator error, got %+v", w.Status())
+	}
+
+	// Next call spawns a fresh subprocess with a new PID
+	if _, err := w.Render(context.Background(), "ok", []int{1}, nil); err != nil {
+		t.Fatalf("render after recycle failed: %v", err)
+	}
+	pid2 := w.Status().PID
+	if pid2 == 0 || pid2 == pid1 {
+		t.Fatalf("expected new worker PID after recycle; pid1=%d pid2=%d", pid1, pid2)
+	}
+}
+
 func TestSanitizedWorkerEnvStripsServerSecrets(t *testing.T) {
 	env := sanitizedWorkerEnv(
 		[]string{

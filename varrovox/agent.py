@@ -53,8 +53,8 @@ from .device import (
     validate_gpu_duty_cycle,
     validate_idle_after,
 )
-from .media import encode_pcm_to_m4a
-from .render import render_chapter
+from .media import encode_chapter_m4a, encode_pcm_to_m4a
+from .render import render_chapter, render_chapter_to_wav
 from .runtime import ModelPool
 from .text import Lexicon
 from .tts import (
@@ -837,21 +837,44 @@ def process_lease(
                     hb.update_progress(min(100, int(done_units * 100 / total_units)))
 
             t0, h0, m0 = time.monotonic(), tts.hits, tts.misses
-            try:
-                audio, segments = render_fn(book, ch, tts, lex, seg_index=seg_index, on_chunk=on_chunk)
-            finally:
-                pool.sync_after(tts)
-                clear_device_cache()
-
-            if cancel_ev.is_set():
-                raise LeaseCancelledError("cancelled by server")
-            if stop_ev.is_set():
-                raise LeaseCancelledError("agent shutting down")
-
             m4a_path = work_dir / f"{stem}.m4a"
-            wav_ms = round(len(audio) * 1000 / SR)
-            m4a_ms = int(encode_pcm_to_m4a(audio, m4a_path))
-            del audio
+            if render_fn is render_chapter:
+                tmp_wav = work_dir / f".{stem}.tmp.wav"
+                try:
+                    total_samples, segments = render_chapter_to_wav(
+                        book, ch, tts, lex, tmp_wav, seg_index=seg_index, on_chunk=on_chunk
+                    )
+                finally:
+                    pool.sync_after(tts)
+                    clear_device_cache()
+
+                if cancel_ev.is_set():
+                    tmp_wav.unlink(missing_ok=True)
+                    raise LeaseCancelledError("cancelled by server")
+                if stop_ev.is_set():
+                    tmp_wav.unlink(missing_ok=True)
+                    raise LeaseCancelledError("agent shutting down")
+
+                wav_ms = round(total_samples * 1000 / SR)
+                try:
+                    m4a_ms = int(encode_chapter_m4a(tmp_wav, m4a_path))
+                finally:
+                    tmp_wav.unlink(missing_ok=True)
+            else:
+                try:
+                    audio, segments = render_fn(book, ch, tts, lex, seg_index=seg_index, on_chunk=on_chunk)
+                finally:
+                    pool.sync_after(tts)
+                    clear_device_cache()
+
+                if cancel_ev.is_set():
+                    raise LeaseCancelledError("cancelled by server")
+                if stop_ev.is_set():
+                    raise LeaseCancelledError("agent shutting down")
+
+                wav_ms = round(len(audio) * 1000 / SR)
+                m4a_ms = int(encode_pcm_to_m4a(audio, m4a_path))
+                del audio
 
             clamp_segments_to_duration(segments, m4a_ms)
 

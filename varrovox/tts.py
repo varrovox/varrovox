@@ -34,6 +34,7 @@ from .device import (
     canonical_voice_cache_name,
     clear_device_cache,
     clear_mlx_cache,
+    configure_xpu_memory_limits,
     detect_device,
     hf_download_cached,
     pacer_from_env,
@@ -515,6 +516,8 @@ class Kokoro:
             from kokoro import KModel
 
             self.device = chosen
+            if str(self.device).strip().lower().startswith("xpu"):
+                configure_xpu_memory_limits(self.device)
             self.model = KModel(repo_id=REPO).to(self.device).eval()
         self._vocab = self.model.vocab
         if str(self.device).startswith("mps"):
@@ -564,11 +567,16 @@ class Kokoro:
             out = KPipeline.infer(self.model, ps[:510], self.pack, self.speed)
         audio = out.audio.detach().cpu().numpy().astype(np.float32)
         pred_dur = [int(x) for x in out.pred_dur.detach().cpu().tolist()] if out.pred_dur is not None else []
+        del out
         if pacer is not None and pacer.enabled:
             pacer.pace(time.monotonic() - t0)
         self._infer_count += 1
-        # Keep MPS unified memory allocator bounded during multi-hour chapters without stalling every chunk.
-        if self._infer_count % 32 == 0 and str(self.device).startswith("mps"):
+        dev_str = str(getattr(self.model, "device", self.device) or self.device or "").strip().lower()
+        # Keep XPU (4 GB discrete cards / Level Zero) and MPS unified-memory allocators bounded
+        # across multi-hour chapters where variable phoneme lengths fragment cached blocks.
+        if dev_str.startswith("xpu") and self._infer_count % 16 == 0:
+            clear_device_cache(collect=False)
+        elif dev_str.startswith("mps") and self._infer_count % 32 == 0:
             clear_device_cache(collect=False)
         return audio, pred_dur
 

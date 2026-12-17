@@ -18,7 +18,7 @@ import numpy as np
 
 from .audiobook import AudiobookProbe, AudioTrack, iter_audio_16k_mono_window_batches
 from .book import atomic_write_text, env_get
-from .device import clear_device_cache, detect_device, hf_from_pretrained_cached
+from .device import clear_device_cache, configure_xpu_memory_limits, detect_device, hf_from_pretrained_cached
 
 DEFAULT_CTC_MODEL = "facebook/wav2vec2-base-960h"
 TRANSCRIPT_CACHE_VERSION = 2
@@ -211,6 +211,8 @@ class CTCTranscriber:
             return
         from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
 
+        if self._device_type == "xpu":
+            configure_xpu_memory_limits(self.device)
         self.processor = hf_from_pretrained_cached(Wav2Vec2Processor.from_pretrained, self.model_id)
         self.model = hf_from_pretrained_cached(
             Wav2Vec2ForCTC.from_pretrained, self.model_id, dtype=self.dtype

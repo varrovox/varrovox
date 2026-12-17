@@ -117,6 +117,24 @@ func pickLocalAssistIndex(queue []int, sizes map[int]int64, remoteSlots int) int
 	return -1
 }
 
+func insertChapterInOrder(queue []int, chIdx int, orderPos map[int]int) []int {
+	targetPos, hasTarget := orderPos[chIdx]
+	if !hasTarget {
+		return append(queue, chIdx)
+	}
+	idx := len(queue)
+	for i, existing := range queue {
+		if p, ok := orderPos[existing]; ok && p > targetPos {
+			idx = i
+			break
+		}
+	}
+	queue = append(queue, 0)
+	copy(queue[idx+1:], queue[idx:])
+	queue[idx] = chIdx
+	return queue
+}
+
 func (h *HybridWorker) RenderChaptersParallel(
 	ctx context.Context,
 	slug string,
@@ -148,6 +166,10 @@ func (h *HybridWorker) RenderChaptersParallel(
 		remoteSlots = len(chapters)
 	}
 	sizes := h.chapterScriptSizes(slug, chapters)
+	orderPos := make(map[int]int, len(chapters))
+	for i, chIdx := range chapters {
+		orderPos[chIdx] = i
+	}
 	localAvail := h.LocalAvailable()
 	localAssist := localAvail && h.ParallelLocalAssist
 
@@ -159,6 +181,7 @@ func (h *HybridWorker) RenderChaptersParallel(
 	queue := append([]int(nil), chapters...)
 	remoteActive := remoteSlots
 	remoteClaimedAny := onlineRemote > 0
+	localInFlight := false
 	completedAny := false
 	preempted := false
 	var firstErr error
@@ -184,6 +207,9 @@ func (h *HybridWorker) RenderChaptersParallel(
 			defer wg.Done()
 			for {
 				mu.Lock()
+				for len(queue) == 0 && localInFlight && jobCtx.Err() == nil && firstErr == nil && !preempted {
+					cond.Wait()
+				}
 				if jobCtx.Err() != nil || firstErr != nil || preempted || len(queue) == 0 {
 					remoteActive--
 					cond.Broadcast()
@@ -230,7 +256,7 @@ func (h *HybridWorker) RenderChaptersParallel(
 				}
 				if IsRetryableRemoteError(err) && localAvail {
 					log.Printf("[remote-worker] falling back to local worker for %s chapter %d: %v", slug, chIdx, err)
-					queue = append([]int{chIdx}, queue...)
+					queue = insertChapterInOrder(queue, chIdx, orderPos)
 					remoteActive--
 					cond.Broadcast()
 					mu.Unlock()
@@ -279,6 +305,7 @@ func (h *HybridWorker) RenderChaptersParallel(
 
 				var chIdx int
 				remoteOnline := remoteActive > 0 && h.Broker.HasOnlineWorker("render")
+				assisted := remoteOnline
 				if remoteOnline {
 					if !localAssist {
 						cond.Wait()
@@ -297,20 +324,34 @@ func (h *HybridWorker) RenderChaptersParallel(
 					chIdx = queue[0]
 					queue = queue[1:]
 				}
+				localInFlight = true
 				mu.Unlock()
 
 				res, err := h.ConversionWorker.Render(jobCtx, slug, []int{chIdx}, onProgress)
 
 				mu.Lock()
+				localInFlight = false
 				if err == nil {
 					completedAny = true
 					lastRes = res
 					cond.Broadcast()
 				} else if jobCtx.Err() == nil {
-					if firstErr == nil {
-						firstErr = err
+					if preempted {
+						queue = insertChapterInOrder(queue, chIdx, orderPos)
+						cond.Broadcast()
+					} else if assisted && remoteActive > 0 && h.Broker.HasOnlineWorker("render") {
+						log.Printf("[hybrid-worker] local assist failed on %s chapter %d (%v); re-queuing for remote worker(s) and disabling local assist for this job", slug, chIdx, err)
+						queue = insertChapterInOrder(queue, chIdx, orderPos)
+						localAssist = false
+						cond.Broadcast()
+					} else {
+						if firstErr == nil {
+							firstErr = err
+						}
+						cancelJob()
+						cond.Broadcast()
 					}
-					cancelJob()
+				} else {
 					cond.Broadcast()
 				}
 				mu.Unlock()

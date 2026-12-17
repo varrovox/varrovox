@@ -15,6 +15,7 @@ from typing import Callable, TypeVar
 from .book import env_get
 
 KOKORO_REPO = "hexgrad/Kokoro-82M"
+DEFAULT_XPU_MEMORY_FRACTION = 0.80
 SPEED_MIN = 0.5
 SPEED_MAX = 2.0
 GPU_DUTY_CYCLE_MIN = 0.1
@@ -158,6 +159,40 @@ def clear_device_cache(*, collect: bool = True) -> None:
             torch.mps.empty_cache()
     except Exception:
         pass
+
+
+def configure_xpu_memory_limits(device: str | None = None) -> float | None:
+    """Cap PyTorch's XPU caching allocator fraction so variable-length chunks reclaim cached
+    VRAM blocks before Intel Level Zero hits fatal UR_RESULT_ERROR_OUT_OF_HOST_MEMORY.
+
+    Controlled by `VARROVOX_XPU_MEMORY_FRACTION` (default: 0.80; set to `unlimited`, `none`,
+    `off`, or `0` to leave PyTorch's default untouched). Returns the applied fraction or `None`.
+    """
+    if device is not None and not str(device).strip().lower().startswith("xpu"):
+        return None
+    raw = env_get("XPU_MEMORY_FRACTION", str(DEFAULT_XPU_MEMORY_FRACTION)).strip().lower()
+    if raw in ("unlimited", "none", "off", "0", "-1"):
+        return None
+    try:
+        frac = float(raw)
+    except ValueError:
+        frac = DEFAULT_XPU_MEMORY_FRACTION
+    if not math.isfinite(frac) or frac <= 0.0:
+        return None
+    frac = min(1.0, max(0.1, frac))
+    try:
+        import torch
+
+        if (
+            hasattr(torch, "xpu")
+            and torch.xpu.is_available()
+            and hasattr(torch.xpu, "set_per_process_memory_fraction")
+        ):
+            torch.xpu.set_per_process_memory_fraction(frac, device)
+            return frac
+    except Exception:
+        return None
+    return None
 
 
 def hf_download_cached(repo_id: str, filename: str) -> str:

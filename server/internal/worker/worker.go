@@ -495,6 +495,12 @@ func (w *LocalWorker) call(ctx context.Context, req rpcRequest, onProgress Progr
 				if errMsg == "" {
 					errMsg = "varrovox worker failed without returning an error message"
 				}
+				if isFatalAcceleratorError(errMsg) {
+					log.Printf("[varrovox-worker] recycling worker after fatal accelerator error: %s", errMsg)
+					w.procMu.Lock()
+					w.killAndReapLocked()
+					w.procMu.Unlock()
+				}
 				return nil, errors.New(errMsg)
 			}
 			return msg.Data, nil
@@ -727,6 +733,33 @@ func (w *LocalWorker) PackageWithOpts(ctx context.Context, slug string, opts Pac
 	}
 	var res PackageResult
 	return &res, json.Unmarshal(raw, &res)
+}
+
+// isFatalAcceleratorError reports whether a worker RPC error indicates a GPU/accelerator runtime
+// failure (such as Intel Level Zero / i915 OOM, CUDA assert/OOM, or MPS OOM) that may leave the
+// driver context wedged until the warm Python subprocess is recycled.
+func isFatalAcceleratorError(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	for _, marker := range []string{
+		"level_zero",
+		"ur_result_error_",
+		"ze_result_error_",
+		"pi_error_",
+		"xpu out of memory",
+		"xpu error",
+		"cuda error:",
+		"cuda out of memory",
+		"cublas_status_",
+		"cudnn_status_",
+		"mps backend out of memory",
+		"mtlcommandbuffer",
+		"outofmemoryerror",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 var workerRedactedEnvKeys = map[string]bool{

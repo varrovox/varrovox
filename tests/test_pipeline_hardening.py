@@ -596,6 +596,53 @@ file = "01.md"
             pcts = [int(d * 100 / t) for d, t in seen]
             self.assertEqual(pcts, [25, 50, 75, 100])
 
+    def test_render_chapter_to_wav_matches_in_memory_and_cleans_up_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "demo"
+            (bdir / "script").mkdir(parents=True)
+            (bdir / "out" / "wav").mkdir(parents=True)
+            (bdir / "book.toml").write_text(
+                'title = "Demo"\nvoice = "bm_lewis"\nlang = "b"\nspeed = 1.0\n'
+                '[[chapters]]\ntitle = "Ch 1"\nfile = "01.md"\n',
+                encoding="utf-8",
+            )
+            (bdir / "script" / "01.md").write_text(
+                "# [p001-s0001] Heading.\n\n[p001-s0002] Hot peak sentence.\n\n* * *\n\n[p001-s0003] Final sentence.\n",
+                encoding="utf-8",
+            )
+            book = Book.load(bdir)
+            lex = text_mod.Lexicon([], "b")
+
+            class _HotTTS:
+                def speak_aligned(self, items):
+                    # Include >1.0 peak so soft_limit is exercised identically in streaming vs buffered paths
+                    sig = np.linspace(-1.4, 1.4, 2400, dtype=np.float32)
+                    return sig, [tts_mod.AlignedSpan(items[0][0], 0, 2400)]
+
+            buf_audio, buf_aligned = render_mod.render_chapter(book, book.chapters[0], _HotTTS(), lex)
+            ref_wav = bdir / "out" / "wav" / "ref.wav"
+            render_mod._atomic_write_wav(ref_wav, buf_audio, tts_mod.SR)
+
+            stream_wav = bdir / "out" / "wav" / "stream.wav"
+            total_samples, stream_aligned = render_mod.render_chapter_to_wav(
+                book, book.chapters[0], _HotTTS(), lex, stream_wav
+            )
+
+            self.assertEqual(total_samples, len(buf_audio))
+            self.assertEqual(stream_aligned, buf_aligned)
+            self.assertEqual(stream_wav.read_bytes(), ref_wav.read_bytes())
+
+            # Error mid-chapter must not leave temp wav files behind or touch destination
+            class _FailingTTS:
+                def speak_aligned(self, items):
+                    raise RuntimeError("boom mid-chapter")
+
+            fail_wav = bdir / "out" / "wav" / "fail.wav"
+            with self.assertRaises(RuntimeError):
+                render_mod.render_chapter_to_wav(book, book.chapters[0], _FailingTTS(), lex, fail_wav)
+            self.assertFalse(fail_wav.exists())
+            self.assertEqual(list((bdir / "out" / "wav").glob("*.tmp.wav")), [])
+
 
 class TestPackageReadaloudScanAndWorker(unittest.TestCase):
     def test_package_safe_name_sanitizes_traversal(self):

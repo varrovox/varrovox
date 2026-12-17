@@ -41,21 +41,34 @@ def _atomic_write_wav(dst: Path, audio: np.ndarray, sample_rate: int = SR) -> No
         raise
 
 
-def render_chapter(
+def render_chapter_stream(
     book: Book,
     chapter: dict,
     tts: Kokoro,
     lex: Lexicon,
+    on_audio: Callable[[np.ndarray], None],
     seg_index: dict[str, dict] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
-) -> tuple[np.ndarray, list[dict]]:
-    """Render one chapter script and return `(audio_float32, aligned_segments)`."""
+) -> tuple[int, list[dict]]:
+    """Render one chapter script incrementally, streaming soft-limited float32 chunks to `on_audio`.
+
+    Returns `(total_samples, aligned_segments)` while keeping peak audio RAM O(paragraph)
+    instead of holding the entire chapter in memory.
+    """
     blocks: list[ScriptBlock] = parse_script_blocks(book.script(chapter).read_text(encoding="utf-8"))
     seg_index = seg_index or {}
 
-    parts: list[np.ndarray] = [silence(book.pause("chapter_start"))]
-    cursor = len(parts[0])
+    cursor = 0
     aligned: list[dict] = []
+
+    def _emit_audio(chunk: np.ndarray) -> None:
+        nonlocal cursor
+        n = len(chunk)
+        if n:
+            on_audio(chunk)
+            cursor += n
+
+    _emit_audio(silence(book.pause("chapter_start")))
 
     block_weights = [
         sum(max(1, len(ln.text)) for ln in b.lines) if b.kind != "section" else 0
@@ -67,14 +80,10 @@ def render_chapter(
 
     for i, blk in enumerate(blocks):
         if blk.kind == "section":
-            s = silence(book.pause("section"))
-            parts.append(s)
-            cursor += len(s)
+            _emit_audio(silence(book.pause("section")))
             continue
         if blk.kind == "subheading" and i and blocks[i - 1].kind != "section":
-            s = silence(book.pause("section"))
-            parts.append(s)
-            cursor += len(s)
+            _emit_audio(silence(book.pause("section")))
 
         is_heading = blk.kind in ("heading", "subheading")
         items = [(ln.seg_id, lex.apply(ln.text, is_heading=is_heading), ln.extra_ids) for ln in blk.lines]
@@ -92,10 +101,13 @@ def render_chapter(
             audio, spans = tts.speak_aligned(items, on_chunk=_on_subchunk)
         else:
             audio, spans = tts.speak_aligned(items)
-        parts.append(audio)
+
+        audio = soft_limit(audio, in_place=True)
+        start_cursor = cursor
+        _emit_audio(audio)
         for sp in spans:
-            start_ms = round((cursor + sp.start_sample) * 1000 / SR)
-            end_ms = round((cursor + sp.end_sample) * 1000 / SR)
+            start_ms = round((start_cursor + sp.start_sample) * 1000 / SR)
+            end_ms = round((start_cursor + sp.end_sample) * 1000 / SR)
             entry: dict = {
                 "id": sp.seg_id,
                 "kind": blk.kind,
@@ -111,7 +123,6 @@ def render_chapter(
             if sp.extra_ids:
                 entry["extra_ids"] = list(sp.extra_ids)
             aligned.append(entry)
-        cursor += len(audio)
         done_weight += blk_weight
         if on_chunk is not None and total_weight > 0 and done_weight > last_reported:
             last_reported = done_weight
@@ -121,13 +132,64 @@ def render_chapter(
         if nxt in (None, "section", "subheading"):
             continue
         pause_key = {"heading": "heading", "subheading": "subheading"}.get(blk.kind, "paragraph")
-        s = silence(book.pause(pause_key))
-        parts.append(s)
-        cursor += len(s)
+        _emit_audio(silence(book.pause(pause_key)))
 
-    end_sil = silence(book.pause("chapter_end"))
-    parts.append(end_sil)
-    total_samples = sum(len(p) for p in parts)
+    _emit_audio(silence(book.pause("chapter_end")))
+    return cursor, aligned
+
+
+def render_chapter_to_wav(
+    book: Book,
+    chapter: dict,
+    tts: Kokoro,
+    lex: Lexicon,
+    wav_path: Path,
+    seg_index: dict[str, dict] | None = None,
+    on_chunk: Callable[[int, int], None] | None = None,
+) -> tuple[int, list[dict]]:
+    """Stream-render one chapter directly to an atomic PCM_16 WAV file without buffering the full chapter in RAM."""
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".varrovox-", suffix=".tmp.wav", dir=str(wav_path.parent))
+    os.close(fd)
+    tmp_wav = Path(tmp_name)
+    try:
+        with sf.SoundFile(tmp_wav, mode="w", samplerate=SR, channels=1, subtype="PCM_16", format="WAV") as wf:
+            total_samples, aligned = render_chapter_stream(
+                book,
+                chapter,
+                tts,
+                lex,
+                wf.write,
+                seg_index=seg_index,
+                on_chunk=on_chunk,
+            )
+        os.chmod(tmp_wav, 0o644)
+        os.replace(tmp_wav, wav_path)
+        return total_samples, aligned
+    except BaseException:
+        tmp_wav.unlink(missing_ok=True)
+        raise
+
+
+def render_chapter(
+    book: Book,
+    chapter: dict,
+    tts: Kokoro,
+    lex: Lexicon,
+    seg_index: dict[str, dict] | None = None,
+    on_chunk: Callable[[int, int], None] | None = None,
+) -> tuple[np.ndarray, list[dict]]:
+    """Render one chapter script and return `(audio_float32, aligned_segments)`."""
+    parts: list[np.ndarray] = []
+    total_samples, aligned = render_chapter_stream(
+        book,
+        chapter,
+        tts,
+        lex,
+        parts.append,
+        seg_index=seg_index,
+        on_chunk=on_chunk,
+    )
     out = np.empty(total_samples, dtype=np.float32)
     off = 0
     for idx in range(len(parts)):
@@ -138,7 +200,7 @@ def render_chapter(
             off += n_seg
         parts[idx] = np.empty(0, dtype=np.float32)
     parts.clear()
-    return soft_limit(out, in_place=True), aligned
+    return out, aligned
 
 
 def render(
@@ -203,11 +265,12 @@ def render(
 
         t0, h0, m0 = time.time(), tts.hits, tts.misses
         try:
-            audio, segments = render_chapter(book, ch, tts, lex, seg_index=seg_index, on_chunk=on_chunk)
+            total_samples, segments = render_chapter_to_wav(
+                book, ch, tts, lex, wav_path, seg_index=seg_index, on_chunk=on_chunk
+            )
         finally:
             clear_device_cache()
-        _atomic_write_wav(wav_path, audio, SR)
-        wav_ms = round(len(audio) * 1000 / SR)
+        wav_ms = round(total_samples * 1000 / SR)
         m4a_ms = encode_chapter_m4a(wav_path, m4a_path)
         clamp_segments_to_duration(segments, m4a_ms)
 
@@ -225,7 +288,7 @@ def render(
         flush_tts_cache_writes()
         maybe_prune_tts_cache_async()
 
-        secs, wall = len(audio) / SR, time.time() - t0
+        secs, wall = total_samples / SR, time.time() - t0
         total_audio += secs
         total_wall += wall
         if send_ev:

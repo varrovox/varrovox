@@ -937,4 +937,141 @@ func TestHybridWorkerSkipsLocalAssistWhenLocalPythonUnavailable(t *testing.T) {
 	}
 }
 
+type failingAssistLocalWorker struct {
+	stubLocalWorker
+	failErr     error
+	failStarted chan int
+	releaseFail chan struct{}
+}
+
+func (f *failingAssistLocalWorker) Render(ctx context.Context, slug string, only []int, onProgress ProgressFunc) (map[string]any, error) {
+	f.mu.Lock()
+	f.renderCalls++
+	f.mu.Unlock()
+	if f.failStarted != nil && len(only) > 0 {
+		select {
+		case f.failStarted <- only[0]:
+		default:
+		}
+	}
+	if f.releaseFail != nil {
+		select {
+		case <-f.releaseFail:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, f.failErr
+}
+
+func TestHybridWorkerDegradesToRemoteWhenLocalAssistFails(t *testing.T) {
+	tmp := t.TempDir()
+	booksDir := filepath.Join(tmp, "books")
+	bookDir := filepath.Join(booksDir, "rescue-book")
+	_ = os.MkdirAll(filepath.Join(bookDir, "script"), 0o755)
+	_ = os.MkdirAll(filepath.Join(bookDir, "out", "audio"), 0o755)
+
+	var tomlBuf strings.Builder
+	tomlBuf.WriteString("title = \"Rescue Book\"\nauthor = \"Author\"\nvoice = \"bm_lewis\"\nlang = \"b\"\nspeed = 1.0\n\n")
+	chapters := make([]int, 0, 8)
+	for i := 1; i <= 8; i++ {
+		fname := fmt.Sprintf("%02d-ch%d.md", i, i)
+		fmt.Fprintf(&tomlBuf, "[[chapters]]\ntitle = \"Chapter %d\"\nfile = \"%s\"\n\n", i, fname)
+		_ = os.WriteFile(filepath.Join(bookDir, "script", fname), make([]byte, 2000), 0o644)
+		chapters = append(chapters, i)
+	}
+	_ = os.WriteFile(filepath.Join(bookDir, "book.toml"), []byte(tomlBuf.String()), 0o644)
+
+	broker := NewRemoteBroker(booksDir, "", 5*time.Second)
+	defer broker.Close()
+
+	// Hold local assist failure until remote has drained every other chapter from the queue
+	// to verify both mid-queue and tail-chapter rescue without aborting the job.
+	failStarted := make(chan int, 1)
+	releaseFail := make(chan struct{})
+	var releaseOnce sync.Once
+	local := &failingAssistLocalWorker{
+		failErr:     errors.New("RuntimeError: level_zero backend failed with error: 38 (UR_RESULT_ERROR_OUT_OF_HOST_MEMORY)"),
+		failStarted: failStarted,
+		releaseFail: releaseFail,
+	}
+	hw := NewHybridWorker(local, broker)
+
+	var remoteMu sync.Mutex
+	remoteRendered := []int{}
+	remoteCtx, cancelRemote := context.WithCancel(context.Background())
+	remoteDone := make(chan struct{})
+	go func() {
+		defer close(remoteDone)
+		for {
+			lease, err := broker.Claim(remoteCtx, ClaimRequest{
+				WorkerID:     "mac",
+				Name:         "Mac M4 Pro",
+				Capabilities: []string{"render"},
+				WaitSec:      5,
+			})
+			if err != nil {
+				return
+			}
+			if lease == nil {
+				continue
+			}
+			if lease.Chapter == 1 {
+				// Ensure local assist has picked up its tail chapter before remote drains the rest.
+				select {
+				case <-failStarted:
+				case <-remoteCtx.Done():
+					return
+				}
+			}
+			tmpM4A := filepath.Join(bookDir, "out", "audio", fmt.Sprintf(".tmp-%d.m4a", lease.Chapter))
+			_ = os.WriteFile(tmpM4A, []byte("M4A"), 0o644)
+			if err := broker.CommitResult(lease.LeaseID, "mac", tmpM4A, ChapterUploadMeta{DurationMS: 1000}); err == nil {
+				remoteMu.Lock()
+				remoteRendered = append(remoteRendered, lease.Chapter)
+				nDone := len(remoteRendered)
+				remoteMu.Unlock()
+				if nDone == 7 {
+					// All other 7 chapters are done; now let local assist fail on the 8th!
+					releaseOnce.Do(func() { close(releaseFail) })
+				}
+			}
+		}
+	}()
+	waitForWaiterCount(t, broker, 1)
+
+	var doneMu sync.Mutex
+	doneChapters := map[int]int{}
+	preempted, _, err := hw.RenderChaptersParallel(context.Background(), "rescue-book", chapters, nil, func(ev map[string]any) {
+		if ev["event"] == "chapter_done" {
+			if ch, ok := ev["chapter"].(float64); ok {
+				doneMu.Lock()
+				doneChapters[int(ch)]++
+				doneMu.Unlock()
+			}
+		}
+	})
+	releaseOnce.Do(func() { close(releaseFail) })
+	cancelRemote()
+	<-remoteDone
+
+	if err != nil {
+		t.Fatalf("expected remote worker to rescue failed local assist chapter, got err=%v", err)
+	}
+	if preempted {
+		t.Fatal("expected preempted=false")
+	}
+	for i := 1; i <= 8; i++ {
+		if doneChapters[i] != 1 {
+			t.Fatalf("chapter %d completed %d times (want 1); done=%+v remote=%v", i, doneChapters[i], doneChapters, remoteRendered)
+		}
+	}
+	local.mu.Lock()
+	localCalls := local.renderCalls
+	local.mu.Unlock()
+	if localCalls != 1 {
+		t.Fatalf("expected local assist to be disabled after its failure (1 call), got %d", localCalls)
+	}
+}
+
 
