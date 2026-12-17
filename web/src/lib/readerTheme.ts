@@ -3,11 +3,15 @@ import { PLAYER_SPEED_MAX, PLAYER_SPEED_MIN } from './audioClips.ts';
 export type ReaderTheme = 'auto' | 'light' | 'sepia' | 'ink';
 export type ReaderFlow = 'paginated' | 'scrolled';
 export type ReaderFontChoice = 'serif' | 'sans' | 'publisher';
+export type ReaderMargins = 'narrow' | 'medium' | 'wide';
+export type ReaderSpread = 'auto' | 'single';
 
 export interface ReaderPrefs {
   theme: ReaderTheme;
   flow: ReaderFlow;
   font: ReaderFontChoice;
+  margins: ReaderMargins;
+  spread: ReaderSpread;
   fontSize: number;
   lineHeight: number;
   autoFollow: boolean;
@@ -46,6 +50,8 @@ export function defaultReaderPrefs(): ReaderPrefs {
     theme: 'auto',
     flow: 'paginated',
     font: 'serif',
+    margins: 'medium',
+    spread: 'auto',
     fontSize: 110,
     lineHeight: 1.7,
     autoFollow: true,
@@ -66,6 +72,9 @@ export function normalizeReaderPrefs(raw: unknown): ReaderPrefs {
   const flow: ReaderFlow = obj.flow === 'scrolled' ? 'scrolled' : 'paginated';
   const font: ReaderFontChoice =
     obj.font === 'sans' || obj.font === 'publisher' ? obj.font : 'serif';
+  const margins: ReaderMargins =
+    obj.margins === 'narrow' || obj.margins === 'wide' ? obj.margins : 'medium';
+  const spread: ReaderSpread = obj.spread === 'single' ? 'single' : 'auto';
   const fontSize =
     typeof obj.fontSize === 'number' && Number.isFinite(obj.fontSize)
       ? Math.max(85, Math.min(150, Math.round(obj.fontSize)))
@@ -86,6 +95,8 @@ export function normalizeReaderPrefs(raw: unknown): ReaderPrefs {
     theme: normalizeReaderTheme(obj.theme),
     flow,
     font,
+    margins,
+    spread,
     fontSize,
     lineHeight,
     autoFollow,
@@ -180,14 +191,9 @@ export function buildReaderContentCSS(
       a { color: ${palette.ink} !important; text-decoration: underline; text-underline-offset: 2px; }
       img, svg { max-width: 100% !important; height: auto !important; }
       span[id^="p"] {
-        cursor: pointer;
         border-radius: 3px;
+        -webkit-touch-callout: none;
         transition: background 0.12s ease;
-      }
-      @media (hover: hover) {
-        span[id^="p"]:hover {
-          background: ${palette.selection};
-        }
       }
       span[id^="p"].vv-selected {
         background: ${palette.selection};

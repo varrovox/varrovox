@@ -137,6 +137,12 @@ export function measureSelectedSentence(
   if (!span || !span.isConnected || !stageEl) return { visible: false, place: 'bottom' };
   const stageRect = stageEl.getBoundingClientRect();
   if (stageRect.height <= 0) return { visible: false, place: 'bottom' };
+  const stageStyle = typeof window !== 'undefined' ? window.getComputedStyle(stageEl) : null;
+  const padTop = stageStyle ? parseFloat(stageStyle.paddingTop) || 0 : 0;
+  const padBottom = stageStyle ? parseFloat(stageStyle.paddingBottom) || 0 : 0;
+  const contentTop = stageRect.top + padTop;
+  const contentBottom = stageRect.bottom - padBottom;
+  if (contentBottom <= contentTop) return { visible: false, place: 'bottom' };
   if (typeof spineIndex === 'number' && renderer?.getContents) {
     const activeContents = renderer.getContents() as Array<{ index: number }> | undefined;
     if (activeContents && activeContents.length > 0 && !activeContents.some((c) => c.index === spineIndex)) {
@@ -161,7 +167,7 @@ export function measureSelectedSentence(
       }
       const top = offsetY + r.top;
       const bottom = offsetY + r.bottom;
-      return bottom > stageRect.top && top < stageRect.bottom;
+      return bottom > contentTop && top < contentBottom;
     })
     .map((r) => ({
       top: offsetY + r.top,
@@ -174,9 +180,9 @@ export function measureSelectedSentence(
   const selBottom = Math.max(...visibleRects.map((r) => r.bottom));
   // Single-row desktop sentence bar is ~54px tall; two-row phone sentence bar is ~108px tall.
   const barZone = typeof window !== 'undefined' && window.innerWidth < 640 ? 124 : 84;
-  if (selBottom <= stageRect.bottom - barZone) return { visible: true, place: 'bottom' };
-  const topClearance = selTop - stageRect.top;
-  const bottomClearance = stageRect.bottom - selBottom;
+  if (selBottom <= contentBottom - barZone) return { visible: true, place: 'bottom' };
+  const topClearance = selTop - contentTop;
+  const bottomClearance = contentBottom - selBottom;
   return {
     visible: true,
     place: topClearance >= barZone || topClearance > bottomClearance ? 'top' : 'bottom',
