@@ -23,8 +23,11 @@ export function useSearchBackLayer(opts: {
   isActive: () => boolean;
   onClear: () => void;
 }) {
+  // Memoize via $derived so typing further characters keeps active === true instead of
+  // tearing down and re-pushing the back layer (whose async history.back() pops the new layer).
+  const active = $derived(Boolean(opts.isActive()));
   $effect(() => {
-    if (!opts.isActive()) return;
+    if (!active) return;
     return pushBackLayer(() => {
       if (opts.navPos != null && readNavStamp(window.history.state) !== opts.navPos) return;
       opts.onClear();
