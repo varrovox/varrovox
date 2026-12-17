@@ -38,6 +38,8 @@ docker compose up --build
 # Open http://localhost:8080
 ```
 
+On first start the server log prints a one-time **setup code** (`first-run setup required — … enter setup code XXXX-XXXX-XXXX`; with `-d`, read it via `docker compose logs varrovox`). The setup screen asks for it before creating the first admin account, so nobody else who can reach port 8080 can claim your server first.
+
 - **Default (`local-worker`):** All-in-one Go server + on-demand Python Kokoro/alignment worker (CPU). The Python worker spawns on demand, stays warm across Studio previews (~200 ms), and auto-exits after `VARROVOX_WORKER_IDLE` (default `5m`).
 - **Prebuilt GHCR images:** Multi-arch (`linux/amd64`, `linux/arm64`) release images are published as `ghcr.io/varrovox/varrovox:latest` (all-in-one) and `ghcr.io/varrovox/varrovox:lean` (Go-only). To pull instead of building locally, uncomment `image:` and comment out `build:` on the service you want in [docker-compose.yml](docker-compose.yml), then run `docker compose up -d` (or `docker compose --profile lean up -d varrovox-lean` for `:lean`).
 - **Lean Go-only (`--profile lean`):** `docker compose --profile lean up --build varrovox-lean` (~25–40 MB RAM, includes `ffmpeg`/`ffprobe` without Python; ideal for browsing, streaming, external audiobook scanning/transcoding, e-reader sync, or offloading chapter rendering to a remote `varrovox agent` via `VARROVOX_WORKER_TOKEN`—pass the `varrovox-lean` service name so Compose doesn't also launch `varrovox` on port 8080, and use the default `local-worker` image for EPUB extraction, scanning, Auto-Prep, forced alignment, and packaging).
@@ -136,7 +138,7 @@ vv jobs list
 
 By default (`VARROVOX_AUTH_MODE=auto`), `varrovox-server` starts with **built-in accounts (`local`)** enabled whenever no external SSO variables are configured:
 
-- **First-run setup:** Open Varrovox in your browser and create the first admin account (username or email + password). If you are upgrading from an older single-user database, setup offers to move your existing reading progress, notes, and collections onto the new admin account.
+- **First-run setup:** Open Varrovox in your browser, enter the setup code printed in the server log (it changes on every restart until setup is finished), and create the first admin account (username or email + password). If you are upgrading from an older single-user database, setup offers to move your existing reading progress, notes, and collections onto the new admin account.
 - **Adding family members (no SMTP required):** In **Admin → People**, add household members with either a **one-time invite link** (so they choose their own password) or a password set directly (handy for kids’ tablets), choose their role (`admin` vs. `reader`), and optionally restrict them to shelves like `kids` or `family`.
 - **Headless / automated seeding:** Optionally pass `VARROVOX_INITIAL_ADMIN_USER` and `VARROVOX_INITIAL_ADMIN_PASSWORD` (or `VARROVOX_INITIAL_ADMIN_PASSWORD_FILE`) on first boot to create the initial admin non-interactively (skipped once accounts exist).
 - **Operator password recovery:** Reset any user’s password (signing out their sessions and revoking their API tokens and e-reader sync links) directly from the server or container:

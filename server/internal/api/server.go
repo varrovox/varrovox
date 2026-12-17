@@ -67,6 +67,7 @@ type Server struct {
 	bgCancel            context.CancelFunc
 	bgWg                sync.WaitGroup
 	setupMu               sync.Mutex
+	setupCode             string
 	authLimiter           *authFailureLimiter
 	ipAccountLimiter      *authFailureLimiter
 	accountLimiter        *authFailureLimiter
@@ -138,6 +139,7 @@ func New(cfg config.Config, database *db.DB, lib *library.Service, w worker.Conv
 		Prep:              p,
 		Hub:               hub,
 		Auth:              auth.NewAuthenticator(cfg, database),
+		setupCode:         newSetupCode(),
 		Discover:          discover.New(cfg, database),
 		Transcode:         library.NewTranscodeCache(cfg.CacheDir, cfg.TranscodeCacheMaxGB),
 		Mux:               http.NewServeMux(),

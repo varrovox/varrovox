@@ -250,7 +250,7 @@ func main() {
 		if cfg.AuthMode == "local" {
 			if setupReq, recReq, serr := srv.Auth.LocalSetupState(); serr == nil {
 				if setupReq {
-					log.Printf("[varrovox-server] first-run setup required — open http://%s to create the admin account", displayAddr)
+					log.Printf("[varrovox-server] first-run setup required — open http://%s and enter setup code %s to create the admin account", displayAddr, srv.SetupCode())
 				} else if recReq {
 					log.Printf("[varrovox-server] WARNING: existing accounts have no local password — run 'varrovox-server --reset-password <user>' or '--create-admin <user>' to enable sign-in")
 				} else if n, cerr := database.CountCredentialedAdmins(); cerr == nil && n == 0 {

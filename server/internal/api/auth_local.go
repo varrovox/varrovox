@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,53 @@ const (
 	argon2AttemptTimeout = 10 * time.Second
 	maxLoginIDBytes      = 254
 )
+
+// setupCodeAlphabet has 32 symbols and omits the ones that are easy to misread in a log line (0/O, 1/I).
+const (
+	setupCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	setupCodeLen      = 12
+)
+
+// newSetupCode returns a random one-time code (60 bits, formatted XXXX-XXXX-XXXX) that gates
+// first-run admin creation, so only someone who can read the server log can claim a fresh instance.
+func newSetupCode() string {
+	var raw [setupCodeLen]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic(fmt.Sprintf("generate setup code: %v", err))
+	}
+	var b strings.Builder
+	for i, c := range raw {
+		if i > 0 && i%4 == 0 {
+			b.WriteByte('-')
+		}
+		b.WriteByte(setupCodeAlphabet[int(c)%len(setupCodeAlphabet)])
+	}
+	return b.String()
+}
+
+func normalizeSetupCode(code string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' {
+			r -= 'a' - 'A'
+		}
+		if strings.ContainsRune(setupCodeAlphabet, r) {
+			return r
+		}
+		return -1
+	}, code)
+}
+
+// SetupCode returns the code required by POST /api/auth/setup. It lives in memory only and
+// changes on every start; the server prints it at startup while first-run setup is pending.
+func (s *Server) SetupCode() string {
+	return s.setupCode
+}
+
+func (s *Server) validSetupCode(code string) bool {
+	want := normalizeSetupCode(s.setupCode)
+	got := normalizeSetupCode(code)
+	return len(want) == setupCodeLen && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
 
 func handleArgon2ContextErr(w http.ResponseWriter, r *http.Request, err error) bool {
 	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -192,11 +241,28 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		ID             string `json:"id"`
 		DisplayName    string `json:"display_name"`
 		Password       string `json:"password"`
+		SetupCode      string `json:"setup_code"`
 		MigrateDefault *bool  `json:"migrate_default"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		ipFailed = true
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
+		return
+	}
+
+	// Checked again under setupMu below; this early pass keeps the 409 for finished setups
+	// and rejects callers without the code before any other input is examined.
+	if pending, _, serr := s.Auth.LocalSetupState(); serr != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("failed to inspect setup state"))
+		return
+	} else if !pending {
+		ipFailed = true
+		writeErr(w, http.StatusConflict, fmt.Errorf("initial setup has already been completed"))
+		return
+	}
+	if !s.validSetupCode(req.SetupCode) {
+		ipFailed = true
+		writeErr(w, http.StatusForbidden, fmt.Errorf("setup code is missing or incorrect — find the current code in the server log (it changes on every restart)"))
 		return
 	}
 

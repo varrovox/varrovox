@@ -243,6 +243,7 @@ export const api = {
     id: string;
     display_name?: string;
     password: string;
+    setup_code: string;
     migrate_default?: boolean;
   }) => jsonReq<{ ok: boolean; user: CurrentUser; migrated_default?: boolean }>('/api/auth/setup', 'POST', body),
   authLogin: (body: { id: string; password: string }) =>

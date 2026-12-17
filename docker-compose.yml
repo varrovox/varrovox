@@ -16,7 +16,8 @@ services:
     # group_add: ["100"]
     # user: "${PUID:-1000}:${PGID:-1000}"
     ports:
-      # Built-in sign-in is enabled by default (create your admin account on first open).
+      # Built-in sign-in is enabled by default. On first open, create your admin account using the
+      # one-time setup code from the server log (`docker compose logs varrovox`).
       # On a public VPS behind a reverse proxy — or if disabling auth with VARROVOX_AUTH_MODE=none —
       # bind loopback-only ("127.0.0.1:${VARROVOX_PORT:-8080}:8080") or set VARROVOX_INITIAL_ADMIN_* before first start.
       - "${VARROVOX_PORT:-8080}:8080"

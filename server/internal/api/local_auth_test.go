@@ -64,6 +64,11 @@ func setupLocalAuthServerWithConfig(t *testing.T, tweak func(*config.Config)) (*
 	}
 }
 
+// withSetupCode adds the server's first-run setup code to a JSON /api/auth/setup body.
+func withSetupCode(srv *api.Server, body string) string {
+	return strings.Replace(body, "{", `{"setup_code":"`+srv.SetupCode()+`",`, 1)
+}
+
 func setupLocalAuthServer(t *testing.T) (*api.Server, *db.DB, func()) {
 	return setupLocalAuthServerWithConfig(t, nil)
 }
@@ -131,7 +136,7 @@ func TestLocalAuthSetupMigrationLoginInvitesAndSecurity(t *testing.T) {
 	}
 
 	// 2. Complete first-run setup -> sets HttpOnly cookie (Secure=false on HTTP, true on trusted HTTPS proxy).
-	setupReq := httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(`{"id":"dad","display_name":"Dad","password":"correct-horse-battery"}`))
+	setupReq := httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(withSetupCode(srv, `{"id":"dad","display_name":"Dad","password":"correct-horse-battery"}`)))
 	setupReq.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, setupReq)
@@ -455,7 +460,7 @@ func TestLocalAuthMigrateDefaultFalsePurgesZombieDefaultUser(t *testing.T) {
 	_ = database.UpsertProgress(db.ProgressRow{UserID: model.DefaultUserID, BookSlug: "adult-book", ChapterFile: "01-ch1.md", PositionMS: 999})
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(`{"id":"admin","password":"fresh-password-123","migrate_default":false}`)))
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(withSetupCode(srv, `{"id":"admin","password":"fresh-password-123","migrate_default":false}`))))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup with migrate_default=false: %d %s", rec.Code, rec.Body.String())
 	}
@@ -519,7 +524,7 @@ func TestLocalAuthConcurrentBurstAndAccountRateLimiting(t *testing.T) {
 	h := srv.Handler()
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(`{"id":"dad","password":"correct-horse-battery"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(withSetupCode(srv, `{"id":"dad","password":"correct-horse-battery"}`))))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup: %d %s", rec.Code, rec.Body.String())
 	}
@@ -593,7 +598,7 @@ func TestLocalAuthSSESessionRevocationAndContextCancel(t *testing.T) {
 	h := srv.Handler()
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(`{"id":"dad","password":"correct-horse-battery"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(withSetupCode(srv, `{"id":"dad","password":"correct-horse-battery"}`))))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup: %d %s", rec.Code, rec.Body.String())
 	}
@@ -635,7 +640,7 @@ func TestLocalAuthHardeningBodyCapSingleIPLockoutAndTOCTOU(t *testing.T) {
 	h := srv.Handler()
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(`{"id":"dad","password":"correct-horse-battery"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(withSetupCode(srv, `{"id":"dad","password":"correct-horse-battery"}`))))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup: %d %s", rec.Code, rec.Body.String())
 	}
@@ -717,5 +722,42 @@ func TestLocalAuthHardeningBodyCapSingleIPLockoutAndTOCTOU(t *testing.T) {
 	}
 	if err := database.ChangeUserPassword("dad", "$argon2id$wrong", "$argon2id$newer", ""); !errors.Is(err, db.ErrPasswordChanged) {
 		t.Fatalf("expected ErrPasswordChanged for stale password hash, got %v", err)
+	}
+}
+
+// First-run setup must not be claimable by whoever reaches the port first: without the
+// one-time code from the server log, no admin account is created.
+func TestLocalAuthSetupRequiresSetupCode(t *testing.T) {
+	srv, database, cleanup := setupLocalAuthServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(body)))
+		return rec
+	}
+
+	for name, body := range map[string]string{
+		"missing code": `{"id":"attacker","password":"attacker-password"}`,
+		"wrong code":   `{"id":"attacker","password":"attacker-password","setup_code":"AAAA-AAAA-AAAA"}`,
+		"empty code":   `{"id":"attacker","password":"attacker-password","setup_code":""}`,
+	} {
+		if rec := post(body); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: got %d, want 403: %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	if n, err := database.CountNonDefaultUsers(); err != nil || n != 0 {
+		t.Fatalf("rejected setup attempts must not create users, got n=%d err=%v", n, err)
+	}
+
+	// The code is typed by hand from a log line: case and separators must not matter.
+	typed := strings.ToLower(strings.ReplaceAll(srv.SetupCode(), "-", " "))
+	rec := post(`{"id":"dad","password":"correct-horse-battery","setup_code":"` + typed + `"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("setup with correct code: got %d: %s", rec.Code, rec.Body.String())
+	}
+	if findSessionCookie(rec) == nil {
+		t.Fatalf("expected a session cookie after setup")
 	}
 }

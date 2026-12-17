@@ -37,7 +37,9 @@
   let password = $state('');
   let confirmPassword = $state('');
   let migrateDefault = $state(true);
+  let setupCode = $state('');
 
+  let setupCodeError = $state('');
   let idError = $state('');
   let passwordError = $state('');
   let confirmError = $state('');
@@ -90,6 +92,7 @@
   $effect(() => {
     void mode;
     void inviteToken;
+    setupCodeError = '';
     idError = '';
     passwordError = '';
     confirmError = '';
@@ -140,7 +143,7 @@
 
   let lead = $derived.by(() => {
     if (mode === 'setup') {
-      return 'Create the first admin account to protect your library and manage household shelves.';
+      return 'Create the first admin account to protect your library and manage household shelves. The setup code proves you run this server.';
     }
     if (mode === 'recovery') {
       return 'This library already has user accounts without local passwords. Reset an existing admin password from the server console, then reload this page.';
@@ -166,6 +169,7 @@
   async function handleSubmit(e: Event) {
     e.preventDefault();
     if (submitting || mode === 'recovery') return;
+    setupCodeError = '';
     idError = '';
     passwordError = '';
     confirmError = '';
@@ -197,6 +201,11 @@
     }
 
     if (mode === 'setup') {
+      if (!setupCode.trim()) {
+        setupCodeError = 'Enter the setup code from the server log';
+        await focusInvalid();
+        return;
+      }
       const iErr = validateAccountIdentifier(identifier, false);
       if (iErr) {
         idError = iErr;
@@ -220,6 +229,7 @@
           id: identifier.trim(),
           display_name: displayName.trim() || undefined,
           password,
+          setup_code: setupCode.trim(),
           migrate_default: canMigrateDefault ? migrateDefault : true,
         });
         password = '';
@@ -340,6 +350,24 @@
             }}
           />
         {:else if mode === 'setup'}
+          <Field
+            label="Setup code"
+            name="setup-code"
+            type="text"
+            placeholder="XXXX-XXXX-XXXX"
+            hint="Printed in the server log at startup (Docker: docker compose logs varrovox)"
+            autocomplete="off"
+            autocapitalize="characters"
+            spellcheck={false}
+            bind:value={setupCode}
+            error={setupCodeError}
+            readonly={submitting}
+            oninput={() => {
+              if (setupCodeError) setupCodeError = '';
+              if (submitError) submitError = '';
+            }}
+          />
+
           <Field
             label="Username or email"
             name="username"
