@@ -18,7 +18,7 @@
     saveBookOfflineWithFeedback,
   } from '../../lib/bookLoader';
   import { covers } from '../../lib/covers.svelte';
-  import { hasOpenDialog } from '../../lib/focus';
+  import { hasOpenDialog, installPointerFocusTracking, isKeyboardFocusedControl } from '../../lib/focus';
   import { fmtBytes, fmtClock, fmtDuration, splitDisplayTitle } from '../../lib/format';
   import { offline } from '../../lib/offline.svelte';
   import {
@@ -1246,12 +1246,7 @@
     const targetEl = e.target instanceof Element ? e.target : null;
     const btnOrLink = targetEl?.closest('button, a, summary, [role="button"], [role="tab"]') ?? null;
     if (e.code === 'Space') {
-      const isKeyboardControlFocus = Boolean(
-        btnOrLink &&
-          btnOrLink.matches(':focus-visible') &&
-          !btnOrLink.hasAttribute('data-vv-pointer-focus')
-      );
-      if (isKeyboardControlFocus) return;
+      if (isKeyboardFocusedControl(btnOrLink)) return;
       e.preventDefault();
       swallowSpaceKeyup = true;
       togglePlay();
@@ -1334,6 +1329,7 @@
 
   onMount(() => {
     void initPlayer();
+    installPointerFocusTracking();
     window.addEventListener('keydown', handleKeydown);
     window.addEventListener('keyup', handleKeyup);
     window.addEventListener('blur', handleWindowBlur);

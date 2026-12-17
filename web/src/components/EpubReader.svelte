@@ -26,7 +26,7 @@
     saveBookOfflineWithFeedback,
   } from '../lib/bookLoader';
   import { covers } from '../lib/covers.svelte';
-  import { hasOpenDialog } from '../lib/focus';
+  import { hasOpenDialog, installPointerFocusTracking, isKeyboardFocusedControl } from '../lib/focus';
   import { displayBookTitle, fmtClock, isImportedBook } from '../lib/format';
   import { offline } from '../lib/offline.svelte';
   import {
@@ -1408,6 +1408,7 @@
 
   onMount(() => {
     initReader();
+    installPointerFocusTracking();
 
     // Re-apply EPUB iframe tokens when system dark/light changes while on `auto` theme.
     const schemeMq =
@@ -2606,14 +2607,9 @@
     const btnOrLink = findButtonOrLinkTarget(e.target);
 
     if (e.code === 'Space') {
-      // On a button/link, Space activates the control only when focused via keyboard (:focus-visible
-      // and not pointer-opened dialog focus return); otherwise Space toggles playback.
-      const isKeyboardControlFocus = Boolean(
-        btnOrLink &&
-          btnOrLink.matches(':focus-visible') &&
-          !btnOrLink.hasAttribute('data-vv-pointer-focus')
-      );
-      if (isKeyboardControlFocus) return;
+      // On a button/link, Space activates the control only when it was reached by keyboard;
+      // otherwise (clicked, or focus returned after a pointer-opened dialog) Space toggles playback.
+      if (isKeyboardFocusedControl(btnOrLink)) return;
       e.preventDefault();
       swallowSpaceKeyup = true;
       togglePlay();

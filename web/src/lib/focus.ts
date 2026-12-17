@@ -172,6 +172,64 @@ export function findFocusTarget(
   return candidates[wanted] ?? candidates[0] ?? null;
 }
 
+/**
+ * Chrome starts matching :focus-visible on a clicked button as soon as any key is
+ * pressed, so :focus-visible alone can't tell a clicked control from one reached
+ * with Tab. This remembers which element last took focus while a pointer was the
+ * latest input.
+ */
+export function createPointerFocusTracker() {
+  let pointerIsLatestInput = false;
+  let pointerFocused: unknown = null;
+  return {
+    /** `focusedTarget` is the already-focused element the press landed in, if any. */
+    pointerDown(focusedTarget: unknown) {
+      pointerIsLatestInput = true;
+      if (focusedTarget) pointerFocused = focusedTarget;
+    },
+    keyDown() {
+      pointerIsLatestInput = false;
+    },
+    focusIn(target: unknown) {
+      pointerFocused = pointerIsLatestInput ? target : null;
+    },
+    isPointerFocused(el: unknown): boolean {
+      return el != null && el === pointerFocused;
+    },
+  };
+}
+
+const pointerFocus = createPointerFocusTracker();
+let pointerFocusInstalled = false;
+
+/** Idempotent; call before relying on isKeyboardFocusedControl. */
+export function installPointerFocusTracking(): void {
+  if (pointerFocusInstalled || typeof window === 'undefined') return;
+  pointerFocusInstalled = true;
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      const active = document.activeElement;
+      const landedInActive =
+        active && active !== document.body && e.target instanceof Node && active.contains(e.target);
+      pointerFocus.pointerDown(landedInActive ? active : null);
+    },
+    true
+  );
+  window.addEventListener('keydown', () => pointerFocus.keyDown(), true);
+  window.addEventListener('focusin', (e) => pointerFocus.focusIn(e.target), true);
+}
+
+/** True when `el` should handle Space itself: it was reached by keyboard, not clicked. */
+export function isKeyboardFocusedControl(el: Element | null): boolean {
+  return Boolean(
+    el &&
+      el.matches(':focus-visible') &&
+      !el.hasAttribute('data-vv-pointer-focus') &&
+      !pointerFocus.isPointerFocused(el)
+  );
+}
+
 // Suppresses the focus ring on pointer-triggered focus while preserving :focus-visible for keyboard.
 export function focusRespectingModality(el: HTMLElement, viaKeyboard: boolean): boolean {
   if (!el || !el.isConnected) return false;
