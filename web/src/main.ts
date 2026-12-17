@@ -4,40 +4,34 @@ import './styles/base.css';
 import { isIOS, isIPhone, isStandalone } from './lib/format';
 import App from './App.svelte';
 
-// iOS 26 standalone PWAs exhibit two WebKit quirks when viewport-fit=cover is set:
-// 1. A native top progressive blur/dark scrim extends ~30px below safe-area-inset-top
-//    over fixed/sticky top bars (`html.ios-standalone` pushes top bars below it).
-// 2. The native WKWebView itself can clip ~47-62pt above the physical bottom edge;
-//    never force fixed shells taller than `inset: 0` (WKWebView hard-clips them and
-//    flickers), and instead suppress duplicate `env(safe-area-inset-bottom)` padding
-//    when that native bottom band is already present (`html.ios-standalone-clipped`).
+// iOS standalone PWA viewport invariants:
+// - Top chrome (`TopBar`, reader `.r-top` + `.r-top-cap`) uses solid opaque
+//   `position: fixed; top: 0` bars so iOS 26 WebKit's `fixedContainerEdges` activates a
+//   top color-extension view and hides its native top progressive blur (`topScrollPocket`)
+//   without needing extra top padding below `safe-area-inset-top`.
+// - Face ID iPhones (`ios-standalone-homebar`) and Home-Indicator iPads
+//   (`ios-standalone-ipad-homebar`) always have a bottom gesture zone even when iOS
+//   auto-hides the indicator pill or briefly reports `safe-area-inset-bottom: 0`.
 function initIOSStandaloneTweaks() {
   if (!isIOS() || !isStandalone()) return;
 
   document.documentElement.classList.add('ios-standalone');
 
-  if (!isIPhone()) return;
+  const longEdge = Math.max(window.screen.width, window.screen.height);
+  if (isIPhone()) {
+    const hasHomeIndicator =
+      longEdge >= 812 || (window.devicePixelRatio >= 3 && longEdge >= 690 && longEdge !== 736);
+    if (hasHomeIndicator) {
+      document.documentElement.classList.add('ios-standalone-homebar');
+    }
+    return;
+  }
 
-  const syncClipped = () => {
-    const landscape = window.matchMedia('(orientation: landscape)').matches;
-    const expectedH = landscape
-      ? Math.min(window.screen.width, window.screen.height)
-      : Math.max(window.screen.width, window.screen.height);
-
-    const viewH = Math.min(window.innerHeight, document.documentElement.clientHeight || window.innerHeight);
-    const vvH = window.visualViewport?.height ?? viewH;
-    const keyboardOpen = expectedH - vvH > 120;
-    const gap = expectedH - viewH;
-
-    document.documentElement.classList.toggle(
-      'ios-standalone-clipped',
-      !keyboardOpen && gap >= 24 && gap <= 100
-    );
-  };
-
-  syncClipped();
-  window.addEventListener('resize', syncClipped);
-  window.addEventListener('orientationchange', () => setTimeout(syncClipped, 150));
+  // Home-Indicator iPads (mini 6+, 10th gen+, Air 4+, Pro 11"/12.9"/13") all have longEdge >= 1133;
+  // Touch ID iPads still on supported iOS (9th gen 1080, Air 3 1112, mini 5 1024) are <= 1112.
+  if (longEdge >= 1133) {
+    document.documentElement.classList.add('ios-standalone-ipad-homebar');
+  }
 }
 
 initIOSStandaloneTweaks();

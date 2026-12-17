@@ -1787,18 +1787,19 @@
   /* Phones: fill viewport below TopBar so controls anchor to the bottom within thumb reach,
      while the cover scales cleanly between hero-sm and hero-lg in the remaining space. */
   .player-layout {
-    min-height: calc(100dvh - var(--topbar-height) - var(--border-hairline) - env(safe-area-inset-top, 0px));
+    --player-vh: 100dvh;
+    min-height: calc(var(--player-vh) - var(--topbar-height) - var(--border-hairline) - var(--safe-top));
     padding-top: var(--space-4);
-    padding-bottom: calc(var(--space-5) + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(var(--space-5) + var(--safe-bottom));
     display: flex;
     flex-direction: column;
     min-width: 0;
   }
 
-  :global(html.ios-standalone) .player-layout {
-    min-height: calc(
-      100dvh - var(--topbar-height) - var(--border-hairline) - var(--space-8) - env(safe-area-inset-top, 0px)
-    );
+  @media (display-mode: standalone) {
+    .player-layout {
+      --player-vh: 100vh;
+    }
   }
 
   .player-stage {
@@ -1867,7 +1868,10 @@
   .player-cover-slot {
     width: clamp(
       var(--cover-hero-sm),
-      calc((100dvh - var(--topbar-height) - var(--space-14) * 7) * 2 / 3),
+      calc(
+        (var(--player-vh) - var(--topbar-height) - var(--safe-top) - var(--safe-bottom) - var(--space-14) * 7) *
+          2 / 3
+      ),
       var(--cover-hero-lg)
     );
     flex-shrink: 0;
@@ -2038,7 +2042,10 @@
     .player-cover-slot {
       width: clamp(
         var(--cover-hero-sm),
-        calc((100dvh - var(--topbar-height) - var(--space-14) * 7) * 2 / 3),
+        calc(
+          (var(--player-vh) - var(--topbar-height) - var(--safe-top) - var(--safe-bottom) - var(--space-14) * 7) *
+            2 / 3
+        ),
         calc(var(--sidebar-width) - var(--space-5))
       );
     }
@@ -2048,9 +2055,7 @@
   @media (orientation: landscape) and (max-height: 500px) {
     .player-layout {
       padding-top: var(--space-3);
-      padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
-      padding-left: env(safe-area-inset-left, 0px);
-      padding-right: env(safe-area-inset-right, 0px);
+      padding-bottom: calc(var(--space-3) + var(--safe-bottom));
     }
 
     .player-stage {
@@ -2103,7 +2108,7 @@
     .player-stage {
       flex: initial;
       position: sticky;
-      top: calc(var(--topbar-height) + var(--space-6));
+      top: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top) + var(--space-6));
       max-width: none;
       margin: 0;
       align-items: flex-start;

@@ -370,6 +370,27 @@
     applyRendererStyle();
   });
   $effect(() => {
+    const scope = themeClass;
+    const root = document.documentElement;
+    root.classList.remove('theme-light', 'theme-sepia', 'theme-dark');
+    let meta: HTMLMetaElement | null = null;
+    if (scope) {
+      root.classList.add(scope);
+      const bg = getComputedStyle(root).getPropertyValue('--color-bg').trim();
+      if (bg) {
+        meta = document.createElement('meta');
+        meta.name = 'theme-color';
+        meta.content = bg;
+        const firstThemeMeta = document.head.querySelector('meta[name="theme-color"]');
+        document.head.insertBefore(meta, firstThemeMeta);
+      }
+    }
+    return () => {
+      if (scope) root.classList.remove(scope);
+      meta?.remove();
+    };
+  });
+  $effect(() => {
     const rate = saveSharedPlaybackSpeed(prefs.playbackRate);
     if (audioEl) {
       audioEl.playbackRate = rate;
@@ -2642,6 +2663,8 @@
 >
   <h1 class="sr-only">{readerBookTitle() || mountedSlug}</h1>
 
+  <div class="r-top-cap" aria-hidden="true"></div>
+
   <header bind:this={topBarEl} class="r-top" inert={isChromeHidden}>
     <div class="r-top-left">
       <IconButton icon="arrow-left" label="Back to book" onclick={onBack} />
@@ -3435,27 +3458,47 @@
     z-index: var(--z-chrome);
     display: flex;
     flex-direction: column;
+    padding-top: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top));
     background: var(--color-bg);
     color: var(--color-ink);
     font-family: var(--font-sans);
   }
 
-  .r-top {
-    position: sticky;
+  .r-top-cap {
+    position: fixed;
     top: 0;
+    left: 0;
+    right: 0;
+    z-index: 1;
+    height: max(var(--safe-top), var(--space-3));
+    background: var(--color-bg);
+    pointer-events: none;
+  }
+
+  .r-top {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
     z-index: 2;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-1);
-    padding: calc(var(--space-1) + env(safe-area-inset-top, 0px)) var(--space-1) var(--space-1);
+    height: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top));
+    padding: calc(var(--space-1) + var(--safe-top))
+      calc(var(--space-1) + env(safe-area-inset-right, 0px))
+      var(--space-1)
+      calc(var(--space-1) + env(safe-area-inset-left, 0px));
     background: var(--color-bg);
     color: var(--color-ink);
     border-bottom: var(--border-hairline) solid var(--color-line);
-    flex-shrink: 0;
     transition:
       transform var(--duration-ui) var(--ease-out),
       opacity var(--duration-ui) var(--ease-out);
+  }
+  .reader-shell.chrome-hidden .r-top-cap {
+    z-index: 3;
   }
   .reader-shell.chrome-hidden .r-top {
     transform: translateY(calc(var(--space-2) * -1));
@@ -3464,9 +3507,6 @@
   }
   .reader-shell.chrome-hidden .page-edge {
     opacity: 0;
-  }
-  :global(html.ios-standalone) .r-top {
-    padding-top: calc(var(--space-8) + env(safe-area-inset-top, 0px));
   }
   .r-top-left,
   .r-top-right {
@@ -3676,12 +3716,15 @@
     outline: var(--border-indicator) solid var(--color-ink);
     outline-offset: var(--focus-offset);
   }
-  .page-edge.left { left: var(--space-3); }
-  .page-edge.right { right: var(--space-3); }
+  .page-edge.left { left: calc(var(--space-3) + env(safe-area-inset-left, 0px)); }
+  .page-edge.right { right: calc(var(--space-3) + env(safe-area-inset-right, 0px)); }
 
   @media (min-width: 640px) {
     .r-top {
-      padding: calc(var(--space-1) + env(safe-area-inset-top, 0px)) var(--space-3) var(--space-1);
+      padding: calc(var(--space-1) + var(--safe-top))
+        calc(var(--space-3) + env(safe-area-inset-right, 0px))
+        var(--space-1)
+        calc(var(--space-3) + env(safe-area-inset-left, 0px));
       gap: var(--space-2);
     }
     .r-top-left,
@@ -3826,7 +3869,10 @@
     background: var(--color-bg);
     color: var(--color-ink);
     border-top: var(--border-hairline) solid var(--color-line);
-    padding: var(--space-1) var(--space-3) max(var(--space-5), env(safe-area-inset-bottom, 0px));
+    padding: var(--space-1)
+      calc(var(--space-3) + env(safe-area-inset-right, 0px))
+      max(var(--space-5), var(--safe-bottom))
+      calc(var(--space-3) + env(safe-area-inset-left, 0px));
     transition:
       transform var(--duration-ui) var(--ease-out),
       opacity var(--duration-ui) var(--ease-out);
@@ -3835,9 +3881,6 @@
     transform: translateY(var(--space-2));
     opacity: 0;
     pointer-events: none;
-  }
-  :global(html.ios-standalone-clipped) .r-transport {
-    padding-bottom: var(--space-5);
   }
   .t-banner {
     max-width: var(--container-max);
@@ -3876,7 +3919,7 @@
   }
   .r-transport-quiet {
     padding-top: var(--space-1);
-    padding-bottom: max(var(--space-2), env(safe-area-inset-bottom, 0px));
+    padding-bottom: max(var(--space-2), var(--safe-bottom));
   }
   .t-textonly-row {
     max-width: var(--container-max);
@@ -4037,7 +4080,10 @@
       color: var(--color-ink);
     }
     .r-transport {
-      padding: var(--space-2) var(--space-4) max(var(--space-3), env(safe-area-inset-bottom, 0px));
+      padding: var(--space-2)
+        calc(var(--space-4) + env(safe-area-inset-right, 0px))
+        max(var(--space-3), var(--safe-bottom))
+        calc(var(--space-4) + env(safe-area-inset-left, 0px));
     }
     .t-mob-banner {
       display: none;

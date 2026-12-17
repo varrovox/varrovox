@@ -78,14 +78,12 @@
     position: fixed;
     left: 0;
     right: 0;
-    bottom: calc(var(--tabbar-height) + var(--border-hairline) + env(safe-area-inset-bottom, 0px));
+    bottom: calc(var(--tabbar-height) + var(--border-hairline) + var(--safe-bottom));
     z-index: var(--z-chrome);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
     background: var(--color-surface);
     border-top: var(--border-hairline) solid var(--color-line-strong);
-  }
-
-  :global(html.ios-standalone-clipped) .sb-bar {
-    bottom: calc(var(--tabbar-height) + var(--border-hairline));
   }
 
   .sb-inner {
@@ -137,11 +135,7 @@
   }
 
   :global(html.has-save-bar) {
-    --vv-toast-bottom: calc(var(--tabbar-height) + var(--space-14) + var(--space-6) + env(safe-area-inset-bottom, 0px));
-  }
-
-  :global(html.ios-standalone-clipped.has-save-bar) {
-    --vv-toast-bottom: calc(var(--tabbar-height) + var(--space-14) + var(--space-6));
+    --vv-toast-bottom: calc(var(--tabbar-height) + var(--space-14) + var(--space-6) + var(--safe-bottom));
   }
 
   @media (min-width: 640px) {
@@ -153,12 +147,7 @@
   @media (min-width: 960px) {
     .sb-bar {
       bottom: 0;
-      padding-bottom: env(safe-area-inset-bottom, 0px);
-    }
-
-    :global(html.ios-standalone-clipped) .sb-bar {
-      bottom: 0;
-      padding-bottom: 0;
+      padding-bottom: var(--safe-bottom);
     }
 
     .sb-inner {
@@ -166,11 +155,7 @@
     }
 
     :global(html.has-save-bar) {
-      --vv-toast-bottom: calc(var(--space-14) + var(--space-6) + env(safe-area-inset-bottom, 0px));
-    }
-
-    :global(html.ios-standalone-clipped.has-save-bar) {
-      --vv-toast-bottom: calc(var(--space-14) + var(--space-6));
+      --vv-toast-bottom: calc(var(--space-14) + var(--space-6) + var(--safe-bottom));
     }
   }
 </style>

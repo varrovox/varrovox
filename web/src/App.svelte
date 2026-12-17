@@ -1161,9 +1161,16 @@
     flex-direction: column;
   }
 
+  @media (display-mode: standalone) {
+    .qs-shell {
+      min-height: 100vh;
+    }
+  }
+
   .qs-page {
     flex: 1 0 auto;
     width: 100%;
+    padding-top: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top));
     background: var(--color-bg);
   }
 
@@ -1178,7 +1185,8 @@
     max-width: var(--container-max);
     width: 100%;
     margin: 0 auto;
-    padding: 0 var(--space-4);
+    padding: 0 calc(var(--space-4) + env(safe-area-inset-right, 0px)) 0
+      calc(var(--space-4) + env(safe-area-inset-left, 0px));
   }
 
   .qs-book-back,
@@ -1284,13 +1292,15 @@
 
   @media (min-width: 640px) {
     .qs-container {
-      padding: 0 var(--space-6);
+      padding: 0 calc(var(--space-6) + env(safe-area-inset-right, 0px)) 0
+        calc(var(--space-6) + env(safe-area-inset-left, 0px));
     }
   }
 
   @media (min-width: 960px) {
     .qs-container {
-      padding: 0 var(--space-8);
+      padding: 0 calc(var(--space-8) + env(safe-area-inset-right, 0px)) 0
+        calc(var(--space-8) + env(safe-area-inset-left, 0px));
     }
   }
 </style>

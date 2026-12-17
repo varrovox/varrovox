@@ -1711,7 +1711,7 @@
 
     .book-dossier {
       position: sticky;
-      top: calc(var(--topbar-height) + var(--space-6));
+      top: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top) + var(--space-6));
       padding-bottom: 0;
       border-bottom: 0;
     }

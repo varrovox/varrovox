@@ -60,7 +60,7 @@
     top: auto;
     left: var(--space-4);
     right: var(--space-4);
-    bottom: var(--vv-toast-bottom, calc(var(--space-4) + env(safe-area-inset-bottom, 0px)));
+    bottom: var(--vv-toast-bottom, calc(var(--space-4) + var(--safe-bottom)));
     z-index: var(--z-toast);
     margin: 0;
     padding: 0;
@@ -88,40 +88,19 @@
   }
 
   .qs-toast-above-tabs {
-    bottom: var(--vv-toast-bottom, calc(var(--tabbar-height) + var(--space-3) + env(safe-area-inset-bottom, 0px)));
+    bottom: var(--vv-toast-bottom, calc(var(--tabbar-height) + var(--space-3) + var(--safe-bottom)));
   }
 
   :global(html.qs:has(.reader-shell)) .qs-toast-stack {
-    bottom: calc(var(--tap-min) * 2 + var(--space-8) + env(safe-area-inset-bottom, 0px));
+    bottom: calc(var(--tap-min) * 2 + var(--space-8) + var(--safe-bottom));
   }
 
   :global(html.qs:has(.reader-shell .sel-bar:not(.sel-bar-top))) .qs-toast-stack {
-    bottom: calc(var(--tap-min) * 3 + var(--space-14) + env(safe-area-inset-bottom, 0px));
+    bottom: calc(var(--tap-min) * 3 + var(--space-14) + var(--safe-bottom));
   }
 
   :global(html.qs:has(.player-layout)) .qs-toast-stack {
-    top: calc(var(--topbar-height) + var(--space-3) + env(safe-area-inset-top, 0px));
-    bottom: auto;
-  }
-
-  :global(html.ios-standalone-clipped) .qs-toast-stack {
-    bottom: var(--vv-toast-bottom, var(--space-4));
-  }
-
-  :global(html.ios-standalone-clipped) .qs-toast-above-tabs {
-    bottom: var(--vv-toast-bottom, calc(var(--tabbar-height) + var(--space-3)));
-  }
-
-  :global(html.ios-standalone-clipped:has(.reader-shell)) .qs-toast-stack {
-    bottom: calc(var(--tap-min) * 2 + var(--space-8));
-  }
-
-  :global(html.ios-standalone-clipped:has(.reader-shell .sel-bar:not(.sel-bar-top))) .qs-toast-stack {
-    bottom: calc(var(--tap-min) * 3 + var(--space-14));
-  }
-
-  :global(html.ios-standalone:has(.player-layout)) .qs-toast-stack {
-    top: calc(var(--topbar-height) + var(--space-8) + env(safe-area-inset-top, 0px));
+    top: calc(var(--topbar-height) + var(--border-hairline) + var(--space-3) + var(--safe-top));
     bottom: auto;
   }
 
@@ -147,7 +126,7 @@
   @media (min-width: 640px) {
     .qs-toast-stack {
       left: auto;
-      right: var(--space-5);
+      right: calc(var(--space-5) + env(safe-area-inset-right, 0px));
       align-items: flex-end;
     }
 
@@ -160,20 +139,20 @@
   @media (min-width: 960px) {
     .qs-toast-stack,
     .qs-toast-above-tabs {
-      bottom: var(--vv-toast-bottom, var(--space-5));
+      bottom: var(--vv-toast-bottom, calc(var(--space-5) + var(--safe-bottom)));
     }
 
     :global(html.qs:has(.reader-shell)) .qs-toast-stack {
-      bottom: calc(var(--tap-min) + var(--space-8));
+      bottom: calc(var(--tap-min) + var(--space-8) + var(--safe-bottom));
     }
 
     :global(html.qs:has(.reader-shell .sel-bar:not(.sel-bar-top))) .qs-toast-stack {
-      bottom: calc(var(--tap-min) * 2 + var(--space-14));
+      bottom: calc(var(--tap-min) * 2 + var(--space-14) + var(--safe-bottom));
     }
 
     :global(html.qs:has(.player-layout)) .qs-toast-stack {
       top: auto;
-      bottom: var(--space-5);
+      bottom: calc(var(--space-5) + var(--safe-bottom));
     }
   }
 </style>

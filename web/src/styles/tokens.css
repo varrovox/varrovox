@@ -80,6 +80,8 @@
   --tap-min: 44px;
   --topbar-height: 52px;
   --tabbar-height: 56px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
   --container-max: 1120px;
   --sidebar-width: 320px;
   --search-desktop-w: 280px;
@@ -152,6 +154,7 @@
 }
 
 /* Explicit reader theme scopes (override system preference on the reader shell and its dialogs) */
+:root.theme-light,
 .theme-light {
   color-scheme: light;
   --color-bg: #f7f7f5;
@@ -186,6 +189,7 @@
   --shadow-overlay: 0 18px 48px rgba(17, 18, 20, 0.18), 0 2px 8px rgba(17, 18, 20, 0.06);
 }
 
+:root.theme-dark,
 .theme-dark {
   color-scheme: dark;
   --color-bg: #111214;
@@ -220,6 +224,7 @@
   --shadow-overlay: 0 24px 64px rgba(0, 0, 0, 0.62), 0 2px 10px rgba(0, 0, 0, 0.32);
 }
 
+:root.theme-sepia,
 .theme-sepia {
   color-scheme: light;
   --color-bg: #f6eedc;

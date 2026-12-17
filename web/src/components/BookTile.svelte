@@ -150,9 +150,9 @@
   }
 
   .book-tile-choosing {
-    scroll-margin-top: calc(var(--topbar-height) + var(--space-4));
+    scroll-margin-top: var(--space-4);
     scroll-margin-bottom: calc(
-      var(--tabbar-height) + var(--space-14) + var(--space-8) + env(safe-area-inset-bottom, 0px)
+      var(--tabbar-height) + var(--space-14) + var(--space-8) + var(--safe-bottom)
     );
   }
 
@@ -296,7 +296,7 @@
   @media (min-width: 960px) {
     .book-tile-choosing {
       scroll-margin-bottom: calc(
-        var(--space-14) + var(--space-8) + env(safe-area-inset-bottom, 0px)
+        var(--space-14) + var(--space-8) + var(--safe-bottom)
       );
     }
   }

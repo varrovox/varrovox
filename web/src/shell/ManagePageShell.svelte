@@ -179,7 +179,7 @@
   }
 
   .mp-page-bar {
-    padding-bottom: calc(var(--space-14) + var(--space-14));
+    padding-bottom: calc(var(--space-14) + var(--space-14) + var(--safe-bottom));
   }
 
   .mp-page :global(input),
@@ -187,7 +187,9 @@
   .mp-page :global(textarea),
   .mp-page :global(button),
   .mp-page :global(a) {
-    scroll-margin-bottom: calc(var(--tabbar-height) + var(--space-14) + var(--space-8));
+    scroll-margin-bottom: calc(
+      var(--tabbar-height) + var(--space-14) + var(--space-8) + var(--safe-bottom)
+    );
   }
 
   .mp-desktop-back-row {
@@ -344,7 +346,7 @@
     .mp-page :global(textarea),
     .mp-page :global(button),
     .mp-page :global(a) {
-      scroll-margin-bottom: calc(var(--space-14) + var(--space-8));
+      scroll-margin-bottom: calc(var(--space-14) + var(--space-8) + var(--safe-bottom));
     }
 
     .mp-desktop-back-row {

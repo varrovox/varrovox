@@ -442,7 +442,7 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: var(--space-4) var(--space-5) calc(var(--space-5) + env(safe-area-inset-bottom, 0px));
+    padding: var(--space-4) var(--space-5) calc(var(--space-5) + var(--safe-bottom));
   }
 
   .vv-dialog-body:has(+ .vv-dialog-foot) {
@@ -455,17 +455,9 @@
     align-items: center;
     justify-content: flex-end;
     gap: var(--space-2);
-    padding: var(--space-3) var(--space-5) calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
+    padding: var(--space-3) var(--space-5) calc(var(--space-3) + var(--safe-bottom));
     border-top: var(--border-hairline) solid var(--color-line);
     background: var(--color-surface);
-  }
-
-  :global(html.ios-standalone-clipped) .vv-dialog-body {
-    padding-bottom: var(--space-5);
-  }
-
-  :global(html.ios-standalone-clipped) .vv-dialog-foot {
-    padding-bottom: var(--space-3);
   }
 
   @media (min-width: 640px) {
@@ -495,6 +487,14 @@
       border-radius: 0;
     }
 
+    @media (display-mode: standalone) {
+      .vv-dialog-start,
+      .vv-dialog-end {
+        height: 100vh;
+        max-height: 100vh;
+      }
+    }
+
     .vv-dialog-wide.vv-dialog-start,
     .vv-dialog-wide.vv-dialog-end {
       width: min(var(--dialog-side-w-wide), calc(100vw - var(--space-8)));
@@ -512,34 +512,37 @@
       border-left: var(--border-hairline) solid var(--color-line);
     }
 
-    .vv-dialog-start .vv-dialog-head,
-    .vv-dialog-end .vv-dialog-head {
-      padding-top: calc(var(--space-3) + env(safe-area-inset-top, 0px));
+    .vv-dialog-start .vv-dialog-head {
+      padding-left: calc(var(--space-5) + env(safe-area-inset-left, 0px));
     }
 
-    :global(html.ios-standalone) .vv-dialog-start .vv-dialog-head,
-    :global(html.ios-standalone) .vv-dialog-end .vv-dialog-head {
-      padding-top: calc(var(--space-8) + env(safe-area-inset-top, 0px));
+    .vv-dialog-start .vv-dialog-body,
+    .vv-dialog-start .vv-dialog-foot {
+      padding-left: calc(var(--space-5) + env(safe-area-inset-left, 0px));
+    }
+
+    .vv-dialog-end .vv-dialog-head {
+      padding-right: calc(var(--space-4) + env(safe-area-inset-right, 0px));
+    }
+
+    .vv-dialog-end .vv-dialog-body,
+    .vv-dialog-end .vv-dialog-foot {
+      padding-right: calc(var(--space-5) + env(safe-area-inset-right, 0px));
+    }
+
+    .vv-dialog-start .vv-dialog-head,
+    .vv-dialog-end .vv-dialog-head {
+      padding-top: calc(var(--space-3) + var(--safe-top));
     }
 
     .vv-dialog-start .vv-dialog-body,
     .vv-dialog-end .vv-dialog-body {
-      padding-bottom: calc(var(--space-5) + env(safe-area-inset-bottom, 0px));
+      padding-bottom: calc(var(--space-5) + var(--safe-bottom));
     }
 
     .vv-dialog-start .vv-dialog-foot,
     .vv-dialog-end .vv-dialog-foot {
-      padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
-    }
-
-    :global(html.ios-standalone-clipped) .vv-dialog-start .vv-dialog-body,
-    :global(html.ios-standalone-clipped) .vv-dialog-end .vv-dialog-body {
-      padding-bottom: var(--space-5);
-    }
-
-    :global(html.ios-standalone-clipped) .vv-dialog-start .vv-dialog-foot,
-    :global(html.ios-standalone-clipped) .vv-dialog-end .vv-dialog-foot {
-      padding-bottom: var(--space-3);
+      padding-bottom: calc(var(--space-3) + var(--safe-bottom));
     }
   }
 </style>

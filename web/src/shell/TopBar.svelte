@@ -199,19 +199,18 @@
 
 <style>
   .qs-topbar {
-    position: sticky;
+    position: fixed;
     top: 0;
+    left: 0;
+    right: 0;
     z-index: var(--z-chrome);
-    flex-shrink: 0;
-    min-height: calc(var(--topbar-height) + env(safe-area-inset-top, 0px));
-    padding-top: env(safe-area-inset-top, 0px);
+    height: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top));
+    padding-top: var(--safe-top);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
     background: var(--color-bg);
     border-bottom: var(--border-hairline) solid var(--color-line);
     color: var(--color-ink);
-  }
-
-  :global(html.ios-standalone) .qs-topbar {
-    padding-top: calc(var(--space-8) + env(safe-area-inset-top, 0px));
   }
 
   .qs-topbar-inner {

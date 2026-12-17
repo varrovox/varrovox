@@ -36,6 +36,7 @@ html.qs {
   font-size: 100%;
   color-scheme: light dark;
   scrollbar-gutter: stable;
+  scroll-padding-top: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top));
   -webkit-tap-highlight-color: transparent;
   background: var(--color-bg);
   color: var(--color-ink);
@@ -50,6 +51,33 @@ html.qs body {
   line-height: var(--leading-normal);
   accent-color: var(--color-ink);
   caret-color: var(--color-ink);
+}
+
+/* In standalone PWAs there is no dynamic browser toolbar; 100vh avoids the iOS cold-start
+   100dvh bug that can size the viewport one status-bar height short ("chin gap"). */
+@media (display-mode: standalone) {
+  html.qs body {
+    min-height: 100vh;
+  }
+}
+
+/* Face ID iPhones and Home-Indicator iPads in standalone mode always have a bottom gesture zone;
+   trim duplicate bottom tab padding (48px + 34px + 1px = 83pt native UITabBar height) and keep a
+   safe floor if an iOS build drops safe-area-inset-bottom to 0 on launch/auto-hide. */
+html.ios-standalone-homebar {
+  --tabbar-height: var(--space-12);
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--space-7));
+}
+
+@media (orientation: landscape) {
+  html.ios-standalone-homebar {
+    --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--space-5));
+  }
+}
+
+html.ios-standalone-ipad-homebar {
+  --tabbar-height: var(--space-12);
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--space-5));
 }
 
 html.qs ::selection {

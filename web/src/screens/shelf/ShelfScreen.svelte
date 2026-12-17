@@ -1467,7 +1467,7 @@
 
   .shelf-screen-choosing {
     padding-bottom: calc(
-      var(--tabbar-height) + var(--space-14) + var(--space-10) + env(safe-area-inset-bottom, 0px)
+      var(--tabbar-height) + var(--space-14) + var(--space-10) + var(--safe-bottom)
     );
   }
 
@@ -1840,7 +1840,7 @@
 
     .shelf-screen-choosing {
       padding-bottom: calc(
-        var(--space-14) + var(--space-10) + env(safe-area-inset-bottom, 0px)
+        var(--space-14) + var(--space-10) + var(--safe-bottom)
       );
     }
 

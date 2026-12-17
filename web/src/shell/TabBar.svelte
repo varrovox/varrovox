@@ -37,11 +37,9 @@
     flex-shrink: 0;
     background: var(--color-bg);
     border-top: var(--border-hairline) solid var(--color-line);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
-  }
-
-  :global(html.ios-standalone-clipped) .qs-tabbar {
-    padding-bottom: 0;
+    padding-bottom: var(--safe-bottom);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
   }
 
   .qs-tabbar-list {
@@ -77,6 +75,11 @@
     -webkit-user-select: none;
     -webkit-touch-callout: none;
     transition: color var(--duration-press) var(--ease-out);
+  }
+
+  :global(html.ios-standalone-homebar) .qs-tab-link,
+  :global(html.ios-standalone-ipad-homebar) .qs-tab-link {
+    padding: var(--space-2) var(--space-1) 0;
   }
 
   .qs-tab-link[aria-current='page'] {
