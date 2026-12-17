@@ -80,7 +80,6 @@
   --tap-min: 44px;
   --topbar-height: 52px;
   --tabbar-height: 56px;
-  --reader-status-height: 28px;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --container-max: 1120px;

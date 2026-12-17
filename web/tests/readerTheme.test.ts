@@ -12,8 +12,6 @@ import {
 test('reader theme defaults to auto, normalizes stored preferences, and maps scope classes', () => {
   const def = defaultReaderPrefs();
   assert.equal(def.theme, 'auto');
-  assert.equal(def.margins, 'medium');
-  assert.equal(def.spread, 'auto');
   assert.equal(themeScopeClass('auto'), '');
   assert.equal(themeScopeClass('light'), 'theme-light');
   assert.equal(themeScopeClass('sepia'), 'theme-sepia');
@@ -30,28 +28,16 @@ test('reader theme defaults to auto, normalizes stored preferences, and maps sco
     theme: 'ink',
     flow: 'scrolled',
     font: 'sans',
-    margins: 'narrow',
-    spread: 'single',
     fontSize: 125,
     lineHeight: 1.8,
   });
   assert.equal(stored.theme, 'ink');
   assert.equal(stored.flow, 'scrolled');
   assert.equal(stored.font, 'sans');
-  assert.equal(stored.margins, 'narrow');
-  assert.equal(stored.spread, 'single');
   assert.equal(stored.fontSize, 125);
   assert.equal(stored.lineHeight, 1.8);
 
-  const clamped = normalizeReaderPrefs({
-    margins: 'huge',
-    spread: 'triple',
-    fontSize: 500,
-    lineHeight: 0.5,
-    playbackRate: 9,
-  });
-  assert.equal(clamped.margins, 'medium');
-  assert.equal(clamped.spread, 'auto');
+  const clamped = normalizeReaderPrefs({ fontSize: 500, lineHeight: 0.5, playbackRate: 9 });
   assert.equal(clamped.fontSize, 150);
   assert.equal(clamped.lineHeight, 1.3);
   assert.equal(clamped.playbackRate, 1.0);

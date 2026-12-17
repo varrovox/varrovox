@@ -3,11 +3,10 @@
     READER_THEME_OPTIONS,
     type ReaderFlow,
     type ReaderFontChoice,
-    type ReaderMargins,
     type ReaderPrefs,
     type ReaderTheme,
   } from '../../lib/readerTheme';
-  import { Dialog, RadioList, ToggleRow, type RadioOption } from '../../lib/ui';
+  import { Dialog, RadioList, type RadioOption } from '../../lib/ui';
 
   interface Props {
     open?: boolean;
@@ -25,12 +24,6 @@
     { value: 'serif', label: 'Serif' },
     { value: 'sans', label: 'Sans' },
     { value: 'publisher', label: 'Publisher' },
-  ];
-
-  const MARGIN_OPTIONS: readonly RadioOption[] = [
-    { value: 'narrow', label: 'Narrow' },
-    { value: 'medium', label: 'Medium' },
-    { value: 'wide', label: 'Wide' },
   ];
 
   let fontSizePct = $derived(Math.min(100, Math.max(0, ((prefs.fontSize - 85) / (150 - 85)) * 100)));
@@ -60,22 +53,6 @@
       value={prefs.font}
       onchange={(val) => (prefs.font = val as ReaderFontChoice)}
     />
-    <RadioList
-      legend="Margins"
-      layout="inline"
-      options={MARGIN_OPTIONS}
-      value={prefs.margins}
-      onchange={(val) => (prefs.margins = val as ReaderMargins)}
-    />
-    {#if prefs.flow === 'paginated'}
-      <ToggleRow
-        label="Two-page spread"
-        hint="Side by side on wide screens"
-        checked={prefs.spread === 'auto'}
-        controlled
-        onchange={(on) => (prefs.spread = on ? 'auto' : 'single')}
-      />
-    {/if}
     <div class="appear-slider">
       <div class="appear-slider-head">
         <label for="reader-size-range" class="appear-slider-lbl">Size</label>

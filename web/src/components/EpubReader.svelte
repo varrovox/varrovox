@@ -51,7 +51,6 @@
   } from '../lib/player';
   import {
     findSegmentAtTime,
-    formatRemainingClock,
     HIGHLIGHT_LEAD_MS,
     readingSentenceId,
     resolveReaderTogglePlay,
@@ -59,12 +58,6 @@
     seekStartMSForSeg,
     targetPageForWrappedSpan,
   } from '../lib/readerSync';
-  import {
-    classifyTapZone,
-    computeFoliateLayoutAttrs,
-    resolveReaderTapAction,
-    type TapZone,
-  } from '../lib/readerChrome';
   import {
     LEGACY_READER_PREFS_KEY,
     READER_PREFS_KEY,
@@ -168,11 +161,10 @@
   let bookFraction = $state<number>(-1);
   let canGoBack = $state<boolean>(false);
   let suppressRelocateUntil = 0;
-  let chromeHidden = $state(true);
+  let chromeHidden = $state(false);
   let lastChromeLocKey = '';
   let chromeTapLockUntil = 0;
   let lastTouchTapAt = 0;
-  let suppressClickUntil = 0;
   let shellEl = $state<HTMLDivElement | null>(null);
   let topBarEl = $state<HTMLElement | null>(null);
   let stageEl = $state<HTMLDivElement | null>(null);
@@ -182,6 +174,21 @@
   let audioChapterFile = $state<string>('');
   let audioRev = $state<number>(Date.now());
   let playing = $state(false);
+  let isChromeHidden = $derived(chromeHidden && !playing);
+
+  $effect(() => {
+    if (!isChromeHidden) return;
+    if (typeof document === 'undefined') return;
+    const active = document.activeElement as HTMLElement | null;
+    if (
+      active &&
+      (topBarEl?.contains(active) ||
+        transportEl?.contains(active) ||
+        active.classList.contains('page-edge'))
+    ) {
+      stageEl?.focus({ preventScroll: true });
+    }
+  });
   let currentSec = $state(0);
   let durationSec = $state(0);
   let activeSegId = $state<string>('');
@@ -346,21 +353,6 @@
   let pendingHotSwap = $state<{ chapterIndex: number; segId: string; resume: boolean } | null>(null);
   let readyTapToPlay = $state<{ chapterFile: string; startMS: number } | null>(null);
   let renderRestAfter = $state(false);
-  let isChromeHidden = $derived(chromeHidden && !loadError && !synthState && !readyTapToPlay);
-
-  $effect(() => {
-    if (!isChromeHidden) return;
-    if (typeof document === 'undefined') return;
-    const active = document.activeElement as HTMLElement | null;
-    if (
-      active &&
-      (topBarEl?.contains(active) ||
-        transportEl?.contains(active) ||
-        active.classList.contains('page-edge'))
-    ) {
-      stageEl?.focus({ preventScroll: true });
-    }
-  });
 
   // Persist prefs without forcing foliate-js layout reflow when only playbackRate/autoFollow changes
   $effect(() => {
@@ -372,8 +364,6 @@
     prefs.theme;
     prefs.flow;
     prefs.font;
-    prefs.margins;
-    prefs.spread;
     prefs.fontSize;
     prefs.lineHeight;
     systemSchemeVersion;
@@ -520,20 +510,6 @@
   let needsGenerate = $derived(
     Boolean(!playing && !isImported && visibleChapter && !visibleChapter.rendered)
   );
-  let audioProgressPct = $derived(
-    durationSec > 0 ? Math.min(100, Math.max(0, (currentSec / durationSec) * 100)) : 0
-  );
-  let quietChapterLabel = $derived(visibleChapter?.title || readerBookTitle() || '');
-  let quietRemainingText = $derived(
-    playing && durationSec > 0 ? formatRemainingClock(currentSec, durationSec, prefs.playbackRate) : ''
-  );
-  let quietReadingPosText = $derived.by(() => {
-    if (bookPct >= 0) return `${bookPct}%`;
-    if (visibleChapter && detail?.chapters.length) {
-      return `${visibleChapter.index}/${detail.chapters.length}`;
-    }
-    return '';
-  });
 
   let openFlagsCount = $derived(
     annotations.filter((a) => a.kind === 'pronunciation_flag' && !a.resolved).length
@@ -940,15 +916,14 @@
       return;
     }
     pendingStyleApply = false;
-    const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024;
-    const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 768;
-    const attrs = computeFoliateLayoutAttrs({
+    const narrow = typeof window !== 'undefined' && window.innerWidth <= 640;
+    const attrs: Record<string, string> = {
       flow: prefs.flow,
-      margins: prefs.margins,
-      spread: prefs.spread,
-      viewportWidth,
-      viewportHeight,
-    });
+      'max-inline-size': '720px',
+      'max-column-count': '1',
+      margin: narrow ? '18px' : '30px',
+      gap: narrow ? '4%' : '5%',
+    };
     for (const [k, v] of Object.entries(attrs)) {
       if (renderer.getAttribute(k) !== v) {
         renderer.setAttribute(k, v);
@@ -1098,98 +1073,6 @@
         }
       }, 1000);
     });
-  }
-
-  const LONG_PRESS_TOUCH_MS = 380;
-  const LONG_PRESS_MOUSE_MS = 420;
-  const LONG_PRESS_MOVE_PX = 10;
-
-  function iframeClientXToViewportX(doc: Document, clientX: number): number {
-    const frameEl = doc.defaultView?.frameElement as HTMLElement | null;
-    const frameRect = frameEl?.getBoundingClientRect() ?? null;
-    return frameRect ? frameRect.left + clientX : Number.NaN;
-  }
-
-  function selectSentenceSpan(span: HTMLElement, spineIndex: number, doc: Document) {
-    chromeHidden = true;
-    selectedSeg = {
-      id: span.id,
-      text: (span.textContent || '').trim(),
-      spineIndex,
-      place: measureSelectedSentence(viewEl?.renderer, stageEl, span, doc, spineIndex).place,
-    };
-    visibleSegId = span.id;
-    visibleSpineIndex = spineIndex;
-    visibleQuote = selectedSeg.text;
-  }
-
-  function turnPageFromEdge(dir: 'left' | 'right', deferForTouch: boolean) {
-    let ran = false;
-    const go = () => {
-      if (ran || destroyed || !viewEl) return;
-      ran = true;
-      if (dir === 'left') viewEl.goLeft?.();
-      else viewEl.goRight?.();
-    };
-    if (deferForTouch) {
-      // Run strictly after foliate-js Paginator's touchend rAF snap() finishes, with a short
-      // timer fallback for environments where rAF is paused/throttled.
-      const fallback = setTimeout(go, 32);
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => {
-          setTimeout(() => {
-            clearTimeout(fallback);
-            go();
-          }, 0);
-        });
-      }
-    } else {
-      go();
-    }
-  }
-
-  function executeTapAtViewportX(viewportX: number, fromTouch: boolean) {
-    const stageRect = stageEl?.getBoundingClientRect() ?? null;
-    const paginated = prefs.flow === 'paginated' && !loading && !loadError;
-    const zone: TapZone = stageRect
-      ? classifyTapZone({
-          clientX: viewportX,
-          stageLeft: stageRect.left,
-          stageWidth: stageRect.width,
-          paginated,
-        })
-      : 'center';
-
-    const action = resolveReaderTapAction({
-      chromeHidden: isChromeHidden,
-      hasSelection: Boolean(selectedSeg),
-      hasTransientPopover: Boolean(settingsOpen || moreOpen),
-      zone,
-      paginated,
-    });
-
-    switch (action) {
-      case 'dismiss-selection':
-        selectedSeg = null;
-        break;
-      case 'dismiss-overlays':
-        settingsOpen = false;
-        moreOpen = false;
-        break;
-      case 'hide-chrome':
-        chromeHidden = true;
-        break;
-      case 'show-chrome':
-        chromeHidden = false;
-        chromeTapLockUntil = Date.now() + 600;
-        break;
-      case 'turn-left':
-        turnPageFromEdge('left', fromTouch);
-        break;
-      case 'turn-right':
-        turnPageFromEdge('right', fromTouch);
-        break;
-    }
   }
 
   let rendererScrollCleanup: (() => void) | null = null;
@@ -1345,178 +1228,75 @@
           onKeyup(ke);
         });
 
-        // Tap center toggles overlaid chrome; left/right edge taps turn pages when paginated.
-        // Long-press (touch/mouse hold) or right-click opens the sentence action bar.
-        let docTouch: {
-          x: number;
-          y: number;
-          t: number;
-          multi: boolean;
-          longPressed: boolean;
-          timer: ReturnType<typeof setTimeout> | null;
-        } | null = null;
-
-        const clearDocTouchTimer = () => {
-          if (docTouch?.timer) {
-            clearTimeout(docTouch.timer);
-            docTouch.timer = null;
+        const handleReaderTap = (target: Element | null) => {
+          if (target?.closest?.('a[href]')) return;
+          if (chromeHidden) {
+            chromeHidden = false;
+            chromeTapLockUntil = Date.now() + 600;
+            return;
+          }
+          const span = target?.closest?.('span[id^="p"]') as HTMLElement | null;
+          if (span) {
+            // Tapping the already-selected sentence toggles the action bar cleanly off
+            if (selectedSeg?.id === span.id) {
+              selectedSeg = null;
+              return;
+            }
+            selectedSeg = {
+              id: span.id,
+              text: (span.textContent || '').trim(),
+              spineIndex: index,
+              place: measureSelectedSentence(viewEl?.renderer, stageEl, span, doc).place,
+            };
+            visibleSegId = span.id;
+            visibleSpineIndex = index;
+            visibleQuote = selectedSeg.text;
+            return;
+          }
+          // Tap outside a sentence: dismiss floating action bar / popovers, or hide reading chrome when not listening
+          if (selectedSeg || settingsOpen || moreOpen) {
+            selectedSeg = null;
+            settingsOpen = false;
+            moreOpen = false;
+          } else if (!playing) {
+            chromeHidden = true;
           }
         };
 
+        // Detect clean single-finger taps on touch devices even when paginator.js calls
+        // preventDefault() on tiny touchmove jitter (which suppresses synthetic click on iOS).
+        let docTouch: { x: number; y: number; t: number; multi: boolean } | null = null;
         doc.addEventListener(
           'touchstart',
           (te: TouchEvent) => {
-            clearDocTouchTimer();
             const touch = te.changedTouches[0];
             if (!touch) return;
-            const multi = te.touches.length > 1;
-            const state = {
-              x: touch.clientX,
-              y: touch.clientY,
-              t: Date.now(),
-              multi,
-              longPressed: false,
-              timer: null as ReturnType<typeof setTimeout> | null,
-            };
-            docTouch = state;
-            if (multi) return;
-            const target = te.target as Element | null;
-            if (target?.closest?.('a[href]')) return;
-            const span = target?.closest?.('span[id^="p"]') as HTMLElement | null;
-            if (!span) return;
-            state.timer = setTimeout(() => {
-              state.timer = null;
-              if (destroyed || docTouch !== state || state.multi) return;
-              const sel = doc.getSelection?.();
-              if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return;
-              state.longPressed = true;
-              lastTouchTapAt = Date.now();
-              suppressClickUntil = Date.now() + 700;
-              try {
-                doc.getSelection?.()?.removeAllRanges();
-              } catch {}
-              selectSentenceSpan(span, index, doc);
-              try {
-                navigator.vibrate?.(10);
-              } catch {}
-            }, LONG_PRESS_TOUCH_MS);
+            docTouch = { x: touch.clientX, y: touch.clientY, t: Date.now(), multi: te.touches.length > 1 };
           },
           { passive: true }
         );
-
-        doc.addEventListener(
-          'touchmove',
-          (te: TouchEvent) => {
-            if (!docTouch) return;
-            if (te.touches.length > 1) {
-              docTouch.multi = true;
-              clearDocTouchTimer();
-              return;
-            }
-            const touch = te.changedTouches[0];
-            if (!touch) return;
-            if (Math.hypot(touch.clientX - docTouch.x, touch.clientY - docTouch.y) > LONG_PRESS_MOVE_PX) {
-              clearDocTouchTimer();
-            }
-          },
-          { passive: true }
-        );
-
-        doc.addEventListener(
-          'touchcancel',
-          () => {
-            clearDocTouchTimer();
-            docTouch = null;
-          },
-          { passive: true }
-        );
-
         doc.addEventListener(
           'touchend',
           (te: TouchEvent) => {
             const st = docTouch;
-            clearDocTouchTimer();
             docTouch = null;
             if (!st || st.multi || te.touches.length > 0) return;
-            if (st.longPressed) {
-              lastTouchTapAt = Date.now();
-              suppressClickUntil = Date.now() + 600;
-              return;
-            }
             const touch = te.changedTouches[0];
             if (!touch) return;
             const dt = Date.now() - st.t;
             const dist = Math.hypot(touch.clientX - st.x, touch.clientY - st.y);
             if (dt > 350 || dist > 12) return;
-            const target = te.target as Element | null;
-            if (target?.closest?.('a[href]')) return;
             const sel = doc.getSelection?.();
             if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return;
             lastTouchTapAt = Date.now();
-            executeTapAtViewportX(iframeClientXToViewportX(doc, touch.clientX), true);
+            handleReaderTap(te.target as Element | null);
           },
           { passive: true }
         );
 
-        let mouseHold: { x: number; y: number; timer: ReturnType<typeof setTimeout> | null } | null = null;
-        const clearMouseHold = () => {
-          if (mouseHold?.timer) {
-            clearTimeout(mouseHold.timer);
-            mouseHold.timer = null;
-          }
-          mouseHold = null;
-        };
-
-        doc.addEventListener('mousedown', (e: MouseEvent) => {
-          clearMouseHold();
-          if (e.button !== 0 || Date.now() - lastTouchTapAt < 500) return;
-          const target = e.target as Element | null;
-          if (target?.closest?.('a[href]')) return;
-          const span = target?.closest?.('span[id^="p"]') as HTMLElement | null;
-          if (!span) return;
-          const hold = {
-            x: e.clientX,
-            y: e.clientY,
-            timer: null as ReturnType<typeof setTimeout> | null,
-          };
-          mouseHold = hold;
-          hold.timer = setTimeout(() => {
-            hold.timer = null;
-            if (destroyed || mouseHold !== hold) return;
-            const sel = doc.getSelection?.();
-            if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return;
-            suppressClickUntil = Date.now() + 600;
-            selectSentenceSpan(span, index, doc);
-          }, LONG_PRESS_MOUSE_MS);
-        });
-
-        doc.addEventListener('mousemove', (e: MouseEvent) => {
-          if (!mouseHold) return;
-          if (Math.hypot(e.clientX - mouseHold.x, e.clientY - mouseHold.y) > 6) {
-            clearMouseHold();
-          }
-        });
-        doc.addEventListener('mouseup', clearMouseHold);
-        doc.addEventListener('mouseleave', clearMouseHold);
-
-        doc.addEventListener('contextmenu', (e: MouseEvent) => {
-          const target = e.target as Element | null;
-          if (target?.closest?.('a[href]')) return;
-          const sel = doc.getSelection?.();
-          if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return;
-          const span = target?.closest?.('span[id^="p"]') as HTMLElement | null;
-          if (!span) return;
-          e.preventDefault();
-          selectSentenceSpan(span, index, doc);
-        });
-
         doc.addEventListener('click', (e: MouseEvent) => {
-          if (Date.now() - lastTouchTapAt < 450 || Date.now() < suppressClickUntil) return;
-          const target = e.target as Element | null;
-          if (target?.closest?.('a[href]')) return;
-          const sel = doc.getSelection?.();
-          if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return;
-          executeTapAtViewportX(iframeClientXToViewportX(doc, e.clientX), false);
+          if (Date.now() - lastTouchTapAt < 450) return;
+          handleReaderTap(e.target as Element | null);
         });
       });
 
@@ -1547,6 +1327,7 @@
         } else if (lastChromeLocKey && locKey !== lastChromeLocKey) {
           lastChromeLocKey = locKey;
           if (
+            !playing &&
             !tocOpen &&
             !searchOpen &&
             !settingsOpen &&
@@ -1555,7 +1336,6 @@
             !sleepOpen &&
             !annOpen &&
             !fixOpen &&
-            !noteOpen &&
             !removeOfflineConfirmOpen &&
             !selectedSeg &&
             Date.now() > chromeTapLockUntil
@@ -1683,9 +1463,8 @@
     window.addEventListener('resize', onViewportChange);
     window.addEventListener('orientationchange', onViewportChange);
 
-    // Handle clean taps on the outer reader shell / margins in both hidden and visible chrome states
-    // without conflicting with chrome controls, swipes, page-edge chevrons, or dialogs.
-    const SHELL_TAP_IGNORE = '.r-top, .r-transport, .r-quiet-pause, .page-edge, .sel-bar, dialog, button, a[href]';
+    // Allow tapping anywhere on the outer reader shell (hidden top/bottom bar areas or margins)
+    // to bring reading chrome back cleanly without conflicting with swipes or page-edge buttons.
     const el = shellEl;
     if (!el) {
       return () => {
@@ -1698,11 +1477,6 @@
     }
     let shellTouch: { x: number; y: number; t: number; multi: boolean } | null = null;
     const onShellTouchStart = (te: TouchEvent) => {
-      const target = te.target as Element | null;
-      if (target?.closest?.(SHELL_TAP_IGNORE)) {
-        shellTouch = null;
-        return;
-      }
       const touch = te.changedTouches[0];
       if (!touch) return;
       shellTouch = { x: touch.clientX, y: touch.clientY, t: Date.now(), multi: te.touches.length > 1 };
@@ -1710,21 +1484,23 @@
     const onShellTouchEnd = (te: TouchEvent) => {
       const st = shellTouch;
       shellTouch = null;
-      if (!st || st.multi || te.touches.length > 0) return;
+      if (!chromeHidden || !st || st.multi || te.touches.length > 0) return;
       const target = te.target as Element | null;
-      if (target?.closest?.(SHELL_TAP_IGNORE)) return;
+      if (target?.closest?.('.page-edge, dialog')) return;
       const touch = te.changedTouches[0];
       if (!touch) return;
       if (Date.now() - st.t > 350 || Math.hypot(touch.clientX - st.x, touch.clientY - st.y) > 12) return;
       lastTouchTapAt = Date.now();
       te.preventDefault();
-      executeTapAtViewportX(touch.clientX, true);
+      chromeHidden = false;
+      chromeTapLockUntil = Date.now() + 600;
     };
     const onShellClick = (e: MouseEvent) => {
-      if (Date.now() - lastTouchTapAt < 450 || Date.now() < suppressClickUntil) return;
+      if (!chromeHidden || Date.now() - lastTouchTapAt < 450) return;
       const target = e.target as Element | null;
-      if (target?.closest?.(SHELL_TAP_IGNORE)) return;
-      executeTapAtViewportX(e.clientX, false);
+      if (target?.closest?.('.page-edge, dialog')) return;
+      chromeHidden = false;
+      chromeTapLockUntil = Date.now() + 600;
     };
     el.addEventListener('touchstart', onShellTouchStart, { passive: true });
     el.addEventListener('touchend', onShellTouchEnd, { passive: false });
@@ -2871,10 +2647,9 @@
       if (selectedSeg) {
         e.preventDefault();
         selectedSeg = null;
-      } else {
+      } else if (chromeHidden) {
         e.preventDefault();
-        chromeHidden = !chromeHidden;
-        if (!chromeHidden) chromeTapLockUntil = Date.now() + 600;
+        chromeHidden = false;
       }
     }
   }
@@ -2888,6 +2663,8 @@
   data-theme={prefs.theme}
 >
   <h1 class="sr-only">{readerBookTitle() || mountedSlug}</h1>
+
+  <div class="r-top-cap" aria-hidden="true"></div>
 
   <header bind:this={topBarEl} class="r-top" inert={isChromeHidden}>
     <div class="r-top-left">
@@ -2995,8 +2772,8 @@
           tabindex={isChromeHidden ? -1 : 0}
           onclick={(e) => {
             e.stopPropagation();
-            chromeHidden = true;
-            viewEl?.goLeft?.();
+            if (!playing) chromeHidden = true;
+            viewEl?.prev();
           }}
         >
           <Icon name="chevron-left" size="lg" />
@@ -3008,8 +2785,8 @@
           tabindex={isChromeHidden ? -1 : 0}
           onclick={(e) => {
             e.stopPropagation();
-            chromeHidden = true;
-            viewEl?.goRight?.();
+            if (!playing) chromeHidden = true;
+            viewEl?.next();
           }}
         >
           <Icon name="chevron-right" size="lg" />
@@ -3182,6 +2959,7 @@
       playing = true;
       isClipTransitioning = false;
       isBookFinished = false;
+      chromeHidden = false;
       readyTapToPlay = null;
       if (audioEl && sleepTimer.mode !== 'timed') audioEl.volume = 1;
       mediaSession.setPlaybackState('playing');
@@ -3258,56 +3036,6 @@
       handleChapterPlaybackEnded();
     }}
   ></audio>
-
-  {#if !loading && !loadError}
-    <div
-      class={['r-quiet-bar', { 'is-visible': isChromeHidden, 'is-playing': playing }]}
-      aria-hidden={!isChromeHidden}
-    >
-      {#if playing}
-        <div class="r-quiet-track" aria-hidden="true">
-          <div class="r-quiet-fill" style={`width: ${audioProgressPct}%`}></div>
-        </div>
-      {/if}
-      <div class="r-quiet-inner">
-        <div class="r-quiet-left">
-          {#if offline.isOffline}
-            <span class="r-quiet-off" aria-hidden="true">
-              <Icon name="wifi-off" size="sm" />
-            </span>
-          {/if}
-          {#if quietChapterLabel}
-            <span class="r-quiet-ch">{quietChapterLabel}</span>
-          {/if}
-          {#if quietRemainingText}
-            <span class="r-quiet-clock">{quietRemainingText}</span>
-          {/if}
-        </div>
-        <div class="r-quiet-right">
-          {#if playing}
-            <button
-              type="button"
-              class="r-quiet-pause"
-              tabindex="-1"
-              aria-label="Pause narration"
-              title="Pause narration"
-              onclick={(e) => {
-                e.stopPropagation();
-                audioEl?.pause();
-              }}
-            >
-              <span class="r-quiet-pause-pill">
-                <Icon name="pause" size="sm" />
-                <span>Pause</span>
-              </span>
-            </button>
-          {:else if quietReadingPosText}
-            <span class="r-quiet-pct">{quietReadingPosText}</span>
-          {/if}
-        </div>
-      </div>
-    </div>
-  {/if}
 
   <footer
     bind:this={transportEl}
@@ -3731,9 +3459,21 @@
     z-index: var(--z-chrome);
     display: flex;
     flex-direction: column;
+    padding-top: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top));
     background: var(--color-bg);
     color: var(--color-ink);
     font-family: var(--font-sans);
+  }
+
+  .r-top-cap {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 1;
+    height: max(var(--safe-top), var(--space-3));
+    background: var(--color-bg);
+    pointer-events: none;
   }
 
   .r-top {
@@ -3741,7 +3481,7 @@
     top: 0;
     left: 0;
     right: 0;
-    z-index: 6;
+    z-index: 2;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -3751,18 +3491,19 @@
       calc(var(--space-1) + env(safe-area-inset-right, 0px))
       var(--space-1)
       calc(var(--space-1) + env(safe-area-inset-left, 0px));
-    background: var(--color-surface);
+    background: var(--color-bg);
     color: var(--color-ink);
     border-bottom: var(--border-hairline) solid var(--color-line);
-    box-shadow: var(--shadow-overlay);
     transition:
       transform var(--duration-ui) var(--ease-out),
       opacity var(--duration-ui) var(--ease-out);
   }
+  .reader-shell.chrome-hidden .r-top-cap {
+    z-index: 3;
+  }
   .reader-shell.chrome-hidden .r-top {
-    transform: translateY(-100%);
+    transform: translateY(calc(var(--space-2) * -1));
     opacity: 0;
-    box-shadow: none;
     pointer-events: none;
   }
   .reader-shell.chrome-hidden .page-edge {
@@ -3912,11 +3653,6 @@
     flex: 1;
     min-height: 0;
     overflow: hidden;
-    box-sizing: border-box;
-    padding: var(--safe-top)
-      env(safe-area-inset-right, 0px)
-      calc(var(--reader-status-height) + var(--safe-bottom))
-      env(safe-area-inset-left, 0px);
   }
   .r-stage:focus {
     outline: none;
@@ -3937,7 +3673,7 @@
   }
   .r-msg {
     max-width: var(--prose-max);
-    margin: calc(var(--topbar-height) + var(--space-12)) auto var(--space-14);
+    margin: var(--space-14) auto;
     padding: 0 var(--space-5);
     display: flex;
     flex-direction: column;
@@ -3954,8 +3690,8 @@
   .page-edge {
     display: none;
     position: absolute;
-    top: var(--safe-top);
-    bottom: calc(var(--reader-status-height) + var(--safe-bottom));
+    top: 0;
+    bottom: 0;
     margin-block: auto;
     align-items: center;
     justify-content: center;
@@ -4025,9 +3761,9 @@
   .sel-bar {
     position: absolute;
     left: 50%;
-    bottom: calc(var(--reader-status-height) + var(--safe-bottom) + var(--space-2));
+    bottom: var(--space-3);
     transform: translateX(-50%);
-    z-index: 5;
+    z-index: 3;
     display: flex;
     flex-direction: column;
     align-items: stretch;
@@ -4042,7 +3778,7 @@
     box-shadow: var(--shadow-overlay);
   }
   .sel-bar.sel-bar-top {
-    top: calc(var(--safe-top) + var(--space-3));
+    top: var(--space-3);
     bottom: auto;
   }
   .sel-row-main,
@@ -4127,146 +3863,13 @@
     display: none;
   }
 
-  .r-quiet-bar {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 3;
-    height: calc(var(--reader-status-height) + var(--safe-bottom));
-    padding: 0
-      calc(var(--space-4) + env(safe-area-inset-right, 0px))
-      var(--safe-bottom)
-      calc(var(--space-4) + env(safe-area-inset-left, 0px));
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    justify-content: flex-end;
-    background: transparent;
-    color: var(--color-ink-tertiary);
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity var(--duration-ui) var(--ease-out);
-  }
-  .r-quiet-bar.is-visible {
-    opacity: 1;
-  }
-  .r-quiet-track {
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: var(--border-indicator);
-    background: var(--color-narrator-track);
-    overflow: hidden;
-  }
-  .r-quiet-fill {
-    height: 100%;
-    background: var(--color-narrator);
-    transition: width var(--duration-press) linear;
-  }
-  .r-quiet-inner {
-    width: 100%;
-    max-width: var(--container-max);
-    height: var(--reader-status-height);
-    margin: 0 auto;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
-  }
-  .r-quiet-left {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    min-width: 0;
-    flex: 1;
-  }
-  .r-quiet-off {
-    display: inline-flex;
-    align-items: center;
-    color: var(--color-ink-tertiary);
-    flex-shrink: 0;
-  }
-  .r-quiet-ch {
-    font-size: var(--text-xs);
-    line-height: 1;
-    color: var(--color-ink-tertiary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-  .r-quiet-clock,
-  .r-quiet-pct {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-    color: var(--color-ink-tertiary);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-  .r-quiet-right {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    height: 100%;
-    flex-shrink: 0;
-  }
-  .r-quiet-pause {
-    align-self: flex-end;
-    display: inline-flex;
-    align-items: flex-end;
-    justify-content: flex-end;
-    min-width: var(--tap-min);
-    min-height: var(--tap-min);
-    margin-right: calc(var(--space-2) * -1);
-    padding: 0 var(--space-2) var(--space-1);
-    border: 0;
-    background: transparent;
-    cursor: pointer;
-    pointer-events: none;
-    touch-action: manipulation;
-    user-select: none;
-    -webkit-user-select: none;
-  }
-  .r-quiet-bar.is-visible .r-quiet-pause {
-    pointer-events: auto;
-  }
-  .r-quiet-pause-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
-    border-radius: var(--radius-md);
-    border: var(--border-hairline) solid var(--color-line);
-    background: var(--color-surface);
-    color: var(--color-ink);
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    line-height: 1;
-    transition:
-      background var(--duration-press) var(--ease-out),
-      border-color var(--duration-press) var(--ease-out),
-      transform var(--duration-press) var(--ease-out);
-  }
-  .r-quiet-pause:active .r-quiet-pause-pill {
-    background: var(--color-surface-subtle);
-    transform: scale(var(--press-scale));
-  }
-
   .r-transport {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 6;
-    background: var(--color-surface);
+    position: relative;
+    z-index: 2;
+    flex-shrink: 0;
+    background: var(--color-bg);
     color: var(--color-ink);
     border-top: var(--border-hairline) solid var(--color-line);
-    box-shadow: var(--shadow-overlay);
     padding: var(--space-1)
       calc(var(--space-3) + env(safe-area-inset-right, 0px))
       max(var(--space-5), var(--safe-bottom))
@@ -4276,9 +3879,8 @@
       opacity var(--duration-ui) var(--ease-out);
   }
   .reader-shell.chrome-hidden .r-transport {
-    transform: translateY(100%);
+    transform: translateY(var(--space-2));
     opacity: 0;
-    box-shadow: none;
     pointer-events: none;
   }
   .t-banner {
@@ -4544,10 +4146,6 @@
       background: var(--color-surface-subtle);
       color: var(--color-ink);
     }
-    .r-quiet-pause:hover .r-quiet-pause-pill {
-      background: var(--color-surface-subtle);
-      border-color: var(--color-line-strong);
-    }
     .sel-btn-primary:hover {
       background: var(--color-btn-bg-hover);
       border-color: var(--color-btn-bg-hover);
@@ -4560,9 +4158,6 @@
   @media (prefers-reduced-motion: reduce) {
     .r-top,
     .r-transport,
-    .r-quiet-bar,
-    .r-quiet-fill,
-    .r-quiet-pause-pill,
     .r-top-btn,
     .t-aux-btn,
     .swatch-btn,
@@ -4570,15 +4165,10 @@
     .page-edge {
       transition-duration: 0.01ms;
     }
-    .reader-shell.chrome-hidden .r-top,
-    .reader-shell.chrome-hidden .r-transport {
-      transform: none;
-    }
     .r-top-btn:active,
     .t-aux-btn:active,
     .swatch-btn:active,
-    .sel-btn:active,
-    .r-quiet-pause:active .r-quiet-pause-pill {
+    .sel-btn:active {
       transform: none;
     }
   }

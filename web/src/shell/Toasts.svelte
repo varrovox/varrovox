@@ -95,16 +95,8 @@
     bottom: calc(var(--tap-min) * 2 + var(--space-8) + var(--safe-bottom));
   }
 
-  :global(html.qs:has(.reader-shell.chrome-hidden)) .qs-toast-stack {
-    bottom: calc(var(--reader-status-height) + var(--space-4) + var(--safe-bottom));
-  }
-
   :global(html.qs:has(.reader-shell .sel-bar:not(.sel-bar-top))) .qs-toast-stack {
     bottom: calc(var(--tap-min) * 3 + var(--space-14) + var(--safe-bottom));
-  }
-
-  :global(html.qs:has(.reader-shell.chrome-hidden .sel-bar:not(.sel-bar-top))) .qs-toast-stack {
-    bottom: calc(var(--reader-status-height) + var(--tap-min) * 2 + var(--space-10) + var(--safe-bottom));
   }
 
   :global(html.qs:has(.player-layout)) .qs-toast-stack {
