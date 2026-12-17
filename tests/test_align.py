@@ -897,6 +897,62 @@ class TestAlignmentPipeline(unittest.TestCase):
             self.assertFalse(b.alignment_path.exists())
             self.assertFalse((b.out / "audio").exists())
 
+    def test_alignment_quality_gate_rejects_truncated_audiobook_but_allows_unread_backmatter(self):
+        ch1_segs = [align.BookSegment(chapter_idx=0, seg_id=f"p1-s{i:04d}", kind="para", text="", extra_ids=(), spine_index=0, spine_href="c1.xhtml", word_start=i * 20, word_end=(i + 1) * 20) for i in range(10)]
+        ch2_segs = [align.BookSegment(chapter_idx=1, seg_id=f"p2-s{i:04d}", kind="para", text="", extra_ids=(), spine_index=1, spine_href="c2.xhtml", word_start=200 + i * 20, word_end=200 + (i + 1) * 20) for i in range(10)]
+        wt_full = {wi: (wi * 300, wi * 300 + 250) for wi in range(400)}
+        t_half = [
+            align._ChapterTiming(
+                chapter_idx=0, matched_words=195, total_words=200, matched_segments=10, total_segments=10,
+                raw_segments=[(s, s.word_start * 300, s.word_end * 300, False) for s in ch1_segs],
+                first_ms=0, last_ms=60_000,
+            ),
+            align._ChapterTiming(
+                chapter_idx=1, matched_words=195, total_words=200, matched_segments=10, total_segments=10,
+                raw_segments=[(s, s.word_start * 300, s.word_end * 300, False) for s in ch2_segs],
+                first_ms=60_000, last_ms=120_000,
+            ),
+        ]
+
+        # 1. Volume 1 audio (400 words) vs 2-volume EPUB (400 aligned + 400 unaligned body words = 50% coverage) -> reject!
+        chapter_stats_truncated = [
+            (0, "Chapter 1: Beginning", 200),
+            (1, "Chapter 2: Middle", 200),
+            (2, "Volume Two: Chapter 1", 200),
+            (3, "Volume Two: Chapter 2", 200),
+        ]
+        with self.assertRaisesRegex(RuntimeError, r"Audiobook covers only 50\.0% of the EPUB's body text.*2 body chapter"):
+            align._validate_alignment_quality(
+                t_half, [(0, 60_000), (60_000, 120_000)], 120_000, wt_full,
+                chapter_stats=chapter_stats_truncated,
+            )
+
+        # 2. Same aligned body chapters + large unread scholarly front/back matter (Intro, Notes, Index, Appendix) -> PASS!
+        chapter_stats_backmatter = [
+            (0, "Chapter 1: Beginning", 200),
+            (1, "Chapter 2: Middle", 200),
+            (2, "Introduction by Jane Scholar", 180),
+            (3, "Notes to Chapters 1–2", 220),
+            (4, "Appendix A: Chronology", 150),
+            (5, "Index of Names", 150),
+        ]
+        pct, cov = align._validate_alignment_quality(
+            t_half, [(0, 60_000), (60_000, 120_000)], 120_000, wt_full,
+            chapter_stats=chapter_stats_backmatter,
+        )
+        self.assertEqual(pct, 97.5)
+        self.assertEqual(cov, 100.0)
+
+        # 3. Story chapter titles containing words like "Cover" or "Notes" must NOT be mistaken for front/back matter
+        self.assertFalse(align._is_front_or_back_matter_title("Chapter 7: Cover of Night"))
+        self.assertFalse(align._is_front_or_back_matter_title("Cover of Night"))
+        self.assertFalse(align._is_front_or_back_matter_title("Notes from Underground"))
+        self.assertTrue(align._is_front_or_back_matter_title("Notes"))
+        self.assertTrue(align._is_front_or_back_matter_title("Notes to Chapter 4"))
+        self.assertTrue(align._is_front_or_back_matter_title("Preface to the Tenth Anniversary Edition"))
+        self.assertTrue(align._is_front_or_back_matter_title("Dramatis Personae"))
+        self.assertTrue(align._is_front_or_back_matter_title("Sample Chapter: Book Two"))
+
 
 if __name__ == "__main__":
     unittest.main()

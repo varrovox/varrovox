@@ -332,6 +332,37 @@ export function filterAndSortBooks(
   });
 }
 
+export function shouldCollapseShelf(
+  collapseSeries: boolean,
+  filters: Pick<ShelfFilters, 'query' | 'activeSeries' | 'formatFilter'>
+): boolean {
+  return (
+    collapseSeries &&
+    !filters.query.trim() &&
+    !filters.activeSeries &&
+    filters.formatFilter !== 'ready'
+  );
+}
+
+export function formatShelfCountLabel(opts: {
+  totalBooks: number;
+  filteredBooks: number;
+  shelfItems: number;
+  isFiltered: boolean;
+  collapsed: boolean;
+}): string {
+  const bookWord = opts.totalBooks === 1 ? 'book' : 'books';
+  const baseCount = opts.isFiltered ? opts.filteredBooks : opts.totalBooks;
+  const itemSuffix =
+    opts.collapsed && opts.shelfItems !== baseCount
+      ? ` · ${opts.shelfItems} ${opts.shelfItems === 1 ? 'item' : 'items'}`
+      : '';
+  if (opts.isFiltered) {
+    return `${opts.filteredBooks} of ${opts.totalBooks} ${bookWord}${itemSuffix}`;
+  }
+  return `${opts.totalBooks} ${bookWord}${itemSuffix}`;
+}
+
 export function buildShelfItems(
   filteredAndSorted: readonly BookSummary[],
   opts: {

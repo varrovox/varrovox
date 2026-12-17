@@ -72,7 +72,9 @@
     findResumeBook,
     findSearchEntityMatches,
     findUpNextSeries,
+    formatShelfCountLabel,
     pickSampleCovers,
+    shouldCollapseShelf,
     SORT_KEY_STORAGE,
     SORT_OPTIONS,
     sortShortLabel,
@@ -622,7 +624,7 @@
     filterAndSortBooks(books, currentFilterState, sortBy, offline.savedBooks)
   );
 
-  let shouldCollapse = $derived(collapseSeries && !query.trim() && !activeSeries);
+  let shouldCollapse = $derived(shouldCollapseShelf(collapseSeries, currentFilterState));
   let shelfItems = $derived(
     buildShelfItems(filteredAndSorted, {
       collapse: shouldCollapse,
@@ -900,15 +902,13 @@
 
   let countLabel = $derived.by(() => {
     if (loading && books.length === 0) return '';
-    const bookWord = books.length === 1 ? 'book' : 'books';
-    if (isFiltered) {
-      return `${filteredAndSorted.length} of ${books.length} ${bookWord}`;
-    }
-    if (shouldCollapse && shelfItems.length !== books.length) {
-      const itemWord = shelfItems.length === 1 ? 'item' : 'items';
-      return `${books.length} ${bookWord} · ${shelfItems.length} ${itemWord}`;
-    }
-    return `${books.length} ${bookWord}`;
+    return formatShelfCountLabel({
+      totalBooks: books.length,
+      filteredBooks: filteredAndSorted.length,
+      shelfItems: shelfItems.length,
+      isFiltered,
+      collapsed: shouldCollapse,
+    });
   });
 </script>
 

@@ -17,6 +17,7 @@ Pipeline:
 from __future__ import annotations
 
 import bisect
+import re
 import shutil
 import tempfile
 import threading
@@ -71,6 +72,68 @@ MIN_OVERALL_MATCH_PCT = 70.0
 MIN_SINGLE_CHAPTER_SPAN_MATCH_PCT = 85.0
 MIN_AUDIO_COVERAGE_PCT = 35.0
 MIN_AUDIO_COVERAGE_CHECK_MS = 10 * 60_000
+MIN_BOOK_COVERAGE_PCT = 70.0
+MIN_BOOK_COVERAGE_CHECK_WORDS = 300
+
+_FRONT_OR_BACK_MATTER_RE = re.compile(
+    r"^(?:"
+    r"(?:front\s+|back\s+|book\s+)?cover(?:\s+page)?"
+    r"|half[- ]title(?:\s+page)?|title\s+page|copyright(?:\s+page)?|imprint|colophon"
+    r"|dedication|epigraph|contents|table\s+of\s+contents|toc"
+    r"|acknowledgm?ents?(?:\s*[:—–\-].*)?"
+    r"|preface(?:\b.*)?|foreword(?:\b.*)?|introduction(?:\b.*)?|afterword(?:\b.*)?|postscript(?:\b.*)?"
+    r"|appendi(?:x|ces)(?:\b.*)?"
+    r"|(?:endnotes?|footnotes?|chapter\s+notes|source\s+notes)(?:\b.*)?"
+    r"|notes(?:\s*[:—–\-].*|\s+(?:to|for|on)\b.*|\s+\d.*)?"
+    r"|(?:selected\s+)?bibliography(?:\b.*)?|works\s+cited(?:\b.*)?|references(?:\b.*)?|sources(?:\b.*)?"
+    r"|glossary(?:\b.*)?|index(?:\s*[:—–\-].*|\s+of\b.*)?"
+    r"|chronology(?:\b.*)?|timeline(?:\b.*)?"
+    r"|dramatis\s+personae(?:\b.*)?|cast\s+of\s+characters(?:\b.*)?|characters(?:\s*[:—–\-].*)?"
+    r"|list\s+of\s+(?:characters|illustrations|maps|figures|tables)(?:\b.*)?"
+    r"|pronunciation\s+guide(?:\b.*)?|maps?(?:\s*[:—–\-].*)?|illustrations?(?:\s*[:—–\-].*)?"
+    r"|credits(?:\s*[:—–\-].*)?|permissions(?:\s*[:—–\-].*)?"
+    r"|about\s+(?:the\s+(?:author|publisher|translator|book|illustrator|narrator)|this\s+book)(?:\b.*)?"
+    r"|praise(?:\s+for\b.*)?|acclaim(?:\s+for\b.*)?|also\s+by\b.*|other\s+books\b.*|books\s+by\b.*|by\s+the\s+same\s+author\b.*"
+    r"|(?:for\s+)?further\s+reading(?:\b.*)?|suggested\s+reading(?:\b.*)?"
+    r"|reading\s+group(?:\s+guide)?(?:\b.*)?|discussion\s+questions(?:\b.*)?|study\s+guide(?:\b.*)?"
+    r"|comments(?:\s*[:—–\-].*)?|commentary(?:\b.*)?|annotations(?:\b.*)?"
+    r"|(?:author|translator|editor|publisher)[’']s\s+note(?:\b.*)?"
+    r"|(?:biographical|historical)\s+note(?:\b.*)?|note\s+on\s+(?:the\s+)?(?:text|translation|edition)(?:\b.*)?"
+    r"|(?:sample|bonus|preview)\s+chapters?\b.*|(?:an?\s+)?excerpt\s+from\b.*|preview\b.*|teaser\b.*|sneak\s+peek\b.*"
+    r")$",
+    re.I,
+)
+
+
+def _is_front_or_back_matter_title(title: str) -> bool:
+    norm = re.sub(r"\s+", " ", (title or "").strip())
+    if not norm:
+        return False
+    return bool(_FRONT_OR_BACK_MATTER_RE.match(norm))
+
+
+def _compute_book_coverage(
+    timings: list[_ChapterTiming],
+    chapter_stats: list[tuple[int, str, int]],
+) -> tuple[float, int, int, int]:
+    """Measure what share of non-front/back-matter EPUB body words matched narration audio."""
+    aligned_idxs = {ct.chapter_idx for ct in timings}
+    aligned_words = sum(ct.total_words for ct in timings)
+    unaligned_body_words = 0
+    unaligned_body_chapters = 0
+    for ch_idx, ch_title, ch_words in chapter_stats:
+        if ch_idx in aligned_idxs or ch_words <= 0:
+            continue
+        if _is_front_or_back_matter_title(ch_title):
+            continue
+        unaligned_body_words += ch_words
+        if ch_words >= 50:
+            unaligned_body_chapters += 1
+    effective_book_words = aligned_words + unaligned_body_words
+    if effective_book_words <= 0:
+        return 100.0, aligned_words, 0, 0
+    pct = round(100.0 * aligned_words / effective_book_words, 1)
+    return pct, aligned_words, effective_book_words, unaligned_body_chapters
 
 
 def _load_book_segments(book: Book) -> tuple[list[BookSegment], list[str]]:
@@ -474,11 +537,13 @@ def _validate_alignment_quality(
     word_times: dict[int, tuple[int, int]],
     *,
     min_match_pct: float = MIN_OVERALL_MATCH_PCT,
+    chapter_stats: list[tuple[int, str, int]] | None = None,
 ) -> tuple[float, float]:
     """Validate that alignment represents a genuine same-edition match before writing outputs.
 
     Catches different translations (typically 25-66% shared words), unmarked abridged editions,
-    and illustrated/excerpt EPUBs where only a tiny fraction of a long audiobook matches.
+    truncated/single-volume audiobooks missing trailing EPUB chapters, and illustrated/excerpt EPUBs
+    where only a tiny fraction of a long audiobook matches.
     Returns `(overall_match_pct, audio_coverage_pct)`.
     """
     total_book_words = sum(ct.total_words for ct in timings)
@@ -522,6 +587,22 @@ def _validate_alignment_quality(
             f"{total_matched_words} matched words across {len(timings)} chapter(s)). "
             f"The EPUB may be an illustrated/image-heavy edition, excerpt, or different edition from the audiobook."
         )
+
+    if min_match_pct > 0 and chapter_stats:
+        book_coverage_pct, aligned_body_words, effective_book_words, unaligned_body_chapters = _compute_book_coverage(
+            timings, chapter_stats
+        )
+        if (
+            effective_book_words >= MIN_BOOK_COVERAGE_CHECK_WORDS
+            and unaligned_body_chapters >= 1
+            and book_coverage_pct < MIN_BOOK_COVERAGE_PCT
+        ):
+            raise RuntimeError(
+                f"Audiobook covers only {book_coverage_pct:.1f}% of the EPUB's body text "
+                f"({aligned_body_words:,} of {effective_book_words:,} words across {len(timings)} aligned chapter(s); "
+                f"{unaligned_body_chapters} body chapter(s) have no matching audio, minimum {MIN_BOOK_COVERAGE_PCT:.0f}%). "
+                f"The audiobook may be abridged, missing trailing tracks, or only one volume of a multi-volume EPUB."
+            )
 
     return overall_match_pct, audio_coverage_pct
 
@@ -664,6 +745,14 @@ def align_book(
         )
     match_wall = time.time() - t_match0
 
+    chapter_word_counts: dict[int, int] = defaultdict(int)
+    for seg in segments:
+        chapter_word_counts[seg.chapter_idx] += seg.word_end - seg.word_start
+    chapter_stats = [
+        (i, str(ch.get("title") or "").strip(), chapter_word_counts.get(i, 0))
+        for i, ch in enumerate(book.chapters)
+    ]
+
     windows = _compute_chapter_audio_windows(timings, probe.tracks)
     overall_match_pct, audio_coverage_pct = _validate_alignment_quality(
         timings,
@@ -671,7 +760,9 @@ def align_book(
         probe.total_duration_ms,
         word_times,
         min_match_pct=min_match_pct,
+        chapter_stats=chapter_stats,
     )
+    book_coverage_pct = _compute_book_coverage(timings, chapter_stats)[0]
     total_timings = len(timings)
     aligned_chapters: list[dict] = []
     chapter_reports: list[dict] = []
@@ -830,6 +921,7 @@ def align_book(
         "unaligned_chapters": unaligned_chapters,
         "audio_s": round(probe.total_duration_ms / 1000.0, 2),
         "audio_coverage_pct": audio_coverage_pct,
+        "book_coverage_pct": book_coverage_pct,
         "asr_wall_s": round(asr_wall, 2),
         "match_wall_s": round(match_wall, 2),
         "wall_s": round(total_wall, 2),

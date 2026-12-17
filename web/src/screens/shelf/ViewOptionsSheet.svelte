@@ -143,7 +143,9 @@
     {/if}
     <ToggleRow
       label="Group series into stacks"
-      hint="Collapse multi-book series and collections on the shelf"
+      hint={formatFilter === 'ready'
+        ? 'Books are shown individually while viewing Ready to sync'
+        : 'Collapse multi-book series and collections on the shelf'}
       bind:checked={collapseSeries}
     />
   </section>

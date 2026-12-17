@@ -22,7 +22,9 @@ import {
   findResumeBook,
   findSearchEntityMatches,
   findUpNextSeries,
+  formatShelfCountLabel,
   pickSampleCovers,
+  shouldCollapseShelf,
   splitCollectionsBySharing,
   type ShelfFilters,
 } from '../src/lib/shelf.ts';
@@ -410,6 +412,32 @@ test('buildShelfItems collapses collections and series >=2 and sorts collapsed s
 
   // pickSampleCovers prefers preferred slugs present in memberBooks and fills up to 3
   assert.deepEqual(pickSampleCovers(['missing', 's2'], [serBook1, serBook2]), ['s2', 's1']);
+});
+
+test('shouldCollapseShelf ungroups Ready to sync and formatShelfCountLabel reports collapsed filtered items', () => {
+  assert.equal(shouldCollapseShelf(true, { query: '', activeSeries: '', formatFilter: 'all' }), true);
+  assert.equal(shouldCollapseShelf(true, { query: '', activeSeries: '', formatFilter: 'synced' }), true);
+  assert.equal(shouldCollapseShelf(true, { query: '', activeSeries: '', formatFilter: 'ready' }), false);
+  assert.equal(shouldCollapseShelf(true, { query: 'dune', activeSeries: '', formatFilter: 'all' }), false);
+  assert.equal(shouldCollapseShelf(true, { query: '', activeSeries: 'Discworld', formatFilter: 'all' }), false);
+  assert.equal(shouldCollapseShelf(false, { query: '', activeSeries: '', formatFilter: 'all' }), false);
+
+  assert.equal(
+    formatShelfCountLabel({ totalBooks: 1586, filteredBooks: 1586, shelfItems: 1120, isFiltered: false, collapsed: true }),
+    '1586 books · 1120 items'
+  );
+  assert.equal(
+    formatShelfCountLabel({ totalBooks: 1586, filteredBooks: 18, shelfItems: 18, isFiltered: true, collapsed: false }),
+    '18 of 1586 books'
+  );
+  assert.equal(
+    formatShelfCountLabel({ totalBooks: 1586, filteredBooks: 120, shelfItems: 85, isFiltered: true, collapsed: true }),
+    '120 of 1586 books · 85 items'
+  );
+  assert.equal(
+    formatShelfCountLabel({ totalBooks: 1, filteredBooks: 1, shelfItems: 1, isFiltered: false, collapsed: false }),
+    '1 book'
+  );
 });
 
 test('findResumeBook, findUpNextSeries, and findSearchEntityMatches respect limits and conditions', () => {
