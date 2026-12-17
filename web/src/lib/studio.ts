@@ -431,6 +431,44 @@ export function computeStudioTabCounts(
   };
 }
 
+/** A shared dictionary the book uses, in the order its config lists them. */
+export interface SharedFixSource {
+  name: string;
+  doc: LexiconDoc;
+}
+
+/** Lowercased words with a fix for this book: its own lexicon plus the shared dictionaries it uses. */
+export function fixedWordSet(
+  book: LexiconDoc | null,
+  shared: readonly SharedFixSource[]
+): Set<string> {
+  const words = new Set<string>();
+  for (const doc of [book, ...shared.map((s) => s.doc)]) {
+    for (const e of doc?.entries || []) words.add(e.word.toLowerCase());
+  }
+  return words;
+}
+
+/**
+ * The fix that applies to `word` and where it is saved (`'book'` or a shared
+ * dictionary name). Lexicons load in config order with the book's own last, so
+ * the book wins, then later shared dictionaries over earlier ones.
+ */
+export function findAppliedFix(
+  word: string,
+  book: LexiconDoc | null,
+  shared: readonly SharedFixSource[]
+): { entry: LexiconEntry; target: string } | null {
+  const w = word.toLowerCase();
+  const own = book?.entries?.find((e) => e.word.toLowerCase() === w);
+  if (own) return { entry: own, target: 'book' };
+  for (let i = shared.length - 1; i >= 0; i--) {
+    const hit = shared[i].doc.entries?.find((e) => e.word.toLowerCase() === w);
+    if (hit) return { entry: hit, target: shared[i].name };
+  }
+  return null;
+}
+
 export function sliceStudioWindow<T>(
   items: readonly T[],
   expanded: boolean,

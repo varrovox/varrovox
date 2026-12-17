@@ -33,6 +33,8 @@ import {
   filterScriptSentences,
   filterUnknownWords,
   findActiveStudioJob,
+  findAppliedFix,
+  fixedWordSet,
   hasScanReport,
   recordLexiconChangeForRegen,
   recordScriptChangeForRegen,
@@ -675,5 +677,34 @@ describe('studio post-fix regeneration tracking and prompts', () => {
       }),
       null
     );
+  });
+});
+
+describe('fixes from shared dictionaries the book uses', () => {
+  const book: LexiconDoc = { name: 'book', lang: 'b', entries: [{ word: 'Lindon', respell: 'LIN-dun' }] };
+  const english: LexiconDoc = {
+    name: 'english',
+    lang: 'b',
+    entries: [{ word: 'lindon', respell: 'LYN-don' }, { word: 'Kaladin', respell: 'KAL-a-din' }],
+  };
+  const extra: LexiconDoc = { name: 'extra', lang: 'b', entries: [{ word: 'kaladin', say: 'Kal' }] };
+
+  it('counts shared words as fixed', () => {
+    const words = fixedWordSet(book, [{ name: 'english', doc: english }]);
+    assert.deepEqual([...words].sort(), ['kaladin', 'lindon']);
+    assert.equal(fixedWordSet(null, []).size, 0);
+  });
+
+  it('finds the fix that applies: book first, then the last shared dictionary', () => {
+    const shared = [
+      { name: 'english', doc: english },
+      { name: 'extra', doc: extra },
+    ];
+    assert.equal(findAppliedFix('LINDON', book, shared)?.target, 'book');
+    const kal = findAppliedFix('Kaladin', book, shared);
+    assert.equal(kal?.target, 'extra');
+    assert.equal(kal?.entry.say, 'Kal');
+    assert.equal(findAppliedFix('Kaladin', null, [{ name: 'english', doc: english }])?.target, 'english');
+    assert.equal(findAppliedFix('Shallan', book, shared), null);
   });
 });

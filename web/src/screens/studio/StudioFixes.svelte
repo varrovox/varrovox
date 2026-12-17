@@ -18,6 +18,8 @@
 
   interface Props {
     lexicon: LexiconDoc | null;
+    /** Fixes from shared dictionaries this book uses; they apply but are edited elsewhere. */
+    sharedCounts?: ReadonlyArray<{ name: string; count: number }>;
     lang?: string;
     preview: AudioPreviewController;
     onAddFix: () => void;
@@ -28,6 +30,7 @@
 
   let {
     lexicon,
+    sharedCounts = [],
     lang = 'b',
     preview,
     onAddFix,
@@ -57,6 +60,11 @@
   });
 
   let allEntries = $derived(lexicon?.entries || []);
+  let sharedNote = $derived(
+    sharedCounts
+      .map(({ name, count }) => `${count} ${count === 1 ? 'fix' : 'fixes'} from “${name}”`)
+      .join(', ')
+  );
   let filtered = $derived(filterLexiconEntries(lexicon, query));
   let windowed = $derived(sliceStudioWindow(filtered, expanded, STUDIO_PAGE_SIZE));
 
@@ -86,7 +94,9 @@
 <div class="sf-head">
   <span class="sf-count">
     {allEntries.length === 0
-      ? 'No fixes yet'
+      ? sharedNote
+        ? 'No fixes for this book alone'
+        : 'No fixes yet'
       : allEntries.length === 1
         ? '1 fix for this book'
         : `${allEntries.length} fixes for this book`}
@@ -95,6 +105,10 @@
     <Button variant="secondary" onclick={onAddFix}>Add a fix</Button>
   </div>
 </div>
+
+{#if sharedNote}
+  <p class="sf-copy sf-pad">Also using {sharedNote}.</p>
+{/if}
 
 {#if allEntries.length === 0}
   <p class="sf-copy sf-pad">

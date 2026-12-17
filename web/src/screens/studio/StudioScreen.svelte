@@ -45,6 +45,8 @@
     filterRefsOrSymbols,
     filterUnknownWords,
     findActiveStudioJob,
+    findAppliedFix,
+    fixedWordSet,
     formatBulkProposalResult,
     hasScanReport,
     recordLexiconChangeForRegen,
@@ -55,6 +57,7 @@
     upsertLexiconEntry,
     type ChapterScope,
     type PronunciationFixDraft,
+    type SharedFixSource,
     type StudioPendingRegen,
     type StudioTab,
     type SymbolsSubTab,
@@ -109,6 +112,9 @@
   let detail = $state<BookDetail | null>(null);
   let scan = $state<ScanReport | null>(null);
   let lexicon = $state<LexiconDoc | null>(null);
+  // Shared dictionaries this book uses (config order); their fixes apply too.
+  let sharedFixes = $state<SharedFixSource[]>([]);
+  let sharedFixesSeq = 0;
   let proposals = $state<ProposalRow[]>([]);
   let recommendedLexicons = $state<SharedLexiconRecommendation[]>([]);
   let enablingLexicon = $state('');
@@ -242,10 +248,16 @@
 
   let counts = $derived(computeStudioTabCounts(scopedScan, proposals, lexicon));
   let scanned = $derived(hasScanReport(scan));
-  let lexiconCount = $derived(counts.fixes);
-  let lexiconWords = $derived(
-    new Set((lexicon?.entries || []).map((e) => e.word.toLowerCase()))
+  let sharedFixCounts = $derived(
+    sharedFixes
+      .map((s) => ({ name: s.name, count: s.doc.entries?.length || 0 }))
+      .filter((s) => s.count > 0)
   );
+  // Hear fixes plays every fix that applies to the book, shared ones included.
+  let appliedFixCount = $derived(
+    counts.fixes + sharedFixCounts.reduce((n, s) => n + s.count, 0)
+  );
+  let lexiconWords = $derived(fixedWordSet(lexicon, sharedFixes));
 
   let tabItems = $derived<TabItem[]>([
     {
@@ -338,6 +350,7 @@
       detail = d;
       scan = s;
       lexicon = lx;
+      void loadSharedFixes(reqSlug, d.config.lexicons || []);
       proposals = pr.proposals || [];
       recommendedLexicons = recs.recommendations || [];
       loadError = '';
@@ -433,6 +446,8 @@
       detail = null;
       scan = null;
       lexicon = null;
+      sharedFixesSeq++;
+      sharedFixes = [];
       proposals = [];
       recommendedLexicons = [];
       enablingLexicon = '';
@@ -647,7 +662,7 @@
   }
 
   function handleHearFixes() {
-    if (proofLoading || lexiconCount === 0) return;
+    if (proofLoading || appliedFixCount === 0) return;
     if (proofPlaying) {
       preview.stop();
       return;
@@ -667,6 +682,27 @@
     );
   }
 
+  async function loadSharedFixes(reqSlug: string, names: readonly string[]) {
+    const seq = ++sharedFixesSeq;
+    const loaded = await Promise.all(
+      names.map((name) =>
+        api.getSharedLexicon(name).then(
+          (doc): SharedFixSource => ({ name, doc }),
+          () => null
+        )
+      )
+    );
+    if (destroyed || seq !== sharedFixesSeq || slug !== reqSlug) return;
+    sharedFixes = loaded.filter((s): s is SharedFixSource => s !== null);
+  }
+
+  function putSharedFixDoc(name: string, doc: LexiconDoc) {
+    sharedFixesSeq++;
+    sharedFixes = sharedFixes.some((s) => s.name === name)
+      ? sharedFixes.map((s) => (s.name === name ? { name, doc } : s))
+      : [...sharedFixes, { name, doc }];
+  }
+
   async function handleEnableSharedLexicon(name: string) {
     if (!detail || enablingLexicon) return;
     const reqSlug = slug;
@@ -678,6 +714,7 @@
       if (destroyed || slug !== reqSlug) return;
       detail = updated;
       recommendedLexicons = recommendedLexicons.filter((r) => r.name !== name);
+      void loadSharedFixes(reqSlug, updated.config.lexicons || []);
       noteLexiconChange();
       onNotify(`Enabled “${name}” dictionary. Scan book to refresh counts.`);
     } catch (e: unknown) {
@@ -744,9 +781,15 @@
   }
 
   function openFixForWord(word: string, example = '') {
-    const existing = lexicon?.entries.find((e) => e.word.toLowerCase() === word.toLowerCase());
-    fixEditingOriginalWord = existing?.word;
-    fixInitialDraft = draftFromLexiconEntry(existing, word, example, bookLang, 'book');
+    const applied = findAppliedFix(word, lexicon, sharedFixes);
+    fixEditingOriginalWord = applied?.target === 'book' ? applied.entry.word : undefined;
+    fixInitialDraft = draftFromLexiconEntry(
+      applied?.entry,
+      word,
+      example,
+      bookLang,
+      applied?.target ?? 'book'
+    );
     fixSaveError = '';
     fixDialogOpen = true;
   }
@@ -808,7 +851,29 @@
         await api.putSharedLexicon(draft.target, nextDoc);
         if (destroyed || slug !== reqSlug) return;
         noteLexiconChange();
-        onNotify(`Saved fix for “${entry.word}” to “${draft.target}”.`);
+        const inUse = detail?.config.lexicons || [];
+        if (inUse.includes(draft.target)) {
+          putSharedFixDoc(draft.target, nextDoc);
+          onNotify(`Saved fix for “${entry.word}” to “${draft.target}”.`);
+        } else {
+          // A fix saved from this book should apply to it, so turn the dictionary on.
+          let updated;
+          try {
+            updated = await api.patchConfig(reqSlug, { lexicons: [...inUse, draft.target] });
+          } catch (e: unknown) {
+            const why = e instanceof Error && e.message ? ` ${e.message}` : '';
+            throw new Error(
+              `Saved to “${draft.target}”, but couldn’t turn it on for this book.${why}`
+            );
+          }
+          if (destroyed || slug !== reqSlug) return;
+          detail = updated;
+          recommendedLexicons = recommendedLexicons.filter((r) => r.name !== draft.target);
+          putSharedFixDoc(draft.target, nextDoc);
+          onNotify(
+            `Saved fix for “${entry.word}” to “${draft.target}” and turned it on for this book.`
+          );
+        }
       }
       fixDialogOpen = false;
     } catch (e: unknown) {
@@ -1074,13 +1139,13 @@
           <Button
             variant="secondary"
             busy={proofLoading}
-            disabled={lexiconCount === 0}
-            ariaLabel={lexiconCount === 0 ? 'Hear fixes — no fixes yet' : undefined}
+            disabled={appliedFixCount === 0}
+            ariaLabel={appliedFixCount === 0 ? 'Hear fixes — no fixes yet' : undefined}
             onclick={handleHearFixes}
           >
             {proofLoading ? 'Preparing…' : proofPlaying ? 'Stop' : 'Hear fixes'}
           </Button>
-          {#if lexiconCount === 0}
+          {#if appliedFixCount === 0}
             <span class="st-action-note" aria-hidden="true">No fixes yet.</span>
           {/if}
         </span>
@@ -1323,6 +1388,7 @@
       {:else if tab === 'fixes'}
         <StudioFixes
           {lexicon}
+          sharedCounts={sharedFixCounts}
           lang={bookLang}
           {preview}
           onAddFix={openNewFix}
