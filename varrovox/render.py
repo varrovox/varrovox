@@ -148,6 +148,11 @@ def render(
     tts: Kokoro | None = None,
     emit: Callable[[dict], None] | None = None,
 ) -> dict:
+    if not book.chapters:
+        raise ValueError(
+            f"Book {book.dir.name!r} has no extractable text chapters to render "
+            f"(it may be an image-only, scanned, or graphic-novel EPUB)."
+        )
     if tts is None:
         tts, lex = voice_for(book)
     else:

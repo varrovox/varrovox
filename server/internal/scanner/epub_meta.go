@@ -21,6 +21,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/model"
@@ -42,7 +44,16 @@ type EPUBMeta struct {
 	CoverBytes  []byte // raw embedded cover image bytes (e.g. MOBI/AZW3/FB2)
 }
 
-var slugNonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
+var (
+	slugNonAlnum       = regexp.MustCompile(`[^a-z0-9]+`)
+	reGraphicOrComic   = regexp.MustCompile(`(?i)\b(?:graphic\s+novels?|comic(?:\s+books?|\s+adaptation)?s?|manga)\b`)
+	reHTMLHiddenBlocks = regexp.MustCompile(`(?is)<(?:head|style|script|title)\b[^>]*>.*?</(?:head|style|script|title)>|<!--.*?-->`)
+)
+
+// IsGraphicOrComicText reports whether a title, creator, or genre string identifies a graphic novel, comic, or manga edition.
+func IsGraphicOrComicText(s string) bool {
+	return reGraphicOrComic.MatchString(s)
+}
 
 func slugify(s string) string {
 	s = strings.ToLower(s)
@@ -117,12 +128,26 @@ func readZipEntryBounded(zr *zip.ReadCloser, target string, maxBytes int64) ([]b
 	return nil, os.ErrNotExist
 }
 
+type opfDetails struct {
+	meta           *EPUBMeta
+	spineHrefs     []string
+	manifestImages int
+}
+
 func parseOPFBytes(opfBytes []byte, opfBase string) (*EPUBMeta, error) {
+	det, err := parseOPFDetails(opfBytes, opfBase)
+	if det == nil {
+		return nil, err
+	}
+	return det.meta, err
+}
+
+func parseOPFDetails(opfBytes []byte, opfBase string) (*opfDetails, error) {
 	dec := fsutil.NewLenientXMLDecoder(opfBytes)
 	meta := &EPUBMeta{}
 	var coverID string
 	var subjects []string
-	var inMetadata, inManifest bool
+	var inMetadata, inManifest, inSpine bool
 	var currentTag string
 	var currentMetaProp string
 	var textBuf strings.Builder
@@ -134,6 +159,7 @@ func parseOPFBytes(opfBytes []byte, opfBase string) (*EPUBMeta, error) {
 		props     string
 	}
 	var manifest []manifestItem
+	var spineIDRefs []string
 
 	flushText := func(local string, val string) {
 		val = strings.TrimSpace(val)
@@ -192,7 +218,7 @@ func parseOPFBytes(opfBytes []byte, opfBase string) (*EPUBMeta, error) {
 			break
 		}
 		if err != nil {
-			return meta, err
+			return &opfDetails{meta: meta}, err
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -202,6 +228,17 @@ func parseOPFBytes(opfBytes []byte, opfBase string) (*EPUBMeta, error) {
 				inMetadata = true
 			case "manifest":
 				inManifest = true
+			case "spine":
+				inSpine = true
+			case "itemref":
+				if inSpine {
+					for _, a := range t.Attr {
+						if a.Name.Local == "idref" && strings.TrimSpace(a.Value) != "" {
+							spineIDRefs = append(spineIDRefs, strings.TrimSpace(a.Value))
+							break
+						}
+					}
+				}
 			case "item":
 				if inManifest {
 					var it manifestItem
@@ -274,6 +311,8 @@ func parseOPFBytes(opfBytes []byte, opfBase string) (*EPUBMeta, error) {
 				inMetadata = false
 			} else if loc == "manifest" {
 				inManifest = false
+			} else if loc == "spine" {
+				inSpine = false
 			}
 			if currentTag != "" && loc == currentTag {
 				flushText(currentTag, textBuf.String())
@@ -330,7 +369,32 @@ func parseOPFBytes(opfBytes []byte, opfBase string) (*EPUBMeta, error) {
 		}
 	}
 
-	return meta, nil
+	manifestByID := make(map[string]manifestItem, len(manifest))
+	manifestImages := 0
+	for _, it := range manifest {
+		if it.id != "" {
+			manifestByID[it.id] = it
+		}
+		if strings.HasPrefix(strings.ToLower(it.mediaType), "image/") {
+			manifestImages++
+		}
+	}
+	spineHrefs := make([]string, 0, len(spineIDRefs))
+	for _, idref := range spineIDRefs {
+		it, ok := manifestByID[idref]
+		if !ok || hasWord(it.props, "nav") {
+			continue
+		}
+		if h := resolveHref(it.href); h != "" {
+			spineHrefs = append(spineHrefs, h)
+		}
+	}
+
+	return &opfDetails{
+		meta:           meta,
+		spineHrefs:     spineHrefs,
+		manifestImages: manifestImages,
+	}, nil
 }
 
 // ParseEPUBMetadata reads only container.xml and the OPF from an EPUB zip (no full extraction).
@@ -385,6 +449,7 @@ func EnrichFromCalibreOPF(rootPath, bookDir string, meta *EPUBMeta) {
 	if err != nil || cal == nil {
 		return
 	}
+	epubGraphic := IsGraphicOrComicText(meta.Title) || IsGraphicOrComicText(meta.Author) || IsGraphicOrComicText(meta.Genre)
 	if cal.Title != "" {
 		meta.Title = cal.Title
 	}
@@ -410,6 +475,200 @@ func EnrichFromCalibreOPF(rootPath, bookDir string, meta *EPUBMeta) {
 	if cal.Genre != "" && meta.Genre == "" {
 		meta.Genre = cal.Genre
 	}
+	// If the EPUB's own OPF identified a graphic novel/comic (e.g. dc:creator="Graphic Novel")
+	// and Calibre's metadata.opf overwrote author/title with the novel's author/title, keep the
+	// graphic-novel signal in Genre so the UI and audiobook matcher do not mistake it for the prose novel.
+	if epubGraphic && !IsGraphicOrComicText(meta.Title) && !IsGraphicOrComicText(meta.Author) && !IsGraphicOrComicText(meta.Genre) {
+		meta.Genre = "Graphic Novel"
+	}
+}
+
+// countHTMLBodyWords estimates the number of readable body words in an XHTML/HTML document,
+// skipping head/style/script/title blocks, tags, and HTML entities like &nbsp;.
+func countHTMLBodyWords(raw []byte) int {
+	s := string(raw)
+	if idx := strings.Index(strings.ToLower(s), "<body"); idx >= 0 {
+		s = s[idx:]
+	}
+	s = reHTMLHiddenBlocks.ReplaceAllString(s, " ")
+
+	words := 0
+	inTag := false
+	inWord := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if inTag {
+			if b == '>' {
+				inTag = false
+			}
+			i++
+			continue
+		}
+		if b == '<' {
+			inTag = true
+			inWord = false
+			i++
+			continue
+		}
+		if b == '&' {
+			// Skip HTML entities (e.g. &nbsp;, &#160;) so they don't count as words.
+			end := i + 1
+			limit := i + 14
+			if limit > len(s) {
+				limit = len(s)
+			}
+			foundSemi := false
+			for end < limit {
+				c := s[end]
+				if c == ';' {
+					foundSemi = true
+					end++
+					break
+				}
+				if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '#') {
+					break
+				}
+				end++
+			}
+			if foundSemi {
+				inWord = false
+				i = end
+				continue
+			}
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
+			words++
+			inWord = false
+		} else if unicode.IsLetter(r) {
+			if !inWord {
+				words++
+				inWord = true
+			}
+		} else {
+			inWord = false
+		}
+	}
+	return words
+}
+
+// InspectEPUBMatchability performs a fast bounded inspection of an EPUB archive to detect
+// graphic-novel/comic editions or image-only EPUBs that cannot be aligned against a prose audiobook.
+func InspectEPUBMatchability(epubPath string) (unsuitable bool, reason string) {
+	if epubPath == "" {
+		return false, ""
+	}
+	zr, err := zip.OpenReader(epubPath)
+	if err != nil {
+		return false, ""
+	}
+	defer zr.Close()
+
+	containerBytes, err := readZipEntryBounded(zr, "META-INF/container.xml", 1<<20)
+	if err != nil {
+		return false, ""
+	}
+	opfPath := fsutil.ParseContainerOPFPath(containerBytes)
+	if opfPath == "" || !isSafeZipHref(opfPath) {
+		return false, ""
+	}
+	opfBytes, err := readZipEntryBounded(zr, opfPath, 4<<20)
+	if err != nil {
+		return false, ""
+	}
+	opfBase := path.Dir(opfPath)
+	if opfBase == "." {
+		opfBase = ""
+	}
+	det, err := parseOPFDetails(opfBytes, opfBase)
+	if err != nil || det == nil || det.meta == nil {
+		return false, ""
+	}
+	if IsGraphicOrComicText(det.meta.Title) || IsGraphicOrComicText(det.meta.Author) || IsGraphicOrComicText(det.meta.Genre) {
+		return true, "Graphic Novel/Comic"
+	}
+
+	zipByName := make(map[string]*zip.File, len(zr.File))
+	zipImages := 0
+	var fallbackHTML []string
+	for _, f := range zr.File {
+		clean := path.Clean(strings.TrimPrefix(f.Name, "/"))
+		zipByName[clean] = f
+		ext := strings.ToLower(path.Ext(clean))
+		switch ext {
+		case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+			zipImages++
+		case ".xhtml", ".html", ".htm":
+			base := strings.ToLower(path.Base(clean))
+			if base != "nav.xhtml" && base != "toc.xhtml" && base != "toc.html" {
+				fallbackHTML = append(fallbackHTML, clean)
+			}
+		}
+	}
+	imgCount := det.manifestImages
+	if zipImages > imgCount {
+		imgCount = zipImages
+	}
+	// Require at least 3 images before flagging as image-only so tiny text fixtures/pamphlets are never misclassified.
+	if imgCount < 3 {
+		return false, ""
+	}
+
+	candidates := det.spineHrefs
+	if len(candidates) == 0 {
+		candidates = fallbackHTML
+	}
+	if len(candidates) == 0 {
+		return true, "Image-only EPUB"
+	}
+
+	// Sample up to 20 spine documents (first 10 + 10 evenly spaced across the rest) so illustrated
+	// novels with image-heavy frontmatter still reach prose chapters while 200-page manga stay O(1).
+	var sampled []string
+	const maxDocs = 20
+	if len(candidates) <= maxDocs {
+		sampled = candidates
+	} else {
+		sampled = make([]string, 0, maxDocs)
+		sampled = append(sampled, candidates[:10]...)
+		rest := candidates[10:]
+		for i := 0; i < 10; i++ {
+			idx := i * len(rest) / 10
+			sampled = append(sampled, rest[idx])
+		}
+	}
+
+	const maxBytesPerDoc = 64 << 10
+	const maxTotalBytes = 512 << 10
+	const minProseWords = 40
+	totalRead := 0
+	totalWords := 0
+	for _, href := range sampled {
+		if totalRead >= maxTotalBytes {
+			break
+		}
+		zf := zipByName[path.Clean(strings.TrimPrefix(href, "/"))]
+		if zf == nil {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			continue
+		}
+		limit := maxBytesPerDoc
+		if rem := maxTotalBytes - totalRead; rem < limit {
+			limit = rem
+		}
+		raw, _ := io.ReadAll(io.LimitReader(rc, int64(limit)))
+		_ = rc.Close()
+		totalRead += len(raw)
+		totalWords += countHTMLBodyWords(raw)
+		if totalWords >= minProseWords {
+			return false, ""
+		}
+	}
+	return true, "Image-only EPUB"
 }
 
 func coverCacheShortKey(baseFP, sidecarPath string) string {

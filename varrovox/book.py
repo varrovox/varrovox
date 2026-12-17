@@ -357,7 +357,8 @@ class Book:
 
     @property
     def chapters(self) -> list[dict]:
-        return self.meta["chapters"]
+        raw = self.meta.get("chapters")
+        return raw if isinstance(raw, list) else []
 
     @property
     def out(self) -> Path:

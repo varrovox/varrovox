@@ -744,6 +744,78 @@ class TestAlignmentPipeline(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "gpu failure"):
                 tr_err.transcribe_track(track, 0, core_sec=0.2, margin_sec=0.05)
 
+    def test_image_only_epub_fails_fast_before_asr_and_render(self):
+        from varrovox import render as render_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            epub_path = tmp_p / "graphic-novel.epub"
+            with zipfile.ZipFile(epub_path, "w") as z:
+                z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                z.writestr(
+                    "META-INF/container.xml",
+                    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+                )
+                z.writestr(
+                    "content.opf",
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    '<dc:title>02 - The Light Fantastic</dc:title>'
+                    '<dc:creator>Graphic Novel</dc:creator>'
+                    '<dc:language>en</dc:language>'
+                    '</metadata>'
+                    '<manifest>'
+                    '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+                    '<item id="id1" href="index.html" media-type="application/xhtml+xml"/>'
+                    '<item id="img1" href="page1.jpg" media-type="image/jpeg"/>'
+                    '</manifest>'
+                    '<spine toc="ncx"><itemref idref="id1"/></spine>'
+                    '</package>',
+                )
+                z.writestr(
+                    "toc.ncx",
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+                    '<navMap><navPoint id="np1" playOrder="1"><navLabel><text>Start</text></navLabel>'
+                    '<content src="index.html"/></navPoint></navMap></ncx>',
+                )
+                z.writestr(
+                    "index.html",
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>index</title></head>'
+                    '<body><p><img src="page1.jpg"/></p></body></html>',
+                )
+                z.writestr("page1.jpg", b"\xff\xd8\xff\xd9")
+
+            books_dir = tmp_p / "books"
+            bdir = epub_mod.extract(epub_path, slug="graphic-novel", books_dir=books_dir)
+            b = book_mod.Book.load(bdir)
+            # book.toml has no [[chapters]] entries; Book.chapters must return [] instead of KeyError
+            self.assertEqual(b.chapters, [])
+
+            class _MustNotRunTranscriber:
+                def __init__(self):
+                    self.called = False
+
+                def transcribe_track(self, *_a, **_kw):
+                    self.called = True
+                    raise AssertionError("transcriber should not run for image-only EPUB")
+
+                def unload(self):
+                    pass
+
+            tr = _MustNotRunTranscriber()
+            # Pass a non-existent audio path too: text validation must fail before probing or ASR
+            with self.assertRaisesRegex(ValueError, r"no extractable text chapters to align.*image-only"):
+                align.align_book(b, [tmp_p / "missing.mp3"], transcriber=tr)
+            self.assertFalse(tr.called)
+
+            # render() must also fail immediately before attempting to load Kokoro TTS
+            with self.assertRaisesRegex(ValueError, r"no extractable text chapters to render.*image-only"):
+                render_mod.render(b)
+
 
 if __name__ == "__main__":
     unittest.main()

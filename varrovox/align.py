@@ -488,6 +488,13 @@ def align_book(
     if not book.has_epub:
         raise ValueError(f"Book {book.dir.name!r} has no extracted EPUB; pass --epub to extract first.")
 
+    segments, book_words = _load_book_segments(book)
+    if not segments or not book_words:
+        raise ValueError(
+            f"Book {book.dir.name!r} has no extractable text chapters to align "
+            f"(it may be an image-only, scanned, or graphic-novel EPUB)."
+        )
+
     send_ev = emit or (emit_event if json_progress else None)
     t_start = time.time()
 
@@ -582,10 +589,6 @@ def align_book(
             clear_device_cache()
 
     asr_wall = time.time() - t_asr0
-
-    segments, book_words = _load_book_segments(book)
-    if not segments:
-        raise ValueError(f"No segmented sentences found in {book.dir / 'script'}")
 
     t_match0 = time.time()
     word_times = align_words(book_words, all_audio_words)

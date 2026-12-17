@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/varrovox/varrovox/server/internal/db"
+	"github.com/varrovox/varrovox/server/internal/fsutil"
 	"github.com/varrovox/varrovox/server/internal/textnorm"
 )
 
@@ -51,6 +52,13 @@ func IsAbridgedTitle(title string) bool {
 
 func IsDramatizedTitle(title string) bool {
 	return reDramatized.MatchString(title)
+}
+
+func IsGraphicOrComicBook(b db.BookRow) bool {
+	return IsGraphicOrComicText(b.Title) ||
+		IsGraphicOrComicText(b.Subtitle) ||
+		IsGraphicOrComicText(b.Author) ||
+		IsGraphicOrComicText(b.Genre)
 }
 
 // NormalizeTitleForMatch strips Calibre IDs, format tags, edition tags, and punctuation.
@@ -273,6 +281,7 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 
 	abridged := IsAbridgedTitle(audio.Title) || (IsAbridgedTitle(epub.Title) != IsAbridgedTitle(audio.Title))
 	dramatized := IsDramatizedTitle(audio.Title) != IsDramatizedTitle(epub.Title)
+	graphic := IsGraphicOrComicBook(epub) != IsGraphicOrComicBook(audio)
 	applyEditionGuards := func(score float64, reason string, allowAuto bool) (float64, string, bool) {
 		if abridged {
 			if score > 0.85 {
@@ -286,6 +295,13 @@ func ScoreBookPair(epub, audio db.BookRow) (float64, string, bool) {
 				score = 0.85
 			}
 			reason += " (Dramatized)"
+			allowAuto = false
+		}
+		if graphic {
+			if score > 0.80 {
+				score = 0.80
+			}
+			reason += " (Graphic Novel/Comic)"
 			allowAuto = false
 		}
 		return score, reason, allowAuto
@@ -453,6 +469,7 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 
 	var epubs []db.BookRow
 	var audios []db.BookRow
+	epubPathBySlug := map[string]string{}
 	for _, b := range books {
 		if b.Hidden || b.Missing {
 			continue
@@ -466,13 +483,20 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 			if b.RenderedChapters > 0 || b.HasAlignment {
 				continue
 			}
-			// Also check book_sources in case tracks were empty.
+			// Skip already-extracted EPUBs that yielded 0 text chapters (e.g. image-only graphic novels/comics).
+			if b.EpubExtracted && b.ChapterCount == 0 {
+				continue
+			}
+			// Also check book_sources in case tracks were empty, and capture EPUB source path for matchability checks.
 			if srcs, err := s.DB.ListBookSourcesForBook(b.Slug); err == nil {
 				hasAudSrc := false
 				for _, src := range srcs {
 					if src.MediaKind == "audiobook" {
 						hasAudSrc = true
 						break
+					}
+					if src.MediaKind == "epub" && src.SourcePath != "" && epubPathBySlug[b.Slug] == "" {
+						epubPathBySlug[b.Slug] = src.SourcePath
 					}
 				}
 				if hasAudSrc {
@@ -497,6 +521,25 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 		autoMerge bool
 	}
 
+	type epubCheckResult struct {
+		unsuitable bool
+		reason     string
+	}
+	epubSuitability := map[string]epubCheckResult{}
+	checkEPUB := func(slug string) (bool, string) {
+		if res, ok := epubSuitability[slug]; ok {
+			return res.unsuitable, res.reason
+		}
+		p := epubPathBySlug[slug]
+		if p == "" || !fsutil.IsEPUBExt(p) {
+			epubSuitability[slug] = epubCheckResult{}
+			return false, ""
+		}
+		bad, rsn := InspectEPUBMatchability(p)
+		epubSuitability[slug] = epubCheckResult{unsuitable: bad, reason: rsn}
+		return bad, rsn
+	}
+
 	var cands []candidate
 	for _, ep := range epubs {
 		for _, au := range audios {
@@ -506,6 +549,15 @@ func (s *Service) MatchCrossLibrary() (*MatchSummary, error) {
 			score, reason, autoOK := ScoreBookPair(ep, au)
 			if score < 0.72 {
 				continue
+			}
+			if bad, epReason := checkEPUB(ep.Slug); bad {
+				autoOK = false
+				if score > 0.78 {
+					score = 0.78
+				}
+				if !strings.Contains(reason, epReason) {
+					reason += " (" + epReason + ")"
+				}
 			}
 			cands = append(cands, candidate{
 				epub:      ep,
