@@ -192,7 +192,8 @@
         <div class="ua-copy-block">
           <h3 class="ua-title">Set a password directly</h3>
           <p class="ua-hint">
-            Handy for setting up a child’s tablet. Existing sessions for this person will be signed out.
+            Handy for setting up a child’s tablet. This signs the person out everywhere and disconnects their
+            API tokens and e-reader sync links.
           </p>
         </div>
 
@@ -229,7 +230,8 @@
       <div class="ua-copy-block">
         <h3 class="ua-title">Active sessions</h3>
         <p class="ua-hint">
-          Immediately sign {displayName} out of browsers and installed apps, and revoke any unused invite links.
+          Immediately sign {displayName} out of browsers and installed apps, and revoke their API tokens,
+          e-reader sync links, and any unused invite links.
         </p>
       </div>
       <div class="ua-actions">

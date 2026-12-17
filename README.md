@@ -139,7 +139,7 @@ By default (`VARROVOX_AUTH_MODE=auto`), `varrovox-server` starts with **built-in
 - **First-run setup:** Open Varrovox in your browser and create the first admin account (username or email + password). If you are upgrading from an older single-user database, setup offers to move your existing reading progress, notes, and collections onto the new admin account.
 - **Adding family members (no SMTP required):** In **Admin → People**, add household members with either a **one-time invite link** (so they choose their own password) or a password set directly (handy for kids’ tablets), choose their role (`admin` vs. `reader`), and optionally restrict them to shelves like `kids` or `family`.
 - **Headless / automated seeding:** Optionally pass `VARROVOX_INITIAL_ADMIN_USER` and `VARROVOX_INITIAL_ADMIN_PASSWORD` (or `VARROVOX_INITIAL_ADMIN_PASSWORD_FILE`) on first boot to create the initial admin non-interactively (skipped once accounts exist).
-- **Operator password recovery:** Reset any user’s password (and sign out their sessions) directly from the server or container:
+- **Operator password recovery:** Reset any user’s password (signing out their sessions and revoking their API tokens and e-reader sync links) directly from the server or container:
 
 ```bash
 docker compose exec varrovox varrovox-server --reset-password <username-or-email>

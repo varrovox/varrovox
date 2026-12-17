@@ -182,9 +182,13 @@ func (d *DB) UpsertUserAtomic(u UserRow, passwordHash string, createOnly, protec
 		return nil, err
 	}
 
-	var evictedSessIDs []string
+	var evictedSessIDs, revokedTokenIDs []string
 	if passwordHash != "" {
 		if _, err := tx.Exec(`UPDATE users SET password_hash = ?, password_updated_at = ? WHERE id = ?`, passwordHash, now, u.ID); err != nil {
+			return nil, err
+		}
+		revokedTokenIDs, err = revokeUserTokensTx(tx, u.ID, now)
+		if err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(`DELETE FROM auth_invites WHERE user_id = ?`, u.ID); err != nil {
@@ -202,6 +206,7 @@ func (d *DB) UpsertUserAtomic(u UserRow, passwordHash string, createOnly, protec
 		return nil, err
 	}
 	d.forgetSessionTouches(evictedSessIDs)
+	d.forgetTokenUses(revokedTokenIDs)
 	return d.GetUser(u.ID)
 }
 
@@ -239,6 +244,7 @@ func (d *DB) CreateUserWithPassword(u UserRow, passwordHash string) (*UserRow, e
 
 // SetUserPassword updates a user's password hash, invalidates pending invites, and optionally revokes
 // existing sessions (all sessions when keepSessionID == "", or all other sessions when keepSessionID != "").
+// Revoking sessions also revokes the user's API tokens and clears their e-reader sync token.
 func (d *DB) SetUserPassword(id, passwordHash string, revokeSessions bool, keepSessionID string) error {
 	id = normUserID(id)
 	if id == model.DefaultUserID {
@@ -266,8 +272,12 @@ func (d *DB) SetUserPassword(id, passwordHash string, revokeSessions bool, keepS
 	if _, err := tx.Exec(`DELETE FROM auth_invites WHERE user_id = ?`, id); err != nil {
 		return err
 	}
-	var evictedSessIDs []string
+	var evictedSessIDs, revokedTokenIDs []string
 	if revokeSessions {
+		revokedTokenIDs, err = revokeUserTokensTx(tx, id, now)
+		if err != nil {
+			return err
+		}
 		keepSessionID = strings.TrimSpace(keepSessionID)
 		if keepSessionID != "" {
 			evictedSessIDs, err = queryStringsTx(tx, `SELECT id FROM sessions WHERE user_id = ? AND id != ?`, id, keepSessionID)
@@ -291,6 +301,7 @@ func (d *DB) SetUserPassword(id, passwordHash string, revokeSessions bool, keepS
 		return err
 	}
 	d.forgetSessionTouches(evictedSessIDs)
+	d.forgetTokenUses(revokedTokenIDs)
 	return nil
 }
 
@@ -299,6 +310,7 @@ func (d *DB) SetUserPassword(id, passwordHash string, revokeSessions bool, keepS
 //  2. when keepSessionID != "", that session still exists and has not expired.
 //
 // This prevents a revoked session or stale password from overwriting a concurrent password reset.
+// It also signs out every other session, revokes the user's API tokens, and clears their sync token.
 func (d *DB) ChangeUserPassword(id, expectedOldHash, newPasswordHash, keepSessionID string) error {
 	id = normUserID(id)
 	if id == model.DefaultUserID {
@@ -353,6 +365,10 @@ func (d *DB) ChangeUserPassword(id, expectedOldHash, newPasswordHash, keepSessio
 	if _, err := tx.Exec(`DELETE FROM auth_invites WHERE user_id = ?`, id); err != nil {
 		return err
 	}
+	revokedTokenIDs, err := revokeUserTokensTx(tx, id, now)
+	if err != nil {
+		return err
+	}
 	var evictedSessIDs []string
 	if keepSessionID != "" {
 		evictedSessIDs, err = queryStringsTx(tx, `SELECT id FROM sessions WHERE user_id = ? AND id != ?`, id, keepSessionID)
@@ -375,6 +391,7 @@ func (d *DB) ChangeUserPassword(id, expectedOldHash, newPasswordHash, keepSessio
 		return err
 	}
 	d.forgetSessionTouches(evictedSessIDs)
+	d.forgetTokenUses(revokedTokenIDs)
 	return nil
 }
 

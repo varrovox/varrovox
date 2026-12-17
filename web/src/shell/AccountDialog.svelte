@@ -115,6 +115,9 @@
   <div class="acct-stack">
     <form class="acct-form" bind:this={formEl} novalidate onsubmit={handleSave}>
       <h3 class="acct-section-title">Change password</h3>
+      <p class="acct-hint">
+        This also signs out your other devices and disconnects your API tokens and e-reader sync links.
+      </p>
 
       <input
         type="text"

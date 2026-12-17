@@ -333,6 +333,8 @@ func (d *DB) DeleteOtherUserSessions(userID, keepSessionID string) error {
 	return nil
 }
 
+// RevokeUserSessionsAndInvites signs a user out (all sessions, or all but keepSessionID), drops
+// pending invites, revokes their API tokens, and clears their e-reader sync token.
 func (d *DB) RevokeUserSessionsAndInvites(userID, keepSessionID string) error {
 	userID = normUserID(userID)
 	keepSessionID = strings.TrimSpace(keepSessionID)
@@ -370,10 +372,15 @@ func (d *DB) RevokeUserSessionsAndInvites(userID, keepSessionID string) error {
 	if _, err := tx.Exec(`DELETE FROM auth_invites WHERE user_id = ?`, userID); err != nil {
 		return err
 	}
+	revokedTokenIDs, err := revokeUserTokensTx(tx, userID, nowUTC())
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	d.forgetSessionTouches(ids)
+	d.forgetTokenUses(revokedTokenIDs)
 	return nil
 }
 
@@ -553,12 +560,17 @@ func (d *DB) ConsumeAuthInviteAndSetPassword(rawToken, passwordHash, displayName
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, inv.UserID); err != nil {
 		return nil, err
 	}
+	revokedTokenIDs, err := revokeUserTokensTx(tx, inv.UserID, nowStr)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 
 	d.forgetSessionTouches(oldSessIDs)
+	d.forgetTokenUses(revokedTokenIDs)
 	d.markSeen(inv.UserID)
 	u.PasswordHash = passwordHash
 	u.PasswordUpdatedAt = nowStr

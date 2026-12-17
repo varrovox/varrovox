@@ -236,6 +236,34 @@ func (d *DB) RevokeAPIToken(userID, tokenID string) (bool, error) {
 	return false, nil
 }
 
+// revokeUserTokensTx revokes every active API token and clears the e-reader sync token
+// (OPDS/Kobo/KOSync) for a user, so a password reset or forced sign-out leaves no bearer
+// credential behind. It returns the revoked API token IDs for forgetTokenUses after commit.
+func revokeUserTokensTx(tx *sql.Tx, userID, now string) ([]string, error) {
+	ids, err := queryStringsTx(tx, `SELECT id FROM api_tokens WHERE user_id = ? AND revoked_at = ''`, userID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at = ''`, now, userID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE users SET sync_token = '' WHERE id = ?`, userID); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func (d *DB) forgetTokenUses(tokenIDs []string) {
+	if len(tokenIDs) == 0 {
+		return
+	}
+	d.tokenLastUsedMu.Lock()
+	for _, id := range tokenIDs {
+		delete(d.tokenLastUsed, id)
+	}
+	d.tokenLastUsedMu.Unlock()
+}
+
 // PruneInactiveAPITokens deletes revoked or expired API token rows for a user so repeated
 // create/revoke cycles cannot grow api_tokens unboundedly.
 func (d *DB) PruneInactiveAPITokens(userID string) (int64, error) {

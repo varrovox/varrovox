@@ -415,7 +415,7 @@ func runAccountCLIWithIO(dbPath, resetUser, createAdmin string, stdin io.Reader,
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Password updated for %s (existing sessions signed out).\n", id)
+		fmt.Fprintf(stdout, "Password updated for %s (existing sessions, API tokens, and e-reader sync links revoked).\n", id)
 		return 0
 	}
 
@@ -457,7 +457,7 @@ func runAccountCLIWithIO(dbPath, resetUser, createAdmin string, stdin io.Reader,
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Admin account %s updated (existing sessions signed out).\n", id)
+		fmt.Fprintf(stdout, "Admin account %s updated (existing sessions, API tokens, and e-reader sync links revoked).\n", id)
 		return 0
 	}
 

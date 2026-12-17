@@ -103,3 +103,99 @@ func TestAPITokensLifecycle(t *testing.T) {
 		t.Fatalf("expected token deleted on DeleteUser, got %+v err=%v", got, err)
 	}
 }
+
+// A password reset, password change, or forced sign-out must leave no bearer credential behind:
+// API tokens and the e-reader sync token have to die with the sessions.
+func TestPasswordResetAndSignOutRevokeTokens(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	const user = "alice@example.com"
+	if _, err := database.EnsureUser(user, "Alice", "admin", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SetUserPassword(user, "hash-0", false, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	mint := func() (apiRaw, syncTok string) {
+		t.Helper()
+		_, apiRaw, err := database.CreateAPIToken(user, "CLI", "write", "")
+		if err != nil {
+			t.Fatalf("CreateAPIToken: %v", err)
+		}
+		syncTok, err = database.EnsureUserSyncToken(user)
+		if err != nil {
+			t.Fatalf("EnsureUserSyncToken: %v", err)
+		}
+		return apiRaw, syncTok
+	}
+	alive := func(apiRaw, syncTok string) (api, sync bool) {
+		t.Helper()
+		tok, err := database.LookupActiveAPIToken(apiRaw)
+		if err != nil {
+			t.Fatalf("LookupActiveAPIToken: %v", err)
+		}
+		u, err := database.GetUserBySyncToken(syncTok)
+		if err != nil {
+			t.Fatalf("GetUserBySyncToken: %v", err)
+		}
+		return tok != nil, u != nil
+	}
+
+	apiRaw, syncTok := mint()
+	if err := database.SetUserPassword(user, "hash-1", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if api, sync := alive(apiRaw, syncTok); !api || !sync {
+		t.Fatalf("SetUserPassword without revoke must keep tokens, got api=%v sync=%v", api, sync)
+	}
+
+	cases := []struct {
+		name   string
+		revoke func() error
+	}{
+		{"SetUserPassword(revoke)", func() error { return database.SetUserPassword(user, "hash-2", true, "") }},
+		{"ChangeUserPassword", func() error { return database.ChangeUserPassword(user, "hash-2", "hash-3", "") }},
+		{"RevokeUserSessionsAndInvites", func() error { return database.RevokeUserSessionsAndInvites(user, "") }},
+		{"ConsumeAuthInviteAndSetPassword", func() error {
+			_, raw, err := database.CreateAuthInvite(user, "reset", user, time.Hour)
+			if err != nil {
+				return err
+			}
+			_, err = database.ConsumeAuthInviteAndSetPassword(raw, "hash-4", "")
+			return err
+		}},
+		{"UpsertUserAtomic(password)", func() error {
+			_, err := database.UpsertUserAtomic(UserRow{ID: user, DisplayName: "Alice", Role: "admin"}, "hash-5", false, false)
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		apiRaw, syncTok := mint()
+		if err := tc.revoke(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if api, sync := alive(apiRaw, syncTok); api || sync {
+			t.Fatalf("%s left credentials alive: api=%v sync=%v", tc.name, api, sync)
+		}
+	}
+
+	// Revocation is scoped to the one user.
+	if _, err := database.EnsureUser("bob@example.com", "Bob", "reader", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	_, bobRaw, err := database.CreateAPIToken("bob@example.com", "CLI", "read", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RevokeUserSessionsAndInvites(user, ""); err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := database.LookupActiveAPIToken(bobRaw); err != nil || tok == nil {
+		t.Fatalf("another user's token must survive, got tok=%v err=%v", tok, err)
+	}
+}
