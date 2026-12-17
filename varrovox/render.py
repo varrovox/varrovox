@@ -221,7 +221,11 @@ def render(
         lex = Lexicon(book.lexicon_paths(), book.meta["lang"])
     send_ev = emit or (emit_event if json_progress else None)
     seg_index = load_segments_index(book)
-    (book.out / "wav").mkdir(parents=True, exist_ok=True)
+    wav_dir = book.out / "wav"
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    # Sweep any stale temp WAVs left behind if a previous render worker was SIGKILLed mid-chapter.
+    for stale_tmp in wav_dir.glob(".varrovox-*.tmp.wav"):
+        stale_tmp.unlink(missing_ok=True)
     (book.out / "audio").mkdir(parents=True, exist_ok=True)
 
     target_indices = [i for i in range(len(book.chapters)) if not only or (i + 1) in only]
@@ -269,6 +273,7 @@ def render(
                 book, ch, tts, lex, wav_path, seg_index=seg_index, on_chunk=on_chunk
             )
         finally:
+            flush_tts_cache_writes()
             clear_device_cache()
         wav_ms = round(total_samples * 1000 / SR)
         m4a_ms = encode_chapter_m4a(wav_path, m4a_path)
@@ -285,7 +290,6 @@ def render(
             "segments": segments,
         }
         merge_and_write_alignment(book, updated_chapters, sample_rate=SR)
-        flush_tts_cache_writes()
         maybe_prune_tts_cache_async()
 
         secs, wall = total_samples / SR, time.time() - t0

@@ -729,9 +729,43 @@ def _extract_open(
     fallback_stem = Path(source_name).stem if source_name else epub_path.stem
     title = epub.dc("title") or fallback_stem
     slug = validate_slug(slug or book_slug(title))
+    # Validate TOC before creating or mutating book_dir so invalid/no-TOC EPUBs fail cleanly without orphans.
+    toc_tree = epub.toc_tree()
     book_dir = (books_dir if books_dir is not None else BOOKS) / slug
+    created_dir = not book_dir.exists()
     book_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _extract_open_into(
+            epub,
+            epub_path,
+            book_dir=book_dir,
+            title=title,
+            toc_tree=toc_tree,
+            force=force,
+            copy_epub=copy_epub,
+            source_name=source_name,
+            source_format=source_format,
+            conversion_warnings=conversion_warnings,
+        )
+    except BaseException:
+        if created_dir:
+            shutil.rmtree(book_dir, ignore_errors=True)
+        raise
 
+
+def _extract_open_into(
+    epub: Epub,
+    epub_path: Path,
+    *,
+    book_dir: Path,
+    title: str,
+    toc_tree: list[dict],
+    force: bool = False,
+    copy_epub: bool = True,
+    source_name: str | None = None,
+    source_format: str = "epub",
+    conversion_warnings: list[str] | None = None,
+) -> Path:
     xhtml_dir = book_dir / "xhtml"
     shutil.rmtree(xhtml_dir, ignore_errors=True)
     xhtml_dir.mkdir(parents=True)
@@ -785,7 +819,7 @@ def _extract_open(
     shutil.rmtree(book_dir / "source", ignore_errors=True)
     (book_dir / "source").mkdir(parents=True)
 
-    planned = _plan_chapters(epub.toc_tree(), epub.spine, spine_blocks)
+    planned = _plan_chapters(toc_tree, epub.spine, spine_blocks)
     num_width = max(2, len(str(len(planned))))
     used_stems: set[str] = set()
     chapters: list[tuple[str, str]] = []

@@ -2,6 +2,7 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import {
     api,
+    ApiError,
     jobKindLabel,
     type AlignmentFile,
     type BookDetail,
@@ -106,6 +107,7 @@
 
   let detail = $state<BookDetail | null>(null);
   let offlineMissing = $state(false);
+  let notFound = $state(false);
   let loadError = $state('');
   let retrying = $state(false);
   let bookTitleEl = $state<HTMLHeadingElement | null>(null);
@@ -312,6 +314,7 @@
 
       if (!loaded.fromOffline && loaded.detail) {
         offlineMissing = false;
+        notFound = false;
         loadError = '';
         detail = loaded.detail;
         void signalContentReady(reqSlug);
@@ -340,6 +343,7 @@
 
       if (loaded.detail) {
         offlineMissing = false;
+        notFound = false;
         loadError = '';
         detail = loaded.detail;
         void signalContentReady(reqSlug);
@@ -349,6 +353,7 @@
         }
       } else {
         offlineMissing = true;
+        notFound = false;
         loadError = '';
         detail = null;
         sheetOpen = false;
@@ -360,7 +365,13 @@
       if (isCancelled()) return;
       const msg = e instanceof Error && e.message ? e.message : 'Failed to load book';
       if (!detail || detail.summary.slug !== reqSlug) {
-        loadError = msg;
+        if (e instanceof ApiError && e.status === 404) {
+          notFound = true;
+          loadError = '';
+        } else {
+          notFound = false;
+          loadError = msg;
+        }
         void signalContentReady(reqSlug);
       } else {
         onNotify(msg, true);
@@ -379,6 +390,7 @@
     untrack(() => {
       detail = null;
       offlineMissing = false;
+      notFound = false;
       loadError = '';
       retrying = false;
       sheetOpen = false;
@@ -620,6 +632,17 @@
     <h1 class="book-state-title" tabindex="-1">Not saved on this device</h1>
     <p class="book-state-copy">
       You are offline and this book hasn’t been saved on this device yet.
+    </p>
+    <Button variant="secondary" icon="arrow-left" onclick={onBack}>Back to library</Button>
+  </section>
+{:else if notFound && !detail}
+  <section class="book-state-page" aria-label="Book not found">
+    <span class="book-state-icon" aria-hidden="true">
+      <Icon name="library" size="lg" />
+    </span>
+    <h1 class="book-state-title" tabindex="-1">Book not found</h1>
+    <p class="book-state-copy">
+      This book doesn’t exist or isn’t available in your library.
     </p>
     <Button variant="secondary" icon="arrow-left" onclick={onBack}>Back to library</Button>
   </section>

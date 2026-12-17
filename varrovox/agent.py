@@ -49,6 +49,7 @@ from .device import (
     GPUPacer,
     clear_device_cache,
     format_exception,
+    is_fatal_accelerator_error,
     lower_process_priority,
     validate_gpu_duty_cycle,
     validate_idle_after,
@@ -820,8 +821,13 @@ def process_lease(
                     raise BundleSecurityError(f"Lexicon path escapes bundle: {lp!s}")
             lex = Lexicon(lex_paths, m["lang"])
             tts = pool.acquire_tts(m["voice"], m["lang"], float(m.get("speed", 1.0)), need_model=False)
-            if pacer is not None and pacer.enabled:
-                tts.pacer = pacer.with_events(cancel_event=cancel_ev, stop_event=stop_ev)
+            # Explicitly apply agent pacing (including None for --gpu-duty-cycle 1.0) so an ambient
+            # VARROVOX_GPU_DUTY_CYCLE env var cannot silently re-enable pacing after CLI override.
+            tts.pacer = (
+                pacer.with_events(cancel_event=cancel_ev, stop_event=stop_ev)
+                if (pacer is not None and pacer.enabled)
+                else None
+            )
 
             if not hb.send_start():
                 _log(f"lease {lease_id[:8]} already cancelled before synthesis started")
@@ -926,12 +932,24 @@ def process_lease(
     except (Exception, SystemExit) as exc:
         hb.stop()
         traceback.print_exc(file=sys.stderr)
+        try:
+            flush_tts_cache_writes()
+        except Exception:
+            pass
         err_msg = _redact_text_userinfo(format_exception(exc))
         _log(f"lease {lease_id[:8]} failed: {err_msg}")
         try:
             client.fail(lease_id, err_msg, retryable=not isinstance(exc, BundleSecurityError))
         except Exception as fail_exc:
             _log(f"could not report failure for lease {lease_id[:8]}: {_redact_text_userinfo(fail_exc)}")
+        if is_fatal_accelerator_error(err_msg):
+            _log("fatal accelerator error detected; releasing GPU model and backing off before next claim")
+            try:
+                pool.release_tts()
+            except Exception:
+                pass
+            clear_device_cache()
+            stop_ev.wait(timeout=3.0)
         return False
 
 

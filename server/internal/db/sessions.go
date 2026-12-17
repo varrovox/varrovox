@@ -26,10 +26,12 @@ const (
 )
 
 var (
-	ErrInviteNotFound = errors.New("invite link is invalid or expired")
-	ErrUserNotFound   = errors.New("user not found")
-	ErrUserExists     = errors.New("user already exists")
-	ErrLastAdmin      = errors.New("cannot remove or demote the last remaining admin account")
+	ErrInviteNotFound  = errors.New("invite link is invalid or expired")
+	ErrUserNotFound    = errors.New("user not found")
+	ErrUserExists      = errors.New("user already exists")
+	ErrLastAdmin       = errors.New("cannot remove or demote the last remaining admin account")
+	ErrPasswordChanged = errors.New("account credentials changed")
+	ErrSessionRevoked  = errors.New("session is no longer active")
 )
 
 func hashOpaqueSecret(raw string) string {
@@ -68,6 +70,17 @@ func trimUserAgent(ua string) string {
 
 // CreateSession mints a new opaque session token for userID and returns the persisted row and raw cookie secret.
 func (d *DB) CreateSession(userID, userAgent string, ttl time.Duration) (SessionRow, string, error) {
+	return d.createSession(userID, "", false, userAgent, ttl)
+}
+
+// CreateSessionForPasswordHash mints a session only if userID still exists and its stored password_hash
+// still equals expectedPasswordHash inside the same SQLite transaction (preventing TOCTOU session
+// minting after a concurrent password reset or user deletion during Argon2id verification).
+func (d *DB) CreateSessionForPasswordHash(userID, expectedPasswordHash, userAgent string, ttl time.Duration) (SessionRow, string, error) {
+	return d.createSession(userID, expectedPasswordHash, true, userAgent, ttl)
+}
+
+func (d *DB) createSession(userID, expectedPasswordHash string, checkPasswordHash bool, userAgent string, ttl time.Duration) (SessionRow, string, error) {
 	userID = normUserID(userID)
 	if userID == model.DefaultUserID {
 		return SessionRow{}, "", fmt.Errorf("reserved user id %q", model.DefaultUserID)
@@ -99,6 +112,19 @@ func (d *DB) CreateSession(userID, userAgent string, ttl time.Duration) (Session
 		return SessionRow{}, "", err
 	}
 	defer tx.Rollback()
+
+	// Always confirm the user still exists (and, when requested, that their password hash has not
+	// changed while verification/hashing was in flight) so deleted users never leave orphaned sessions.
+	var storedHash string
+	if err := tx.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&storedHash); err != nil {
+		if err == sql.ErrNoRows {
+			return SessionRow{}, "", ErrUserNotFound
+		}
+		return SessionRow{}, "", err
+	}
+	if checkPasswordHash && (storedHash == "" || storedHash != expectedPasswordHash) {
+		return SessionRow{}, "", ErrPasswordChanged
+	}
 
 	// Prune expired sessions for this user and enforce a bounded active session cap.
 	expiredIDs, _ := queryStringsTx(tx, `SELECT id FROM sessions WHERE user_id = ? AND expires_at <= ?`, userID, nowStr)

@@ -758,6 +758,68 @@ class TestHybridM4BPackaging(unittest.TestCase):
         self.assertIs(attached._stop_event, stop_ev)
         self.assertIsNotNone(attached._cancel_event)
 
+    def test_process_lease_clears_pacer_when_disabled_and_releases_gpu_on_fatal_error(self):
+        from varrovox.device import GPUPacer
+
+        bundle = _valid_bundle_bytes()
+
+        def fake_opener(req, _timeout):
+            path = req.full_url.removeprefix("http://homeserver:8080")
+            if path.endswith("/bundle"):
+                return _FakeHTTPResponse(200, bundle)
+            if path.endswith("/heartbeat"):
+                return _FakeHTTPResponse(200, json.dumps({"ok": True, "cancelled": False}).encode())
+            if path.endswith("/result") or path.endswith("/fail"):
+                return _FakeHTTPResponse(200, json.dumps({"ok": True}).encode())
+            raise AssertionError(path)
+
+        client = AgentClient("http://homeserver:8080", "tok", "mac", opener=fake_opener)
+        lease = {
+            "lease_id": "lease-clear-pacer",
+            "kind": "render",
+            "slug": "demo",
+            "chapter": 1,
+            "chapter_file": "01-ch1.md",
+            "title": "Chapter One",
+            "stem": "01-ch1",
+            "lease_ttl_sec": 60,
+            "bundle_url": "/worker/leases/lease-clear-pacer/bundle",
+        }
+
+        # 1. Passing pacer=None clears an ambient pacer already attached to tts.
+        pool = _FakePool()
+        orig_acquire = pool.acquire_tts
+
+        def acquire_with_ambient(*args, **kwargs):
+            tts = orig_acquire(*args, **kwargs)
+            tts.pacer = GPUPacer(active_duty_cycle=0.4, idle_after_s=30.0)
+            return tts
+
+        pool.acquire_tts = acquire_with_ambient
+        seen_pacer = []
+
+        def fake_render(_book, _ch, tts, _lex, seg_index=None, on_chunk=None):
+            seen_pacer.append(getattr(tts, "pacer", None))
+            return np.zeros(24000, dtype=np.float32), []
+
+        with mock.patch.object(agent_mod, "encode_pcm_to_m4a", side_effect=lambda _a, p: (p.write_bytes(b"M4A"), 1000)[1]):
+            ok = process_lease(client, pool, lease, use_caffeinate=False, render_fn=fake_render, pacer=None)
+        self.assertTrue(ok)
+        self.assertEqual(seen_pacer, [None])
+
+        # 2. Fatal accelerator error triggers pool.release_tts() before returning False.
+        released = []
+        pool.release_tts = lambda: released.append(True)
+        stop_ev = threading.Event()
+
+        def failing_render(_book, _ch, _tts, _lex, seg_index=None, on_chunk=None):
+            raise RuntimeError("[METAL] Command buffer execution failed")
+
+        with mock.patch.object(stop_ev, "wait", return_value=True):
+            ok = process_lease(client, pool, lease, stop_event=stop_ev, use_caffeinate=False, render_fn=failing_render, pacer=None)
+        self.assertFalse(ok)
+        self.assertEqual(released, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

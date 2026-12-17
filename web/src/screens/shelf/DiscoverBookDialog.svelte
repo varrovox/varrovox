@@ -442,6 +442,7 @@
   title={active?.title || 'Book preview'}
   subtitle={active ? active.author || 'Unknown author' : undefined}
   placement="center"
+  busy={importingGutenberg || uploading || requesting || cancelingRequest}
   onclose={handleDialogClose}
   footer={active ? discoverFooter : undefined}
 >

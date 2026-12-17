@@ -78,6 +78,9 @@
   let accessOpen = $state(false);
   let accessTargetId = $state('');
   let accessTarget = $derived(users.find((u) => u.id === accessTargetId) ?? null);
+  let currentActorIsEnvAdmin = $derived(
+    Boolean(users.find((u) => u.id === currentUserId)?.env_admin)
+  );
   let existingUserIds = $derived(users.map((u) => u.id));
 
   let removeTarget = $state<UserRow | null>(null);
@@ -406,7 +409,7 @@
                         {isExpanded ? 'Hide books' : `Books (${totalBooks})`}
                       </Button>
                     {/if}
-                    {#if authMode === 'local' && !isSelf && u.id !== 'default'}
+                    {#if authMode === 'local' && !isSelf && u.id !== 'default' && (!u.env_admin || currentActorIsEnvAdmin)}
                       <Button
                         variant="ghost"
                         ariaLabel={`Manage sign-in for ${displayName}`}

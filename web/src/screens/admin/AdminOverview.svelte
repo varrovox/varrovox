@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     api,
     type AdminActivityEntry,
@@ -124,9 +124,12 @@
       data = res;
       if (usersRes?.users) {
         users = usersRes.users;
-        if (activeFilter && !usersRes.users.some((u) => u.id === activeFilter)) {
+        if (
+          activeFilter &&
+          !usersRes.users.some((u) => u.id === activeFilter) &&
+          !res.recent_activity.some((a) => a.user_id === activeFilter)
+        ) {
           userFilter = '';
-          void reload(true, '');
           return;
         }
       }
@@ -148,7 +151,7 @@
 
   $effect(() => {
     const currentFilter = userFilter;
-    void reload(Boolean(data), currentFilter);
+    void reload(untrack(() => Boolean(data)), currentFilter);
   });
 
   function formatEntryTitle(entry: Pick<AdminActivityEntry, 'book_title' | 'book_subtitle' | 'book_series'>): string {

@@ -294,6 +294,90 @@ func (d *DB) SetUserPassword(id, passwordHash string, revokeSessions bool, keepS
 	return nil
 }
 
+// ChangeUserPassword atomically updates a user's password only if both:
+//  1. their stored password_hash still matches expectedOldHash, and
+//  2. when keepSessionID != "", that session still exists and has not expired.
+//
+// This prevents a revoked session or stale password from overwriting a concurrent password reset.
+func (d *DB) ChangeUserPassword(id, expectedOldHash, newPasswordHash, keepSessionID string) error {
+	id = normUserID(id)
+	if id == model.DefaultUserID {
+		return fmt.Errorf("reserved user id %q", model.DefaultUserID)
+	}
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339)
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var storedHash string
+	if err := tx.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, id).Scan(&storedHash); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrUserNotFound
+		}
+		return err
+	}
+	if storedHash == "" || storedHash != expectedOldHash {
+		return ErrPasswordChanged
+	}
+
+	keepSessionID = strings.TrimSpace(keepSessionID)
+	if keepSessionID != "" {
+		var expiresAt string
+		if err := tx.QueryRow(`SELECT expires_at FROM sessions WHERE id = ? AND user_id = ?`, keepSessionID, id).Scan(&expiresAt); err != nil {
+			if err == sql.ErrNoRows {
+				return ErrSessionRevoked
+			}
+			return err
+		}
+		exp, ok := parseRFC3339Strict(expiresAt)
+		if !ok || !nowTime.Before(exp) {
+			return ErrSessionRevoked
+		}
+	}
+
+	res, err := tx.Exec(`
+		UPDATE users SET password_hash = ?, password_updated_at = ?
+		WHERE id = ? AND password_hash = ?
+	`, newPasswordHash, now, id, expectedOldHash)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrPasswordChanged
+	}
+	if _, err := tx.Exec(`DELETE FROM auth_invites WHERE user_id = ?`, id); err != nil {
+		return err
+	}
+	var evictedSessIDs []string
+	if keepSessionID != "" {
+		evictedSessIDs, err = queryStringsTx(tx, `SELECT id FROM sessions WHERE user_id = ? AND id != ?`, id, keepSessionID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND id != ?`, id, keepSessionID); err != nil {
+			return err
+		}
+	} else {
+		evictedSessIDs, err = queryStringsTx(tx, `SELECT id FROM sessions WHERE user_id = ?`, id)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.forgetSessionTouches(evictedSessIDs)
+	return nil
+}
+
 // HasDefaultUserData reports whether legacy single-user ('default') progress, annotations,
 // collections, Kobo selections, or requests exist and can be migrated during first-run setup.
 func (d *DB) HasDefaultUserData() (bool, error) {

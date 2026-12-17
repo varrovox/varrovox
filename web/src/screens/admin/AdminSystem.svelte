@@ -385,7 +385,13 @@
                 <span class="as-meta as-tabular">{tokenMetaLine(tok)}</span>
               </div>
               <div class="as-token-action" data-token-revoke>
-                <Button variant="ghost" onclick={() => askRevoke(tok, i)}>Revoke</Button>
+                <Button
+                  variant="ghost"
+                  ariaLabel={`Revoke ${tok.name}`}
+                  onclick={() => askRevoke(tok, i)}
+                >
+                  Revoke
+                </Button>
               </div>
             </li>
           {/each}

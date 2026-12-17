@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,12 +14,24 @@ import (
 )
 
 const (
-	authFailureWindow         = 5 * time.Minute
-	authFailureMaxAttempts    = 30
-	accountFailureMaxAttempts = 15
-	authMaxInflightPerKey     = 4
-	authFailureMaxTracked     = 4096
+	authFailureWindow               = 5 * time.Minute
+	authFailureMaxAttempts          = 30
+	ipAccountFailureMaxAttempts     = 10
+	accountFailureMaxAttempts       = 15
+	passwordChangeFailureMaxAttempts = 10
+	authMaxInflightPerKey           = 4
+	authFailureMaxTracked           = 4096
+	maxRateLimitKeyBytes            = 256
 )
+
+func boundRateLimitKey(raw string) string {
+	key := strings.ToLower(strings.TrimSpace(raw))
+	if len(key) <= maxRateLimitKeyBytes {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
 
 type authFailureLimiter struct {
 	mu          sync.Mutex
@@ -295,11 +309,35 @@ func (s *Server) beginAuthAttempt(w http.ResponseWriter, r *http.Request) (finis
 	}, true
 }
 
+func (s *Server) beginIPAccountAttempt(w http.ResponseWriter, r *http.Request, userID string) (finish func(failed bool), ok bool) {
+	if s.ipAccountLimiter == nil {
+		return func(bool) {}, true
+	}
+	normUser := boundRateLimitKey(userID)
+	if normUser == "" {
+		return func(bool) {}, true
+	}
+	key := s.clientRateLimitKey(r) + "\x00" + normUser
+	wait, allowed := s.ipAccountLimiter.tryBegin(key)
+	if !allowed {
+		writeRateLimited(w, wait, "too many failed sign-in attempts for this account from your network")
+		return nil, false
+	}
+	done := false
+	return func(failed bool) {
+		if done {
+			return
+		}
+		done = true
+		s.ipAccountLimiter.end(key, failed)
+	}, true
+}
+
 func (s *Server) beginAccountAttempt(w http.ResponseWriter, userID string) (finish func(failed bool), ok bool) {
 	if s.accountLimiter == nil {
 		return func(bool) {}, true
 	}
-	key := strings.ToLower(strings.TrimSpace(userID))
+	key := boundRateLimitKey(userID)
 	if key == "" {
 		return func(bool) {}, true
 	}
@@ -315,5 +353,28 @@ func (s *Server) beginAccountAttempt(w http.ResponseWriter, userID string) (fini
 		}
 		done = true
 		s.accountLimiter.end(key, failed)
+	}, true
+}
+
+func (s *Server) beginPasswordChangeAttempt(w http.ResponseWriter, userID string) (finish func(failed bool), ok bool) {
+	if s.passwordChangeLimiter == nil {
+		return func(bool) {}, true
+	}
+	key := boundRateLimitKey(userID)
+	if key == "" {
+		return func(bool) {}, true
+	}
+	wait, allowed := s.passwordChangeLimiter.tryBegin(key)
+	if !allowed {
+		writeRateLimited(w, wait, "too many failed password change attempts")
+		return nil, false
+	}
+	done := false
+	return func(failed bool) {
+		if done {
+			return
+		}
+		done = true
+		s.passwordChangeLimiter.end(key, failed)
 	}, true
 }

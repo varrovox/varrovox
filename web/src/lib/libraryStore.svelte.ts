@@ -100,6 +100,7 @@ export interface LibraryStoreOptions {
   onOrganizeReload: () => void;
   onRequestsReload: () => void;
   onAdminOverviewReload?: () => void;
+  onAuthExpired?: () => void;
 }
 
 export type AuthGateState = 'loading' | 'none' | 'setup' | 'login' | 'recovery';
@@ -309,6 +310,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       authExpired = false;
       authGate = 'login';
       booksLoaded = true;
+      opts.onAuthExpired?.();
       if (!silent && !wasAlreadyGated) {
         opts.onNotify('Session expired — please sign in again', true);
       }
@@ -426,14 +428,14 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
 
   async function loadAll(silentOffline: boolean) {
     const epoch = sessionEpoch;
-    await offline.init();
-    if (epoch !== sessionEpoch) return;
     if (!navigator.onLine) {
       offline.setOnline(false);
       if (!hasUsableOfflineSession()) {
         authGate = 'login';
         return;
       }
+      await offline.init();
+      if (epoch !== sessionEpoch) return;
       authGate = 'none';
       await loadOfflineFallback();
       return;
@@ -467,7 +469,6 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
         return;
       }
 
-      authGate = 'none';
       const [b, j, m, sr, cr, ar] = await Promise.all([
         api.listBooks(),
         api.listJobs(),
@@ -490,8 +491,11 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       pendingRequests = m.pending_requests_count ?? 0;
       pendingMatches = m.pending_matches_count ?? 0;
       unresolvedFlags = m.unresolved_flags_count ?? 0;
+      await offline.init();
+      if (epoch !== sessionEpoch) return;
       await offline.cacheServerMeta(m);
       if (epoch !== sessionEpoch) return;
+      authGate = 'none';
       connectSSE();
       const { syncedProgress, syncedAnnotations } = await offline.flushSyncQueue();
       if (epoch !== sessionEpoch) return;
@@ -517,6 +521,8 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
           }
           return;
         }
+        await offline.init();
+        if (epoch !== sessionEpoch) return;
         authGate = 'none';
         await loadOfflineFallback();
         if (!silentOffline && books.length === 0) {
@@ -543,7 +549,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     authMode = 'local';
     writeStoredAuthMode('local');
     authExpired = false;
-    authGate = 'none';
+    authGate = 'loading';
     canMigrateDefault = false;
     booksLoaded = false;
     await refreshAll(false);

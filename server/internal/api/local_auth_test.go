@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -625,5 +626,96 @@ func TestLocalAuthSSESessionRevocationAndContextCancel(t *testing.T) {
 	}
 	if active, err := database.IsSessionActive(sess.ID); err != nil || active {
 		t.Fatalf("expected session revoked after logout, got active=%v err=%v", active, err)
+	}
+}
+
+func TestLocalAuthHardeningBodyCapSingleIPLockoutAndTOCTOU(t *testing.T) {
+	srv, database, cleanup := setupLocalAuthServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/auth/setup", strings.NewReader(`{"id":"dad","password":"correct-horse-battery"}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("setup: %d %s", rec.Code, rec.Body.String())
+	}
+	adminCookie := findSessionCookie(rec)
+	if adminCookie == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	// 1. Oversized (>16 KiB) auth body is rejected by MaxBytesReader before hitting accountLimiter.
+	hugeBody := `{"id":"` + strings.Repeat("a", 20<<10) + `","password":"wrong"}`
+	req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(hugeBody))
+	req.RemoteAddr = "198.51.100.50:12345"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized auth body: got %d, want 400", rec.Code)
+	}
+
+	// 2. Oversized login ID (>254 bytes) returns 401 without polluting per-account limiter.
+	longID := strings.Repeat("b", 400)
+	req = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"id":"`+longID+`","password":"wrong"}`))
+	req.RemoteAddr = "198.51.100.51:12345"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("oversized login id: got %d, want 401", rec.Code)
+	}
+
+	// 3. Single attacker IP hits its own per-(IP, account) cap (10) BEFORE hitting the global
+	// account cap (15), so the owner can still sign in from another network AND still change their password.
+	gotSingleIP429 := false
+	for i := 0; i < 12; i++ {
+		r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"id":"dad","password":"wrong-password"}`))
+		r.RemoteAddr = "203.0.113.77:55555"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code == http.StatusTooManyRequests {
+			gotSingleIP429 = true
+			break
+		}
+	}
+	if !gotSingleIP429 {
+		t.Fatal("expected single IP to hit per-(IP, account) 429 before global account cap")
+	}
+
+	// Owner signing in from a different IP still succeeds!
+	ownerLogin := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"id":"dad","password":"correct-horse-battery"}`))
+	ownerLogin.RemoteAddr = "192.0.2.10:44444"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, ownerLogin)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("owner login from distinct IP after single-IP attack: got %d %s, want 200", rec.Code, rec.Body.String())
+	}
+
+	// Authenticated password change uses its own limiter bucket and succeeds even if login limiter has failures.
+	pwReq := httptest.NewRequest("POST", "/api/auth/password", strings.NewReader(`{"current_password":"correct-horse-battery","new_password":"brand-new-password-456"}`))
+	pwReq.RemoteAddr = "192.0.2.10:44445"
+	pwReq.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, pwReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated password change after login attack: got %d %s, want 200", rec.Code, rec.Body.String())
+	}
+
+	// 4. DB TOCTOU guards: CreateSessionForPasswordHash rejects stale hash & deleted user;
+	// ChangeUserPassword rejects stale hash & revoked session.
+	dad, err := database.GetUser("dad")
+	if err != nil || dad == nil {
+		t.Fatalf("GetUser dad: %v", err)
+	}
+	if _, _, err := database.CreateSessionForPasswordHash("dad", "$argon2id$stale", "ua", db.DefaultSessionTTL); !errors.Is(err, db.ErrPasswordChanged) {
+		t.Fatalf("expected ErrPasswordChanged on stale hash, got %v", err)
+	}
+	if _, _, err := database.CreateSession("nonexistent-user", "ua", db.DefaultSessionTTL); !errors.Is(err, db.ErrUserNotFound) {
+		t.Fatalf("expected ErrUserNotFound for deleted/nonexistent user, got %v", err)
+	}
+	if err := database.ChangeUserPassword("dad", dad.PasswordHash, "$argon2id$newer", "revoked-session-id"); !errors.Is(err, db.ErrSessionRevoked) {
+		t.Fatalf("expected ErrSessionRevoked for revoked session, got %v", err)
+	}
+	if err := database.ChangeUserPassword("dad", "$argon2id$wrong", "$argon2id$newer", ""); !errors.Is(err, db.ErrPasswordChanged) {
+		t.Fatalf("expected ErrPasswordChanged for stale password hash, got %v", err)
 	}
 }

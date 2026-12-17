@@ -22,6 +22,7 @@ Loads weights directly from the standard `hexgrad/Kokoro-82M` snapshot (`config.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -145,7 +146,7 @@ def configure_mlx_memory_limits() -> int | None:
         mb = float(raw)
     except ValueError:
         mb = float(DEFAULT_MLX_CACHE_LIMIT_MB)
-    if mb < 0:
+    if not math.isfinite(mb) or mb < 0:
         return None
     limit_bytes = int(round(mb * 1024 * 1024))
     try:

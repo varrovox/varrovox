@@ -254,8 +254,9 @@
           <div class="section-header">
             <h2 class="section-title">Built for reading, not managing a server</h2>
             <p class="section-lead">
-              Ebooks, human audiobooks, and synced books sit together on one shelf. Metadata editing, folder matching,
-              and pronunciation tools stay behind <strong>Manage</strong> until you need them.
+              Ebooks, human audiobooks, and synced books sit together on one shelf. Server controls live in a dedicated
+              <strong>Admin</strong> workspace, while per-book metadata and pronunciation tools stay behind
+              <strong>Manage book</strong> until you need them.
             </p>
           </div>
 
@@ -377,11 +378,12 @@
             </div>
 
             <div class="ledger-item">
-              <h3 class="ledger-title">Household accounts &amp; kids shelves</h3>
+              <h3 class="ledger-title">Household accounts &amp; Admin workspace</h3>
               <p class="ledger-desc">
-                Sign family members in with Cloudflare Access or reverse-proxy headers. Each person gets private
-                progress, optional tag-filtered shelves (like kids-only), book requests, and a button to flag
-                mispronounced words.
+                Built-in username/email accounts work out of the box with one-time family invite links (no SMTP
+                required), or sign in via Cloudflare Access or reverse-proxy headers. Each person gets private progress,
+                optional tag-filtered shelves (like kids-only), and book requests—managed from a unified Admin
+                dashboard with live reading activity.
               </p>
             </div>
 
@@ -506,7 +508,9 @@
 
           <div class="code-panel" id="panel-docker" role="tabpanel" aria-labelledby="tab-docker">
             <p class="code-note">
-              Clone the repo, start the all-in-one container, and open <code>http://localhost:8080</code>—or run
+              Clone the repo, start the all-in-one container, and open <code>http://localhost:8080</code> to create your
+              first admin account (or uncomment <code>ghcr.io/varrovox/varrovox:latest</code> / <code>:lean</code> in
+              <code>docker-compose.yml</code> to pull prebuilt multi-arch release images). Run
               <code>docker compose --profile lean up --build varrovox-lean</code> for the Go-only server without the
               local Python worker.
             </p>
@@ -559,10 +563,10 @@ docker compose up --build</code></pre>
 
           <div class="code-panel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent" hidden>
             <p class="code-note">
-              Set <code>VARROVOX_WORKER_TOKEN</code> on your always-on server (and expose port 8080 on your LAN/Tailscale
+              Set <code>VARROVOX_WORKER_TOKEN</code> on your always-on server (exposing port 8080 on your LAN/Tailscale
               IP or HTTPS reverse proxy), then set up Python 3.12 (<code>uv</code>), <code>ffmpeg</code>, and
-              <code>espeak-ng</code> on a Mac or GPU machine. On Apple Silicon, add
-              <code>uv pip install mlx mlx-audio</code> for ~65&times; RT Metal synthesis (<code>--ac-only</code> pauses
+              <code>espeak-ng</code> on a Mac or GPU machine. On Apple Silicon, run
+              <code>uv sync --extra mlx</code> for ~65&times; RT Metal synthesis (<code>--ac-only</code> pauses
               on battery on macOS).
             </p>
             <div class="code-shell">
@@ -591,7 +595,7 @@ uv run varrovox agent \
             <p class="code-note">
               Download <code>vv</code> from <a href="https://github.com/varrovox/varrovox/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>
               (or run <code>make install-cli</code> from a source checkout), create a revocable <code>read</code> or <code>write</code> API token in
-              <strong>Manage &rarr; API tokens</strong>, and manage your library from your terminal, scripts, or coding
+              <strong>Admin &rarr; System</strong>, and manage your library from your terminal, scripts, or coding
               agents.
             </p>
             <div class="code-shell">
@@ -622,7 +626,7 @@ vv audio render some-book --only 1 --priority --wait</code></pre>
 
           <div class="quickstart-foot">
             <p class="quickstart-hint">
-              Intel Arc GPU Docker setup, Cloudflare Access auth, and full CLI docs are in the README.
+              Intel Arc GPU Docker setup, built-in &amp; SSO auth, and full CLI docs are in the README.
             </p>
             <a
               class="btn btn-primary"

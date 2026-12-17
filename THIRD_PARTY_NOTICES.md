@@ -50,7 +50,7 @@ The compiled Svelte SPA embedded in `varrovox-server` bundles the following libr
 - **`PyTorch`** — `Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND Zlib` (bundles LLVM OpenMP, oneDNN, XNNPACK, protobuf, and related components).
 - **`spacy`** — MIT
 - **`en_core_web_sm`** — MIT, incorporating **WordNet 3.0** (Princeton University; verbatim notice reproduced below).
-- **`beautifulsoup4`, `python-docx`, `markdown-it-py`, `striprtf`, `pdfminer.six`, `numpy`** — MIT / BSD-3-Clause / Apache-2.0
+- **`beautifulsoup4`, `python-docx`, `markdown-it-py`, `striprtf`, `pdfminer.six`, `numpy`** — MIT / BSD-3-Clause (`numpy` additionally includes 0BSD, Zlib, and CC0-1.0 components)
 - **`lxml`** — BSD-3-Clause (binary wheels bundle `libxml2`/`libxslt`/`libexslt` under MIT, `zlib` under Zlib, and where applicable `libiconv` under LGPL-2.1).
 - **`regex`** — Apache-2.0 AND CNRI-Python
 - **`cryptography`** *(via `pdfminer.six`)* — Apache-2.0 OR BSD-3-Clause
@@ -69,7 +69,7 @@ The compiled Svelte SPA embedded in `varrovox-server` bundles the following libr
 - **`num2words`** — LGPL-2.1-or-later (`https://github.com/savoirfairelinux/num2words`)
 - **`FFmpeg`** (external CLI binary in container images) — GPL-3.0-or-later (Debian `local-worker` build) / GPL-2.0-or-later & LGPL-2.1-or-later (Alpine `server-only` build) (`https://ffmpeg.org`)
 - **Container base OS packages (`alpine:3.24` / `python:3.12-slim` Debian):** Standard unmodified base OS packages (including `busybox` GPL-2.0-only in Alpine and GNU/Debian runtime packages).
-- **Optional Apple Silicon local backend (not bundled in containers):** `mlx` (MIT) and `mlx-audio` (MIT; optional dependencies include `pyarrow` Apache-2.0 and `praat-parselmouth` GPL-3.0-or-later).
+- **Optional Apple Silicon local backend (not bundled in containers):** `mlx` / `mlx-metal` (MIT) and `mlx-audio` (MIT; pulls in `miniaudio` MIT, `sounddevice` MIT/PortAudio, `scipy` BSD-3-Clause, and `sentencepiece` Apache-2.0).
 
 ### Corresponding Source Availability & Written Offer (Published Container Images)
 

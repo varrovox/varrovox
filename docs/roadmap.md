@@ -54,7 +54,7 @@ flowchart TD
 - **Live pronunciation hot-fixing:** Tap a mispronounced word while reading (or flag while listening) to edit pronunciation, incrementally re-render only affected chunks via cache, and hot-swap chapter audio.
 - **Chapter-first progressive synthesis:** Priority-render the active chapter first while remaining chapters synthesize in the background with chapter-boundary preemption.
 - **Unified highlights, bookmarks & flags:** Sentence-anchored highlights/bookmarks exportable to Markdown.
-- **Family multi-user & shelf access:** Cloudflare Access RS256 JWT + reverse-proxy auth, admin vs. reader roles, private per-user progress/annotations, household book requests, and tag-based shelf visibility (`kids`, `family`).
+- **Family multi-user, built-in auth & Admin dashboard:** Built-in Argon2id + SQLite session accounts by default (first-run setup, one-time invite/reset links without SMTP, self-service password changes) plus Cloudflare Access RS256 JWT and reverse-proxy auth, unified **Admin** workspace with live reading activity, admin vs. reader roles, private per-user progress/annotations, household book requests, and tag-based shelf visibility (`kids`, `family`).
 
 ### Phase 4 — External Libraries, Forced Alignment, Organization & Public Launch *(Done)*
 - **Drop-in external libraries (zero copy):** Mount Plex, Audiobookshelf, or Calibre media folders read-only (`:ro`) for fast in-place indexing, zero-copy HTTP Range 206 streaming, automatic cross-library ebook↔audiobook matching, and opt-in provenance-tagged `.m4b` publishing.

@@ -1093,6 +1093,44 @@ class TestPreLaunchSecurityPass5(unittest.TestCase):
             with self.assertRaises(ValueError):
                 worker_mod._validate_model_id(bad)
 
+    def test_failed_extract_leaves_no_orphan_dir_and_mlx_limit_rejects_non_finite(self):
+        from varrovox import device as device_mod, epub as epub_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            epub_path = root / "notoc.epub"
+            books_dir = root / "books"
+            books_dir.mkdir()
+            with zipfile.ZipFile(epub_path, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr(
+                    "META-INF/container.xml",
+                    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+                )
+                zf.writestr(
+                    "content.opf",
+                    '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>No TOC Book</dc:title></metadata>'
+                    '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="c1"/></spine></package>',
+                )
+                zf.writestr(
+                    "ch1.xhtml",
+                    '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello world.</p></body></html>',
+                )
+            with self.assertRaises(ValueError):
+                epub_mod.extract(epub_path, books_dir=books_dir)
+            self.assertEqual(list(books_dir.iterdir()), [])
+
+        for bad_val in ("nan", "inf", "-inf", "-10"):
+            with mock.patch.dict(os.environ, {"VARROVOX_MLX_CACHE_LIMIT_MB": bad_val}):
+                self.assertIsNone(mlx_kokoro.configure_mlx_memory_limits())
+
+        self.assertTrue(device_mod.is_fatal_accelerator_error("UR_RESULT_ERROR_OUT_OF_HOST_MEMORY"))
+        self.assertTrue(device_mod.is_fatal_accelerator_error("[METAL] Command buffer execution failed"))
+        self.assertFalse(device_mod.is_fatal_accelerator_error("plain syntax error"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

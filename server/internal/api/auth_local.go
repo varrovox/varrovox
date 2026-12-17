@@ -15,6 +15,22 @@ import (
 	"github.com/varrovox/varrovox/server/internal/model"
 )
 
+const (
+	argon2AttemptTimeout = 10 * time.Second
+	maxLoginIDBytes      = 254
+)
+
+func handleArgon2ContextErr(w http.ResponseWriter, r *http.Request, err error) bool {
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if r.Context().Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		w.Header().Set("Retry-After", "2")
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("authentication service busy; please retry"))
+	}
+	return true
+}
+
 func (s *Server) effectiveRequestHost(r *http.Request) string {
 	host := strings.TrimSpace(r.Host)
 	if s.trustForwardedHeaders(r.RemoteAddr) {
@@ -179,6 +195,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		MigrateDefault *bool  `json:"migrate_default"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		ipFailed = true
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
 		return
 	}
@@ -216,9 +233,11 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash, err := auth.HashPasswordContext(r.Context(), req.Password)
+	hashCtx, cancelHash := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+	hash, err := auth.HashPasswordContext(hashCtx, req.Password)
+	cancelHash()
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if handleArgon2ContextErr(w, r, err) {
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("failed to secure password"))
@@ -256,7 +275,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		_ = s.DB.PurgeDefaultUser()
 	}
 
-	_, rawSess, err := s.DB.CreateSession(row.ID, r.UserAgent(), db.DefaultSessionTTL)
+	_, rawSess, err := s.DB.CreateSessionForPasswordHash(row.ID, hash, r.UserAgent(), db.DefaultSessionTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("failed to start session"))
 		return
@@ -289,6 +308,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		ipFailed = true
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
 		return
 	}
@@ -298,9 +318,33 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	id := strings.ToLower(rawID)
 	if id == "" || req.Password == "" {
+		ipFailed = true
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("username and password are required"))
 		return
 	}
+
+	const invalidCredMsg = "invalid username or password"
+	if len(id) > maxLoginIDBytes {
+		verifyCtx, cancelVerify := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+		auth.DummyVerifyContext(verifyCtx, req.Password)
+		verifyErr := verifyCtx.Err()
+		cancelVerify()
+		if handleArgon2ContextErr(w, r, verifyErr) {
+			return
+		}
+		ipFailed = true
+		writeErr(w, http.StatusUnauthorized, errors.New(invalidCredMsg))
+		return
+	}
+
+	// Enforce per-(IP, account) rate limiting BEFORE the global per-account limiter so a single
+	// remote IP exhausts its own bucket first and cannot globally lock out another network.
+	finishIPAcct, ok := s.beginIPAccountAttempt(w, r, id)
+	if !ok {
+		return
+	}
+	ipAcctFailed := false
+	defer func() { finishIPAcct(ipAcctFailed) }()
 
 	finishAcct, ok := s.beginAccountAttempt(w, id)
 	if !ok {
@@ -309,13 +353,16 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	acctFailed := false
 	defer func() { finishAcct(acctFailed) }()
 
-	const invalidCredMsg = "invalid username or password"
 	if id == model.DefaultUserID {
-		auth.DummyVerifyContext(r.Context(), req.Password)
-		if r.Context().Err() != nil {
+		verifyCtx, cancelVerify := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+		auth.DummyVerifyContext(verifyCtx, req.Password)
+		verifyErr := verifyCtx.Err()
+		cancelVerify()
+		if handleArgon2ContextErr(w, r, verifyErr) {
 			return
 		}
 		ipFailed = true
+		ipAcctFailed = true
 		acctFailed = true
 		writeErr(w, http.StatusUnauthorized, errors.New(invalidCredMsg))
 		return
@@ -327,29 +374,43 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if row == nil || row.PasswordHash == "" {
-		auth.DummyVerifyContext(r.Context(), req.Password)
-		if r.Context().Err() != nil {
+		verifyCtx, cancelVerify := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+		auth.DummyVerifyContext(verifyCtx, req.Password)
+		verifyErr := verifyCtx.Err()
+		cancelVerify()
+		if handleArgon2ContextErr(w, r, verifyErr) {
 			return
 		}
 		ipFailed = true
+		ipAcctFailed = true
 		acctFailed = true
 		writeErr(w, http.StatusUnauthorized, errors.New(invalidCredMsg))
 		return
 	}
 
-	valid, err := auth.VerifyPasswordContext(r.Context(), req.Password, row.PasswordHash)
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	verifyCtx, cancelVerify := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+	valid, err := auth.VerifyPasswordContext(verifyCtx, req.Password, row.PasswordHash)
+	cancelVerify()
+	if handleArgon2ContextErr(w, r, err) {
 		return
 	}
 	if err != nil || !valid {
 		ipFailed = true
+		ipAcctFailed = true
 		acctFailed = true
 		writeErr(w, http.StatusUnauthorized, errors.New(invalidCredMsg))
 		return
 	}
 
-	_, rawSess, err := s.DB.CreateSession(row.ID, r.UserAgent(), db.DefaultSessionTTL)
+	_, rawSess, err := s.DB.CreateSessionForPasswordHash(row.ID, row.PasswordHash, r.UserAgent(), db.DefaultSessionTTL)
 	if err != nil {
+		if errors.Is(err, db.ErrUserNotFound) || errors.Is(err, db.ErrPasswordChanged) {
+			ipFailed = true
+			ipAcctFailed = true
+			acctFailed = true
+			writeErr(w, http.StatusUnauthorized, errors.New(invalidCredMsg))
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("failed to create session"))
 		return
 	}
@@ -422,7 +483,7 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 	ipFailed := false
 	defer func() { finishIP(ipFailed) }()
 
-	finishAcct, ok := s.beginAccountAttempt(w, u.ID)
+	finishAcct, ok := s.beginPasswordChangeAttempt(w, u.ID)
 	if !ok {
 		return
 	}
@@ -451,8 +512,10 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to load account")
 		return
 	}
-	valid, err := auth.VerifyPasswordContext(r.Context(), req.CurrentPassword, row.PasswordHash)
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	verifyCtx, cancelVerify := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+	valid, err := auth.VerifyPasswordContext(verifyCtx, req.CurrentPassword, row.PasswordHash)
+	cancelVerify()
+	if handleArgon2ContextErr(w, r, err) {
 		return
 	}
 	if err != nil || !valid {
@@ -462,15 +525,26 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	newHash, err := auth.HashPasswordContext(r.Context(), req.NewPassword)
+	hashCtx, cancelHash := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+	newHash, err := auth.HashPasswordContext(hashCtx, req.NewPassword)
+	cancelHash()
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if handleArgon2ContextErr(w, r, err) {
 			return
 		}
 		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to update password")
 		return
 	}
-	if err := s.DB.SetUserPassword(u.ID, newHash, true, u.SessionID); err != nil {
+	if err := s.DB.ChangeUserPassword(u.ID, row.PasswordHash, newHash, u.SessionID); err != nil {
+		if errors.Is(err, db.ErrSessionRevoked) {
+			s.clearSessionCookie(w, r)
+			writeErr(w, http.StatusUnauthorized, fmt.Errorf("session expired — please sign in again"))
+			return
+		}
+		if errors.Is(err, db.ErrPasswordChanged) || errors.Is(err, db.ErrUserNotFound) {
+			writeErr(w, http.StatusUnauthorized, fmt.Errorf("account credentials changed — please sign in again"))
+			return
+		}
 		writeSafeErr(w, http.StatusInternalServerError, u, err, "failed to update password")
 		return
 	}
@@ -490,6 +564,7 @@ func (s *Server) handleInspectAuthInvite(w http.ResponseWriter, r *http.Request)
 		Token string `json:"token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.recordAuthFailure(r)
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
 		return
 	}
@@ -538,15 +613,18 @@ func (s *Server) handleAcceptAuthInvite(w http.ResponseWriter, r *http.Request) 
 		DisplayName string `json:"display_name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		ipFailed = true
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
 		return
 	}
 	req.Token = strings.TrimSpace(req.Token)
 	if req.Token == "" {
+		ipFailed = true
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invite token is required"))
 		return
 	}
 	if err := auth.ValidatePassword(req.Password); err != nil {
+		ipFailed = true
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -563,9 +641,11 @@ func (s *Server) handleAcceptAuthInvite(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	hash, err := auth.HashPasswordContext(r.Context(), req.Password)
+	hashCtx, cancelHash := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+	hash, err := auth.HashPasswordContext(hashCtx, req.Password)
+	cancelHash()
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if handleArgon2ContextErr(w, r, err) {
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("failed to secure password"))
@@ -583,8 +663,12 @@ func (s *Server) handleAcceptAuthInvite(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	_, rawSess, err := s.DB.CreateSession(row.ID, r.UserAgent(), db.DefaultSessionTTL)
+	_, rawSess, err := s.DB.CreateSessionForPasswordHash(row.ID, hash, r.UserAgent(), db.DefaultSessionTTL)
 	if err != nil {
+		if errors.Is(err, db.ErrUserNotFound) || errors.Is(err, db.ErrPasswordChanged) {
+			writeErr(w, http.StatusConflict, fmt.Errorf("account credentials changed — please sign in"))
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("failed to create session"))
 		return
 	}
@@ -729,9 +813,11 @@ func (s *Server) handleAdminSetUserPassword(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusNotFound, fmt.Errorf("user %q not found", id))
 		return
 	}
-	hash, err := auth.HashPasswordContext(r.Context(), req.Password)
+	hashCtx, cancelHash := context.WithTimeout(r.Context(), argon2AttemptTimeout)
+	hash, err := auth.HashPasswordContext(hashCtx, req.Password)
+	cancelHash()
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if handleArgon2ContextErr(w, r, err) {
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("failed to secure password"))

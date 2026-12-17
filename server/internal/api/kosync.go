@@ -137,8 +137,10 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 		dev = "KOReader"
 	}
 	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	var clientTimestamp time.Time
 	if req.Timestamp > 0 {
-		updatedAt = time.Unix(req.Timestamp, 0).UTC().Format(time.RFC3339Nano)
+		clientTimestamp = time.Unix(req.Timestamp, 0).UTC()
+		updatedAt = clientTimestamp.Format(time.RFC3339Nano)
 	}
 
 	updated, saved, err := s.DB.UpsertProgressIfNewer(db.ProgressRow{
@@ -164,7 +166,9 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 				"progress": saved,
 			})
 		}
-		s.recordLiveActivity(u.ID, book.Slug, saved.ChapterFile, saved.PositionMS, saved.Percentage, saved.Device, "reading")
+		if clientTimestamp.IsZero() || time.Now().UTC().Sub(clientTimestamp) <= s.liveActivityWindow() {
+			s.recordLiveActivity(u.ID, book.Slug, saved.ChapterFile, saved.PositionMS, saved.Percentage, saved.Device, "reading")
+		}
 	}
 	ts := time.Now().UTC().Unix()
 	if saved != nil && saved.UpdatedAt != "" {

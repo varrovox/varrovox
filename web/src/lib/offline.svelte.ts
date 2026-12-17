@@ -40,6 +40,7 @@ import {
   idbUpdateSyncOp,
   isIndexedDBAvailable,
   isOfflineDbDetached,
+  markOfflineDbDetached,
   normalizeOfflineUserId,
   setOfflineDbUser,
   type OfflineAudioEntry,
@@ -364,12 +365,20 @@ class OfflineManager {
           await setOfflineDbUser(hint);
         }
       }
+      // If a logout/401/invite flow detached offline storage before init completed, wait
+      // until setCurrentUser() attaches a verified user instead of treating the lock as
+      // unsupported IndexedDB.
+      if (isOfflineDbDetached()) {
+        return;
+      }
       await this.reloadIndex();
       await this.refreshPendingCount();
       await this.refreshStorageStats();
     } catch {
-      // IndexedDB unavailable (e.g. private browsing restrictions)
-      this.supported = false;
+      if (!isOfflineDbDetached()) {
+        // IndexedDB unavailable (e.g. private browsing restrictions)
+        this.supported = false;
+      }
     } finally {
       this.ready = true;
     }
@@ -1108,6 +1117,7 @@ class OfflineManager {
    * the IndexedDB handle without erasing the previous user's persisted offline data.
    */
   async detachSession(): Promise<void> {
+    markOfflineDbDetached();
     clearLastUserHintStorage();
     this.userVerifiedOnline = false;
     this.userVerifyPromise = null;

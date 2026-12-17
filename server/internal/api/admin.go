@@ -267,6 +267,14 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	users, _ := s.DB.ListUsers()
+	hideDefault := s.Auth != nil && s.Auth.Mode != "" && s.Auth.Mode != "none"
+	usersCount := 0
+	for _, u := range users {
+		if hideDefault && u.ID == model.DefaultUserID {
+			continue
+		}
+		usersCount++
+	}
 	pendingRequests, _ := s.DB.CountPendingBookRequests()
 	pendingMatches := 0
 	if ms, mErr := s.DB.ListMatchSuggestions("pending", ""); mErr == nil {
@@ -294,7 +302,7 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 		"unresolved_flags":       unresolvedFlags,
 		"unresolved_flags_count": unresolvedFlagsCount,
 		"library_stats":          libraryStats,
-		"users_count":            len(users),
+		"users_count":            usersCount,
 		"pending_requests_count": pendingRequests,
 		"pending_matches_count":  pendingMatches,
 		"system": map[string]any{

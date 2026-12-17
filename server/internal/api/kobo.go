@@ -505,10 +505,12 @@ func (s *Server) handleKoboPutState(w http.ResponseWriter, r *http.Request) {
 		}
 		chapterFile, posMS := db.PercentageToChapterPos(targetBook, pct)
 		updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+		var clientModified time.Time
 		for _, cand := range []string{st.CurrentBookmark.LastModified, st.LastModified} {
 			if cand != "" {
 				if t, err := time.Parse(time.RFC3339Nano, cand); err == nil {
-					updatedAt = t.UTC().Format(time.RFC3339Nano)
+					clientModified = t.UTC()
+					updatedAt = clientModified.Format(time.RFC3339Nano)
 					break
 				}
 			}
@@ -547,7 +549,7 @@ func (s *Server) handleKoboPutState(w http.ResponseWriter, r *http.Request) {
 			}
 			if saved.FinishedAt != "" {
 				s.clearLiveActivity(u.ID, targetBook.Slug)
-			} else {
+			} else if clientModified.IsZero() || time.Now().UTC().Sub(clientModified) <= s.liveActivityWindow() {
 				s.recordLiveActivity(u.ID, targetBook.Slug, saved.ChapterFile, saved.PositionMS, saved.Percentage, saved.Device, "reading")
 			}
 		}

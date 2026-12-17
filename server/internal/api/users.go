@@ -272,6 +272,10 @@ func (s *Server) handleUpsertUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, fmt.Errorf("user %q already exists", id))
 		return
 	}
+	if (s.Auth.IsEnvAdmin(id) || id == model.DefaultUserID) && req.Role != "" && req.Role != "admin" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("cannot change role of an env-pinned admin"))
+		return
+	}
 	role := req.Role
 	if role != "admin" {
 		role = "reader"

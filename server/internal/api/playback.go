@@ -318,13 +318,15 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		finishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	updatedAt := strings.TrimSpace(req.UpdatedAt)
+	var clientUpdatedTime time.Time
 	if updatedAt != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, updatedAt)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid updated_at timestamp (expected RFC3339)"))
 			return
 		}
-		updatedAt = parsed.UTC().Format(time.RFC3339Nano)
+		clientUpdatedTime = parsed.UTC()
+		updatedAt = clientUpdatedTime.Format(time.RFC3339Nano)
 	} else if req.OnlyIfNewer {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("updated_at is required when only_if_newer is true"))
 		return
@@ -363,6 +365,9 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		}
 		if saved.FinishedAt != "" {
 			s.clearLiveActivity(user.ID, slug)
+			return
+		}
+		if !clientUpdatedTime.IsZero() && time.Now().UTC().Sub(clientUpdatedTime) > s.liveActivityWindow() {
 			return
 		}
 		mode := "reading"
@@ -482,6 +487,12 @@ func (s *Server) handleCreateAnnotation(w http.ResponseWriter, r *http.Request) 
 	if req.Kind != "highlight" && req.Kind != "bookmark" && req.Kind != "pronunciation_flag" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid annotation kind %q", req.Kind))
 		return
+	}
+	if req.Kind == "pronunciation_flag" {
+		if bookRow, err := s.DB.GetBook(slug); err == nil && bookRow != nil && (bookRow.AudioSource == "imported" || !bookRow.HasEPUB || bookRow.IsLegacy) {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("pronunciation flags are only supported for AI-narrated books"))
+			return
+		}
 	}
 	sentID := strings.TrimSpace(req.SentenceID)
 	if sentID == "" {

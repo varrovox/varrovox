@@ -91,7 +91,7 @@ make build                       # compiles web/ SPA (embedded into Go) -> bin/v
 
 Run the always-on server on a low-power NAS or mini-PC and transparently offload Kokoro chapter rendering to a faster workstation or Mac laptop—with automatic fallback to the local worker whenever the remote machine sleeps or disconnects.
 
-1. Set a random secret `VARROVOX_WORKER_TOKEN` on the server (when unset, `/worker/*` stays disabled / `404`). If the server runs under default [docker-compose.yml](docker-compose.yml) (which binds `127.0.0.1:8080`), expose port `8080` on your LAN/Tailscale IP or reverse-proxy `/worker/*` over HTTPS so the remote worker can reach it.
+1. Set a random secret `VARROVOX_WORKER_TOKEN` on the server (when unset, `/worker/*` stays disabled / `404`). Default [docker-compose.yml](docker-compose.yml) publishes port `8080` on the host; for bare-metal `varrovox-server` (which binds `127.0.0.1:8080` by default) or loopback-bound Docker setups, expose port `8080` on your LAN/Tailscale IP or reverse-proxy `/worker/*` over HTTPS so the remote worker can reach it.
 2. On the faster machine, install **Python 3.12** (`uv`), **`ffmpeg`**, and **`espeak-ng`**, clone the repo, and set up `.venv` (`uv sync --extra mlx` on Apple Silicon or `uv sync` elsewhere, plus `uv run python -m spacy download en_core_web_sm`). Then start the outbound pull-based agent:
 
 ```bash
@@ -114,7 +114,7 @@ uv run varrovox agent \
 make install-cli                 # installs bin/vv to ~/.local/bin/vv (ensure ~/.local/bin is on your PATH)
 ```
 
-Create a revocable `read` or `write` Personal API Token (`vv_...`) in the web UI (**Manage → API tokens**), then initialize a profile:
+Create a revocable `read` or `write` Personal API Token (`vv_...`) in the web UI (**Admin → System**, or on phones **Manage → Admin dashboard → System**), then initialize a profile:
 
 ```bash
 vv config init --profile home --url https://books.example.com --token-stdin
@@ -142,9 +142,9 @@ By default (`VARROVOX_AUTH_MODE=auto`), `varrovox-server` starts with **built-in
 - **Operator password recovery:** Reset any user’s password (and sign out their sessions) directly from the server or container:
 
 ```bash
-docker exec -it varrovox varrovox-server --reset-password <username-or-email>
+docker compose exec varrovox varrovox-server --reset-password <username-or-email>
 # Or create/promote an admin account:
-docker exec -it varrovox varrovox-server --create-admin <username-or-email>
+docker compose exec varrovox varrovox-server --create-admin <username-or-email>
 ```
 
 - **Cloudflare Access (`VARROVOX_CF_ACCESS_TEAM_DOMAIN` + `VARROVOX_CF_ACCESS_AUD`):** Auto-selected when both vars are set. Cryptographically verifies RS256 `Cf-Access-Jwt-Assertion` / `CF_Authorization` JWTs against Cloudflare's JWKS endpoint.
@@ -172,6 +172,7 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 | `VARROVOX_ADDR` | `127.0.0.1:8080` (`:8080` in Docker) | HTTP listen address |
 | `VARROVOX_AUTH_MODE` | `auto` (`local` unless SSO vars set) | Authentication mode: `auto`, `local`, `cloudflare`, `proxy`, or `none` |
 | `VARROVOX_INITIAL_ADMIN_USER` | `""` | Optional first-boot local admin username/email (pair with `VARROVOX_INITIAL_ADMIN_PASSWORD` or `_PASSWORD_FILE`) |
+| `VARROVOX_TRUSTED_PROXIES` | loopback | Comma-separated proxy IPs/CIDRs trusted for `X-Forwarded-*` headers (`Secure` cookies, rate limiting, `proxy` auth) |
 | `VARROVOX_PUBLIC_URL` | `""` | Optional canonical `http(s)` origin (e.g. `https://books.example.com`) pinning OPDS/Kobo/sync URLs instead of relying on proxy `X-Forwarded-Host` |
 | `VARROVOX_SOURCE_URL` | `https://github.com/varrovox/varrovox` | Optional `http(s)` URL for the UI **Source** link (set this to your own repository if hosting a modified build under AGPLv3 §13) |
 | `VARROVOX_DATA_DIR` | `""` (`/data` in Docker) | When set, stores SQLite DB, `books/`, `lexicons/`, and `cache/` together under one directory (otherwise repo root + `./data/varrovox.db`) |
@@ -183,6 +184,7 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 | `VARROVOX_WATCH_DIR` | `""` | Inbox folder for automatic ebook/document import |
 | `VARROVOX_EXPORT_M4B_DIR` / `VARROVOX_EXPORT_READALOUD_DIR` | `""` | Outbound eject folders for `.m4b` / Readaloud `.epub` |
 | `VARROVOX_DEVICE` | auto | Force TTS/alignment accelerator (`mlx`, `cuda`, `xpu`, `mps`, `cpu`) |
+| `VARROVOX_XPU_MEMORY_FRACTION` | `0.80` | Intel Arc XPU PyTorch VRAM allocator cap (`0.1`–`1.0`, or `unlimited`/`off` to disable) |
 | `VARROVOX_WORKER_IDLE` | `5m` | Idle timeout before unloading the local Python worker |
 | `VARROVOX_WORKER_TOKEN` | `""` | Shared bearer token enabling `/worker/*` for `varrovox agent` |
 | `VARROVOX_LLM_PROVIDER` | `local` | Auto-Prep backend (`local`, `anthropic`, `openai`, or `off`) |
@@ -257,6 +259,6 @@ Copyright (C) 2026 Varrovox contributors.
 
 Varrovox is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`). See [LICENSE](LICENSE) for the full license text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party software, model, and container runtime notices.
 
-> **Hosting modified versions (AGPLv3 §13):** If you modify Varrovox and run it over a network for other users, AGPLv3 §13 requires prominently offering your modified Corresponding Source to those users. Set `VARROVOX_SOURCE_URL` to your public source repository URL (or update the footer link in `web/src/shell/ManageSheet.svelte`) so the web UI's **Source** link points to your modified source.
+> **Hosting modified versions (AGPLv3 §13):** If you modify Varrovox and run it over a network for other users, AGPLv3 §13 requires prominently offering your modified Corresponding Source to those users. Set `VARROVOX_SOURCE_URL` to your public source repository URL (or update the footer links in `web/src/shell/ManageSheet.svelte` and `web/src/screens/admin/AdminSystem.svelte`) so the web UI's **Source** link points to your modified source.
 
 Built with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), [Misaki](https://github.com/hexgrad/misaki), [espeak-ng](https://github.com/espeak-ng/espeak-ng), [FFmpeg](https://ffmpeg.org), [PyTorch](https://pytorch.org), [Hugging Face Transformers](https://github.com/huggingface/transformers) (`wav2vec2-base-960h`, `ModernBERT-base-zeroshot-v2.0`, optional [CharsiuG2P](https://huggingface.co/charsiu/g2p_multilingual_byT5_tiny_16_layers_100) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), [foliate-js](https://github.com/johnfactotum/foliate-js), [Svelte 5](https://svelte.dev), and [modernc.org/sqlite](https://gitlab.com/cznic/sqlite). Local Auto-Prep and discovery optionally retrieve data from [WikiPron](https://github.com/CUNY-CL/wikipron), [ipa-dict](https://github.com/open-dict-data/ipa-dict), [Wikipedia](https://www.wikipedia.org) & [Wiktionary](https://www.wiktionary.org) ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), [Project Gutenberg](https://www.gutenberg.org), and [Open Library](https://openlibrary.org).

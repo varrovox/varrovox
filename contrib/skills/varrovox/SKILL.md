@@ -19,7 +19,7 @@ vv whoami
 - Global flags (`--profile`, `--url`, `--json`, `--fields`, `--dry-run`, `--quiet`) work **anywhere** before `--`.
 - Predictable exit codes: `0` ok, `1` error, `2` usage, `3` auth/permission (including read-only token or Cloudflare Access login block), `4` not found, `5` conflict/precondition (e.g. external EPUB needs `vv books prepare`), `6` async job failed/cancelled under `--wait`.
 
-If no profile is configured yet, create an API token in the Varrovox web UI (**Manage → API tokens**) and run:
+If no profile is configured yet, create an API token in the Varrovox web UI (**Admin → System**, or on phones **Manage → Admin dashboard → System**) and run:
 
 ```bash
 vv config init --profile home --url https://books.example.com --token-stdin
@@ -49,7 +49,7 @@ Fetch full details (`vv books get <slug>`) only for the specific books you are w
 - Always preview destructive or bulk actions with `--dry-run` first (`books delete`, `books bulk`, `books update`, `series merge`, `series set-books`, `authors merge`, `authors swap-narrator`, `libraries reorganize`, `lexicon set/remove`, `users upsert/delete`).
 - `vv series merge <from> --into <to>` and `vv authors merge <from> --into <to>` keep `--into` and delete `<from>`. Double-check direction with `--dry-run`.
 - `vv users upsert` preserves omitted fields for existing users, so partial edits will not wipe a child's shelf tags. Always verify with `--dry-run` first.
-- API tokens cannot access `/api/me/sync` or create/revoke tokens; those remain interactive-session-only in the web UI.
+- API tokens cannot access `/api/me/sync`, `/api/auth/*`, `/api/users/{id}/invite|password|sessions`, or create/revoke tokens; those remain interactive-session-only in the web UI.
 
 ---
 

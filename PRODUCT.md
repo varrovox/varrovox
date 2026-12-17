@@ -46,8 +46,8 @@ A lean, files-first, self-hosted library ("Plex for digital books") that combine
 - **External files are read-only:** Mounted library folders are never modified or deleted (except explicit opt-in atomic `.m4b` publishing to a `:rw` target). Manual metadata edits are locked against rescans.
 - **Strict Content Security Policy:** `foliate-js` renders EPUBs in same-origin `blob:` iframes requiring scripts in sandbox, so the server's `Content-Security-Policy` (`script-src 'self'`, no `'unsafe-inline'`, `blob:`, or `data:`) is the sole barrier preventing EPUB JavaScript from executing as the signed-in user. No inline `<script>` tags may be added to the SPA entry HTML.
 - **Zero external runtime dependencies in the web app:** Embedded static SPA inside the Go binary; works offline and on private LANs without CDNs, external fonts, or third-party analytics.
-- **PWA service worker pass-through:** `/api/*` and non-GET requests bypass service worker interception so Cloudflare Access cookies, HTTP 206 audio range streaming, and SSE stay reliable.
-- **Terminology:** Plain, user-facing language in sentence case—no environment variable names (such as `VARROVOX_*` or `E2A_*`) or internal schema identifiers in UI copy. Standard UI labels: **Narration studio** for the studio view, and **More** as the top-bar / book-sheet entry label for non-admin readers.
+- **PWA service worker pass-through:** `/api/*`, `/worker/*`, `/opds/*`, `/kosync/*`, `/kobo/*`, `/cdn-cgi/*`, and non-GET requests bypass service worker interception so auth cookies, HTTP 206 audio range streaming, and SSE stay reliable.
+- **Terminology:** Plain, user-facing language in sentence case—no environment variable names (such as `VARROVOX_*` or `E2A_*`) or internal schema identifiers in UI copy. Standard UI labels: **Narration studio** for the studio view, **Admin** for the desktop operator workspace, and **More** as the personal/quick-actions sheet entry label (desktop top bar for all users; phone top bar and book sheet for non-admin readers).
 
 ## Brand Commitments
 

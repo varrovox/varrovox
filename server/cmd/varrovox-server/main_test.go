@@ -146,4 +146,35 @@ func TestRunAccountCLIResetPasswordAndCreateAdmin(t *testing.T) {
 	if ok, _ := auth.VerifyPassword("bob-admin-pass", bob.PasswordHash); !ok {
 		t.Fatal("bob new password did not verify")
 	}
+
+	// Existing external/SSO user IDs (e.g. apostrophe or OAuth sub) must still work with --reset-password / --create-admin.
+	extID := "google-oauth2|12345"
+	if err := database.UpsertUser(db.UserRow{ID: extID, DisplayName: "OAuth User", Role: "reader"}); err != nil {
+		t.Fatal(err)
+	}
+	database.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runAccountCLIWithIO(dbPath, extID, "", strings.NewReader("oauth-reset-pass\n"), &out, &errBuf); code != 0 {
+		t.Fatalf("--reset-password on external SSO user exit %d: %s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runAccountCLIWithIO(dbPath, "", extID, strings.NewReader("oauth-admin-pass\n"), &out, &errBuf); code != 0 {
+		t.Fatalf("--create-admin promote external SSO user exit %d: %s", code, errBuf.String())
+	}
+
+	database, err = db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	extUser, err := database.GetUser(extID)
+	if err != nil || extUser == nil || extUser.Role != "admin" {
+		t.Fatalf("expected external user promoted to admin, got %+v err=%v", extUser, err)
+	}
+	if ok, _ := auth.VerifyPassword("oauth-admin-pass", extUser.PasswordHash); !ok {
+		t.Fatal("external user admin password did not verify")
+	}
 }

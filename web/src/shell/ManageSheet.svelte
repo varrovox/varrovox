@@ -221,8 +221,7 @@
         {#if onSignOut}
           <ListRow
             title="Sign out"
-            subtitle={isOffline ? 'Reconnect to sign out' : undefined}
-            disabled={isOffline}
+            subtitle={isOffline ? 'Locks this device now; clears server session when back online' : undefined}
             onclick={() => run(onSignOut)}
           >
             {#snippet leading()}<Icon name="log-out" size="md" />{/snippet}

@@ -66,9 +66,11 @@ type Server struct {
 	bgCtx               context.Context
 	bgCancel            context.CancelFunc
 	bgWg                sync.WaitGroup
-	setupMu             sync.Mutex
-	authLimiter         *authFailureLimiter
-	accountLimiter      *authFailureLimiter
+	setupMu               sync.Mutex
+	authLimiter           *authFailureLimiter
+	ipAccountLimiter      *authFailureLimiter
+	accountLimiter        *authFailureLimiter
+	passwordChangeLimiter *authFailureLimiter
 	liveActivityMu      sync.Mutex
 	liveActivity        map[string]liveActivityEntry
 	liveActivityLastPub map[string]time.Time
@@ -145,8 +147,10 @@ func New(cfg config.Config, database *db.DB, lib *library.Service, w worker.Conv
 		inflightGutenberg: map[int]bool{},
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
-		authLimiter:       newAuthFailureLimiter(),
-		accountLimiter:    newAuthFailureLimiterWithLimit(authFailureWindow, accountFailureMaxAttempts),
+		authLimiter:           newAuthFailureLimiter(),
+		ipAccountLimiter:      newAuthFailureLimiterWithLimit(authFailureWindow, ipAccountFailureMaxAttempts),
+		accountLimiter:        newAuthFailureLimiterWithLimit(authFailureWindow, accountFailureMaxAttempts),
+		passwordChangeLimiter: newAuthFailureLimiterWithLimit(authFailureWindow, passwordChangeFailureMaxAttempts),
 	}
 	if jm != nil {
 		jm.MetadataEnricher = func(ctx context.Context, params map[string]any, updateProgress func(int, string)) (any, error) {
@@ -203,6 +207,7 @@ const (
 		"connect-src 'self' blob: data:; frame-src 'self' blob:; worker-src 'self'; " +
 		"object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 
+	maxAuthBodyBytes      = 16 << 10  // Auth & credential JSON bodies (login, setup, invites, passwords)
 	maxJSONBodyBytes      = 8 << 20   // JSON API bodies (scripts, lexicons, annotations)
 	maxChapterUploadBytes = 512 << 20 // Remote worker chapter M4A + metadata upload
 	maxUploadBytes        = 512 << 20 // EPUB upload
@@ -223,13 +228,17 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		cleanAPIPath := path.Clean(r.URL.Path)
 		if r.Body != nil && r.Body != http.NoBody {
 			limit := int64(maxJSONBodyBytes)
-			if r.URL.Path == "/api/books/import" {
+			if strings.HasPrefix(cleanAPIPath, "/api/auth/") ||
+				(strings.HasPrefix(cleanAPIPath, "/api/users/") && (strings.HasSuffix(cleanAPIPath, "/password") || strings.HasSuffix(cleanAPIPath, "/invite"))) {
+				limit = maxAuthBodyBytes
+			} else if cleanAPIPath == "/api/books/import" {
 				limit = maxUploadBytes
-			} else if strings.HasPrefix(r.URL.Path, "/api/uploads/") && strings.HasSuffix(r.URL.Path, "/chunk") {
+			} else if strings.HasPrefix(cleanAPIPath, "/api/uploads/") && strings.HasSuffix(cleanAPIPath, "/chunk") {
 				limit = maxChunkBytes
-			} else if strings.HasPrefix(r.URL.Path, "/worker/leases/") && strings.HasSuffix(r.URL.Path, "/result") {
+			} else if strings.HasPrefix(cleanAPIPath, "/worker/leases/") && strings.HasSuffix(cleanAPIPath, "/result") {
 				limit = maxChapterUploadBytes
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
@@ -253,7 +262,6 @@ func (s *Server) Handler() http.Handler {
 		// /api/auth/status, /api/auth/setup, /api/auth/login, /api/auth/logout, /api/auth/invite/*).
 		// Static SPA assets (/, manifest, icons, JS/CSS) stay accessible so the login UI renders
 		// and iOS PWA icon/manifest fetches (which omit cookies) always succeed.
-		cleanAPIPath := path.Clean(r.URL.Path)
 		if strings.HasPrefix(cleanAPIPath, "/api/") && !isPublicAuthAPIPath(cleanAPIPath) {
 			rateLimitAuth := s.shouldRateLimitAuth(r)
 			if rateLimitAuth && !s.checkAuthRateLimit(w, r) {
@@ -269,6 +277,7 @@ func (s *Server) Handler() http.Handler {
 			}
 			if user.SessionRefreshed {
 				if c, cerr := r.Cookie(auth.SessionCookieName); cerr == nil && strings.TrimSpace(c.Value) != "" {
+					w.Header().Set("Cache-Control", "private, no-store")
 					s.setSessionCookie(w, r, c.Value, db.DefaultSessionTTL)
 				}
 			}

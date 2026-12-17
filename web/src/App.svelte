@@ -164,6 +164,11 @@
       adminRef?.reloadPeople(true);
     },
     onAdminOverviewReload: () => adminRef?.reloadOverview(true),
+    onAuthExpired: () => {
+      if (nav.route.name !== 'invite') {
+        nav.replaceCurrentRoute('/');
+      }
+    },
   });
 
   let route = $derived(nav.route);

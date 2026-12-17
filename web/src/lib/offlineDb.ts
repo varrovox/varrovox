@@ -138,6 +138,11 @@ export function isOfflineDbDetached(): boolean {
   return dbDetached;
 }
 
+/** Synchronously mark offline IndexedDB access locked before async handle cleanup runs. */
+export function markOfflineDbDetached(): void {
+  dbDetached = true;
+}
+
 /**
  * Detach and close the active IndexedDB handle without deleting stored records so an
  * expired session on a shared device cannot read or delete the previous user's offline data.

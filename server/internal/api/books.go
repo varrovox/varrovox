@@ -128,7 +128,7 @@ func (s *Server) handleImportBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dstPath := dst.Name()
-	_, copyErr := io.Copy(dst, file)
+	written, copyErr := io.Copy(dst, file)
 	closeErr := dst.Close()
 	if copyErr != nil {
 		_ = os.Remove(dstPath)
@@ -143,6 +143,11 @@ func (s *Server) handleImportBook(w http.ResponseWriter, r *http.Request) {
 	if closeErr != nil {
 		_ = os.Remove(dstPath)
 		writeErr(w, http.StatusInternalServerError, closeErr)
+		return
+	}
+	if written == 0 {
+		_ = os.Remove(dstPath)
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("uploaded file is empty"))
 		return
 	}
 

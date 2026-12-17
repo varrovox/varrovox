@@ -383,7 +383,7 @@ func runAccountCLIWithIO(dbPath, resetUser, createAdmin string, stdin io.Reader,
 	defer database.Close()
 
 	if resetUser != "" {
-		id, err := auth.ValidateUserID(resetUser)
+		id, err := auth.ValidateExternalUserID(resetUser)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 2
@@ -419,10 +419,21 @@ func runAccountCLIWithIO(dbPath, resetUser, createAdmin string, stdin io.Reader,
 		return 0
 	}
 
-	id, err := auth.ValidateUserID(createAdmin)
+	id, err := auth.ValidateExternalUserID(createAdmin)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
+	}
+	existing, err := database.GetUser(id)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: lookup user: %v\n", err)
+		return 1
+	}
+	if existing == nil {
+		if id, err = auth.ValidateUserID(createAdmin); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 2
+		}
 	}
 	pw, err := readPasswordFromReader(stdin, stderr, fmt.Sprintf("Password for admin %s: ", id))
 	if err != nil {
@@ -436,11 +447,6 @@ func runAccountCLIWithIO(dbPath, resetUser, createAdmin string, stdin io.Reader,
 	hash, err := auth.HashPassword(pw)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	existing, err := database.GetUser(id)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: lookup user: %v\n", err)
 		return 1
 	}
 	if existing != nil {

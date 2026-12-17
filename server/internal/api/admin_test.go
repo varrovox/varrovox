@@ -352,4 +352,47 @@ func TestAdminDashboardAccessPrivacyAndLiveActivity(t *testing.T) {
 	if stats.TotalBooks != 5 || stats.SyncedBooks != 2 || stats.ReadyToSyncBooks != 1 || stats.EbookOnlyBooks != 1 || stats.AudioOnlyBooks != 1 {
 		t.Fatalf("unexpected format stats: %+v", stats)
 	}
+
+	// 8. Pronunciation flags are rejected on imported/legacy books; demoting env-pinned admin returns 400;
+	// users_count hides legacy default user in proxy mode; historical offline progress doesn't populate active_now.
+	if rec := reqAs("alice@example.com", http.MethodPost, "/api/books/paired-unsynced/annotations", map[string]any{
+		"kind":        "pronunciation_flag",
+		"sentence_id": "p001-s0001",
+		"quote_text":  "test",
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for pronunciation_flag on imported book, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := reqAs("admin@example.com", http.MethodPut, "/api/users", map[string]any{
+		"id":           "admin@example.com",
+		"display_name": "Admin",
+		"role":         "reader",
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when demoting env-pinned admin, got %d %s", rec.Code, rec.Body.String())
+	}
+	_ = database.UpsertUser(db.UserRow{ID: model.DefaultUserID, DisplayName: "Local Admin", Role: "admin"})
+	dashRec2 := reqAs("admin@example.com", http.MethodGet, "/api/admin/dashboard", nil)
+	if dashRec2.Code != http.StatusOK {
+		t.Fatalf("dashboard2: %d", dashRec2.Code)
+	}
+	var dash2 struct {
+		UsersCount int `json:"users_count"`
+	}
+	if err := json.Unmarshal(dashRec2.Body.Bytes(), &dash2); err != nil {
+		t.Fatal(err)
+	}
+	if dash2.UsersCount != 2 {
+		t.Fatalf("expected users_count=2 (excluding hidden default user), got %d", dash2.UsersCount)
+	}
+	oldTS := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	if rec := reqAs("alice@example.com", http.MethodPut, "/api/books/hobbit/progress", map[string]any{
+		"chapter_file":  "01-ch1.md",
+		"position_ms":   5000,
+		"updated_at":    oldTS,
+		"only_if_newer": true,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("historical progress put failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := srv.snapshotActiveNow(); len(got) != 0 {
+		t.Fatalf("expected historical offline progress not to populate active_now, got %+v", got)
+	}
 }

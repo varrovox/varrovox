@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"path"
 	"strings"
 	"sync"
 
@@ -267,15 +268,30 @@ func (a *Authenticator) authenticateSession(r *http.Request) (User, error) {
 		return User{}, errors.New("session user no longer exists")
 	}
 	var sessionRefreshed bool
-	if nextExp, touched := a.DB.TouchSession(sess.ID, row.ID, db.DefaultSessionTTL); touched && nextExp > 0 {
-		expUnix = nextExp
-		sessionRefreshed = true
+	if !isImmutableBookAssetPath(r.URL.Path) {
+		if nextExp, touched := a.DB.TouchSession(sess.ID, row.ID, db.DefaultSessionTTL); touched && nextExp > 0 {
+			expUnix = nextExp
+			sessionRefreshed = true
+		}
 	}
 	u := a.UserFromRow(row)
 	u.SessionID = sess.ID
 	u.SessionRefreshed = sessionRefreshed
 	u.ExpiresAt = expUnix
 	return u, nil
+}
+
+// isImmutableBookAssetPath identifies cacheable book asset routes (/cover, /epub/file, /audio/*)
+// where sliding session cookie refreshes should be deferred to the next dynamic API call so
+// Set-Cookie is never attached to long-cached asset responses.
+func isImmutableBookAssetPath(rawPath string) bool {
+	p := path.Clean(rawPath)
+	if !strings.HasPrefix(p, "/api/books/") {
+		return false
+	}
+	return strings.HasSuffix(p, "/cover") ||
+		strings.HasSuffix(p, "/epub/file") ||
+		strings.Contains(p, "/audio/")
 }
 
 // LocalSetupState reports whether a local-auth server still needs initial admin setup

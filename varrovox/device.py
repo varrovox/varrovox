@@ -195,6 +195,33 @@ def configure_xpu_memory_limits(device: str | None = None) -> float | None:
     return None
 
 
+_FATAL_ACCELERATOR_MARKERS = (
+    "level_zero",
+    "ur_result_error_",
+    "ze_result_error_",
+    "pi_error_",
+    "xpu out of memory",
+    "xpu error",
+    "cuda error:",
+    "cuda out of memory",
+    "cublas_status_",
+    "cudnn_status_",
+    "mps backend out of memory",
+    "mtlcommandbuffer",
+    "[metal]",
+    "metal::",
+    "command buffer execution failed",
+    "outofmemoryerror",
+)
+
+
+def is_fatal_accelerator_error(err_msg: str) -> bool:
+    """Return True when an error string indicates a GPU/accelerator runtime failure that may
+    leave the driver context wedged until the model/context is unloaded or the worker restarts."""
+    lower = (err_msg or "").lower()
+    return any(marker in lower for marker in _FATAL_ACCELERATOR_MARKERS)
+
+
 def hf_download_cached(repo_id: str, filename: str) -> str:
     """Download a single HuggingFace Hub file, preferring the local cache without network traffic."""
     from huggingface_hub import hf_hub_download

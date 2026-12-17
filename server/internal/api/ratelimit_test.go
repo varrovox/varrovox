@@ -30,3 +30,15 @@ func TestAuthFailureLimiterSprayCannotEvictLockedOutBucket(t *testing.T) {
 		t.Fatal("locked-out admin bucket was evicted by spray traffic")
 	}
 }
+
+func TestBoundRateLimitKeyHashesOversizedKeys(t *testing.T) {
+	short := boundRateLimitKey("  Alice@Example.com ")
+	if short != "alice@example.com" {
+		t.Fatalf("expected normalized short key, got %q", short)
+	}
+	huge := string(make([]byte, 4096))
+	bounded := boundRateLimitKey(huge)
+	if len(bounded) > maxRateLimitKeyBytes {
+		t.Fatalf("expected bounded key <= %d bytes, got %d", maxRateLimitKeyBytes, len(bounded))
+	}
+}

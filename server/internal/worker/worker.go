@@ -753,6 +753,9 @@ func isFatalAcceleratorError(errMsg string) bool {
 		"cudnn_status_",
 		"mps backend out of memory",
 		"mtlcommandbuffer",
+		"[metal]",
+		"metal::",
+		"command buffer execution failed",
 		"outofmemoryerror",
 	} {
 		if strings.Contains(lower, marker) {
