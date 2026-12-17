@@ -51,6 +51,8 @@ export const ICON_NAMES = [
   'copy',
   'share',
   'key',
+  'lock',
+  'log-out',
 ] as const;
 
 export type IconName = (typeof ICON_NAMES)[number];
@@ -287,5 +289,14 @@ export const ICON_SHAPES: Record<IconName, readonly IconShape[]> = {
     { tag: 'path', attrs: { d: 'm11.4 12.6 8.1-8.1' } },
     { tag: 'path', attrs: { d: 'm16.5 7.5 2.5 2.5' } },
     { tag: 'path', attrs: { d: 'm19 5 2 2' } },
+  ],
+  lock: [
+    { tag: 'rect', attrs: { x: '5', y: '11', width: '14', height: '9.5', rx: '2' } },
+    { tag: 'path', attrs: { d: 'M8.5 11V8a3.5 3.5 0 0 1 7 0v3' } },
+  ],
+  'log-out': [
+    { tag: 'path', attrs: { d: 'M10 4.5H6a1.5 1.5 0 0 0-1.5 1.5v12A1.5 1.5 0 0 0 6 19.5h4' } },
+    { tag: 'path', attrs: { d: 'm15 8 4.5 4-4.5 4' } },
+    { tag: 'path', attrs: { d: 'M19.5 12H10' } },
   ],
 };

@@ -25,7 +25,7 @@ Varrovox unifies DRM-free ebooks, human-narrated audiobooks, and locally synthes
 - **Kokoro-82M Synthesis & Narration Studio:** Fast local TTS with `pred_dur` synthesis-time alignment (auto-selecting Apple Silicon **MLX** ~65× RT → **CUDA** → **Intel Arc XPU** → **MPS** → **CPU**), deterministic G2P pre-flight scanning, shared & per-book TOML lexicons, local non-LLM Auto-Prep (WikiPron + Wikipedia/Wiktionary IPA + ModernBERT heteronym disambiguation + optional neural G2P), and optional BYO-key LLM Auto-Prep.
 - **Multi-Format & Public-Domain Ingest:** Upload `.epub`, `.azw3`, `.kf8`, `.mobi`, `.fb2`, `.docx`, `.md`, `.txt`, `.html`, `.rtf`, or layout-aware `.pdf` (converted to EPUB3), auto-import via watch folder, or 1-click import from **Project Gutenberg**.
 - **Eject Anywhere & E-Reader Sync:** Original files stay immutable and book state lives in plain files on disk. Export standard `.m4b`, per-chapter `.mp3`, or **Readaloud EPUB3 (Media Overlays / SMIL)** for Thorium and Storyteller; built-in **OPDS**, **KOReader KoSync**, and **selective Kobo Sync**.
-- **Family Multi-User & Automation:** Cloudflare Access RS256 JWT or reverse-proxy header auth, admin vs. reader roles, private per-user progress/annotations, tag-based access shelves (`kids`, `family`), household book requests, and the **`vv` control CLI** backed by scoped Personal API Tokens (`vv_...`).
+- **Family Multi-User & Automation:** Built-in username/email + password accounts enabled by default (Argon2id + SQLite sessions, first-run setup wizard, one-time family invite/reset links with no SMTP required), optional Cloudflare Access RS256 JWT or Authelia/Authentik/Tailscale reverse-proxy header auth, admin vs. reader roles, private per-user progress/annotations, tag-based access shelves (`kids`, `family`), household book requests, and the **`vv` control CLI** backed by scoped Personal API Tokens (`vv_...`).
 
 ---
 
@@ -77,7 +77,7 @@ make build                       # compiles web/ SPA (embedded into Go) -> bin/v
 ./bin/varrovox-server            # binds 127.0.0.1:8080 by default -> open http://localhost:8080
 ```
 
-> **Network binding:** `varrovox-server` defaults to `VARROVOX_ADDR=127.0.0.1:8080` on bare metal (Docker images set `VARROVOX_ADDR=:8080` while `docker-compose.yml` publishes `127.0.0.1:8080:8080`). To serve a trusted LAN directly, pass `VARROVOX_ADDR=:8080` or configure auth behind a reverse proxy / Cloudflare Tunnel below.
+> **Network binding:** `varrovox-server` defaults to `VARROVOX_ADDR=127.0.0.1:8080` on bare metal (Docker images set `VARROVOX_ADDR=:8080` with built-in sign-in enabled by default). Pass `VARROVOX_ADDR=:8080` on bare metal to serve your LAN, and bind loopback-only (`127.0.0.1:8080`) if you explicitly disable sign-in via `VARROVOX_AUTH_MODE=none`.
 
 > **Linux CPU / Intel Arc source builds:** On Linux `x86_64`, `uv sync` installs PyPI's CUDA-enabled PyTorch wheels (~3.5+ GB). For a smaller CPU-only or Intel Arc XPU `.venv`, install `torch` from `https://download.pytorch.org/whl/cpu` (or `/whl/xpu`) as shown in [Dockerfile](Dockerfile), then invoke `.venv/bin/varrovox ...` or `uv run --no-sync varrovox ...` so `uv run` does not re-sync PyPI's CUDA wheel from `uv.lock`.
 
@@ -134,7 +134,25 @@ vv jobs list
 
 ## Family Multi-User & Auth
 
-By default (`VARROVOX_AUTH_MODE=none`), `varrovox-server` runs in single-user local admin mode. To share one library across a household with private reading progress, private highlights/bookmarks, admin vs. reader roles, and shelf visibility (`kids`, `family`):
+By default (`VARROVOX_AUTH_MODE=auto`), `varrovox-server` starts with **built-in accounts (`local`)** enabled whenever no external SSO variables are configured:
+
+- **First-run setup:** Open Varrovox in your browser and create the first admin account (username or email + password). If you are upgrading from an older single-user database, setup offers to move your existing reading progress, notes, and collections onto the new admin account.
+- **Adding family members (no SMTP required):** In **Admin → People**, add household members with either a **one-time invite link** (so they choose their own password) or a password set directly (handy for kids’ tablets), choose their role (`admin` vs. `reader`), and optionally restrict them to shelves like `kids` or `family`.
+- **Headless / automated seeding:** Optionally pass `VARROVOX_INITIAL_ADMIN_USER` and `VARROVOX_INITIAL_ADMIN_PASSWORD` (or `VARROVOX_INITIAL_ADMIN_PASSWORD_FILE`) on first boot to create the initial admin non-interactively (skipped once accounts exist).
+- **Operator password recovery:** Reset any user’s password (and sign out their sessions) directly from the server or container:
+
+```bash
+docker exec -it varrovox varrovox-server --reset-password <username-or-email>
+# Or create/promote an admin account:
+docker exec -it varrovox varrovox-server --create-admin <username-or-email>
+```
+
+- **Cloudflare Access (`VARROVOX_CF_ACCESS_TEAM_DOMAIN` + `VARROVOX_CF_ACCESS_AUD`):** Auto-selected when both vars are set. Cryptographically verifies RS256 `Cf-Access-Jwt-Assertion` / `CF_Authorization` JWTs against Cloudflare's JWKS endpoint.
+- **Reverse-proxy header (`VARROVOX_TRUST_PROXY_USER_HEADER`):** Auto-selected when set—for Authelia, Authentik (`Remote-User`), or Tailscale (`Tailscale-User-Login`). Accepted from loopback by default; list proxy IPs/CIDRs in `VARROVOX_TRUSTED_PROXIES` (e.g., `172.18.0.0/16`) when running behind Docker/LAN proxies.
+- **No-login local mode (`VARROVOX_AUTH_MODE=none`):** Explicit opt-in for single-user local development or private loopback setups.
+- **Fail-closed startup:** The server refuses to start if Cloudflare Access or initial-admin env vars are half-configured or `VARROVOX_AUTH_MODE` is unrecognized, rather than silently downgrading to no-auth mode.
+
+Example Cloudflare Access configuration:
 
 ```bash
 export VARROVOX_ADDR="127.0.0.1:8080"
@@ -145,10 +163,6 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 ./bin/varrovox-server
 ```
 
-- **Cloudflare Access (`VARROVOX_CF_ACCESS_TEAM_DOMAIN` + `VARROVOX_CF_ACCESS_AUD`):** Cryptographically verifies RS256 `Cf-Access-Jwt-Assertion` / `CF_Authorization` JWTs against Cloudflare's JWKS endpoint.
-- **Reverse-proxy header (`VARROVOX_TRUST_PROXY_USER_HEADER`):** Alternative for Tailscale (`Tailscale-User-Login`), Authelia, or Authentik (`Remote-User`). Accepted from loopback by default; list proxy IPs/CIDRs in `VARROVOX_TRUSTED_PROXIES` (e.g., `172.18.0.0/16`) when running behind Docker/LAN proxies.
-- **Fail-closed startup:** The server refuses to start if Cloudflare Access is half-configured or `VARROVOX_AUTH_MODE` is unrecognized, rather than silently downgrading to single-user admin mode.
-
 ---
 
 ## Key Environment Variables
@@ -156,6 +170,8 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `VARROVOX_ADDR` | `127.0.0.1:8080` (`:8080` in Docker) | HTTP listen address |
+| `VARROVOX_AUTH_MODE` | `auto` (`local` unless SSO vars set) | Authentication mode: `auto`, `local`, `cloudflare`, `proxy`, or `none` |
+| `VARROVOX_INITIAL_ADMIN_USER` | `""` | Optional first-boot local admin username/email (pair with `VARROVOX_INITIAL_ADMIN_PASSWORD` or `_PASSWORD_FILE`) |
 | `VARROVOX_PUBLIC_URL` | `""` | Optional canonical `http(s)` origin (e.g. `https://books.example.com`) pinning OPDS/Kobo/sync URLs instead of relying on proxy `X-Forwarded-Host` |
 | `VARROVOX_SOURCE_URL` | `https://github.com/varrovox/varrovox` | Optional `http(s)` URL for the UI **Source** link (set this to your own repository if hosting a modified build under AGPLv3 §13) |
 | `VARROVOX_DATA_DIR` | `""` (`/data` in Docker) | When set, stores SQLite DB, `books/`, `lexicons/`, and `cache/` together under one directory (otherwise repo root + `./data/varrovox.db`) |

@@ -7,7 +7,9 @@ import {
   isNetworkError,
   jobKindLabel,
   parseJobParams,
+  setOnUnauthorized,
   type ActiveImportState,
+  type AuthMode,
   type AuthorSummary,
   type BookSummary,
   type ClearableJobStatus,
@@ -20,10 +22,46 @@ import {
 } from './api';
 import { covers } from './covers.svelte';
 import { computeAvailableGenres } from './genre';
-import { evictAllDetailCache, evictDetailCacheForBook } from './navMemory';
+import { evictAllDetailCache, evictDetailCacheForBook, viewStateCache } from './navMemory';
 import { offline } from './offline.svelte';
 import type { AppRoute } from './router';
 import type { RenamableKind } from './slugRenames';
+
+const LAST_AUTH_MODE_KEY = 'varrovox:last_auth_mode';
+const PENDING_LOGOUT_KEY = 'varrovox:pending_logout';
+
+function readStoredAuthMode(): AuthMode | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(LAST_AUTH_MODE_KEY);
+    if (raw === 'local' || raw === 'none' || raw === 'cloudflare' || raw === 'proxy') return raw;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAuthMode(mode: AuthMode): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(LAST_AUTH_MODE_KEY, mode);
+  } catch {}
+}
+
+function hasPendingLogout(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(PENDING_LOGOUT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setPendingLogout(pending: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (pending) localStorage.setItem(PENDING_LOGOUT_KEY, '1');
+    else localStorage.removeItem(PENDING_LOGOUT_KEY);
+  } catch {}
+}
 
 function parseEventJSON<T = any>(ev: MessageEvent): T | null {
   try {
@@ -64,6 +102,8 @@ export interface LibraryStoreOptions {
   onAdminOverviewReload?: () => void;
 }
 
+export type AuthGateState = 'loading' | 'none' | 'setup' | 'login' | 'recovery';
+
 export function createLibraryStore(opts: LibraryStoreOptions) {
   let books = $state<BookSummary[]>([]);
   let allGenres = $derived(computeAvailableGenres(books).map((g) => g.name));
@@ -72,6 +112,18 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   let authorsList = $state<AuthorSummary[]>([]);
   let booksLoaded = $state(false);
   let authExpired = $state(false);
+  let authMode = $state<AuthMode | null>(readStoredAuthMode());
+  let authGate = $state<AuthGateState>(
+    typeof navigator !== 'undefined' && !navigator.onLine
+      ? readStoredAuthMode() === 'local' && !offline.hasSavedUserHint()
+        ? 'login'
+        : 'none'
+      : 'loading'
+  );
+  let canMigrateDefault = $state(false);
+  let sessionEpoch = 0;
+  let signingOut = false;
+  let sseAuthProbing = false;
   let jobs = $state<JobRow[]>([]);
   let downloadingGutenbergIds = $state<Set<number>>(new Set());
   let downloadingRequestIds = $state<Set<string>>(new Set());
@@ -152,9 +204,12 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   function refreshJobs() {
+    if (authExpired || authGate !== 'none') return;
+    const epoch = sessionEpoch;
     api
       .listJobs()
       .then((res) => {
+        if (epoch !== sessionEpoch) return;
         jobs = res.jobs;
       })
       .catch(() => {});
@@ -228,8 +283,8 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     }
   }
 
-  function handleAuthExpired(e: any, silent = false) {
-    authExpired = true;
+  function clearSessionMemory() {
+    sessionEpoch++;
     disconnectSSE();
     void offline.detachSession();
     books = [];
@@ -242,48 +297,83 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     pendingMatches = 0;
     unresolvedFlags = 0;
     evictAllDetailCache();
+    viewStateCache.clear();
     covers.invalidate();
-    if (!silent) {
+  }
+
+  function handleAuthExpired(e: any, silent = false) {
+    const isLocal = (authMode ?? meta?.auth_mode) === 'local';
+    const wasAlreadyGated = isLocal ? authGate === 'login' : authExpired;
+    clearSessionMemory();
+    if (isLocal) {
+      authExpired = false;
+      authGate = 'login';
+      booksLoaded = true;
+      if (!silent && !wasAlreadyGated) {
+        opts.onNotify('Session expired — please sign in again', true);
+      }
+      return;
+    }
+    authExpired = true;
+    authGate = 'none';
+    booksLoaded = true;
+    if (!silent && !wasAlreadyGated) {
       opts.onNotify(e?.message || 'Sign-in required', true);
     }
   }
 
   async function loadOfflineFallback() {
-    if (authExpired) return;
+    if (authExpired || authGate !== 'none' || offline.isDetached) return;
+    const epoch = sessionEpoch;
     if (!meta) {
       const cachedMeta = await offline.getCachedServerMeta();
+      if (epoch !== sessionEpoch || offline.isDetached) return;
       if (cachedMeta) {
         meta = cachedMeta;
+        authMode = cachedMeta.auth_mode;
         await offline.setCurrentUser(cachedMeta.current_user?.id || 'default');
+        if (epoch !== sessionEpoch || offline.isDetached) return;
       }
     }
-    books = await offline.listOfflineBooksAsSummaries();
+    try {
+      const offlineSummaries = await offline.listOfflineBooksAsSummaries();
+      if (epoch !== sessionEpoch || offline.isDetached) return;
+      books = offlineSummaries;
+    } catch {
+      if (epoch === sessionEpoch) books = [];
+    }
   }
 
   async function refreshOrganization() {
-    if (offline.isOffline || authExpired) return;
+    if (offline.isOffline || authExpired || authGate !== 'none') return;
+    const epoch = sessionEpoch;
     const [sr, cr, ar] = await Promise.all([
       api.listSeries().catch(() => null),
       api.listCollections().catch(() => null),
       api.listAuthors().catch(() => null),
     ]);
+    if (epoch !== sessionEpoch) return;
     if (sr) seriesList = sr.series || [];
     if (cr) collectionsList = cr.collections || [];
     if (ar) authorsList = ar.authors || [];
   }
 
   async function refreshBooks() {
-    if (authExpired) return;
+    if (authExpired || authGate !== 'none') return;
+    const epoch = sessionEpoch;
     await offline.init();
+    if (epoch !== sessionEpoch) return;
     if (!offline.isOffline) {
       try {
         const res = await api.listBooks();
+        if (epoch !== sessionEpoch) return;
         authExpired = false;
         offline.setServerReachable(true);
         books = res.books;
         refreshOrganization().catch(() => {});
         return;
       } catch (e: any) {
+        if (epoch !== sessionEpoch) return;
         if (isAuthExpired(e)) {
           handleAuthExpired(e, false);
           return;
@@ -299,18 +389,22 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   async function refreshRequestsCount() {
-    if (offline.isOffline) return;
+    if (offline.isOffline || authExpired || authGate !== 'none') return;
+    const epoch = sessionEpoch;
     try {
       const res = await api.listRequests();
+      if (epoch !== sessionEpoch) return;
       pendingRequests = res.pending_count || 0;
     } catch {}
   }
 
   async function syncPendingOffline(silent = false, syncOpts?: { verifyUser?: boolean }) {
-    if (!navigator.onLine) return;
+    if (!navigator.onLine || authExpired || authGate !== 'none') return;
+    const epoch = sessionEpoch;
     const { syncedProgress, syncedAnnotations } = await offline.flushSyncQueue({
       verifyUser: syncOpts?.verifyUser,
     });
+    if (epoch !== sessionEpoch) return;
     if (!silent && (syncedProgress > 0 || syncedAnnotations > 0)) {
       opts.onNotify(formatOfflineSyncToast(syncedProgress, syncedAnnotations));
     }
@@ -320,14 +414,60 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     }
   }
 
+  function hasUsableOfflineSession(): boolean {
+    if (offline.isDetached) return false;
+    if (meta !== null) return true;
+    const storedMode = authMode ?? readStoredAuthMode();
+    if (storedMode === 'local') {
+      return offline.hasSavedUserHint();
+    }
+    return true;
+  }
+
   async function loadAll(silentOffline: boolean) {
+    const epoch = sessionEpoch;
     await offline.init();
+    if (epoch !== sessionEpoch) return;
     if (!navigator.onLine) {
       offline.setOnline(false);
+      if (!hasUsableOfflineSession()) {
+        authGate = 'login';
+        return;
+      }
+      authGate = 'none';
       await loadOfflineFallback();
       return;
     }
     try {
+      // Complete any deferred sign-out before checking authStatus so an offline sign-out can
+      // never silently re-authenticate the previous user on reconnect.
+      if (hasPendingLogout()) {
+        await api.authLogout();
+        setPendingLogout(false);
+        if (epoch !== sessionEpoch) return;
+      }
+
+      const status = await api.authStatus();
+      if (epoch !== sessionEpoch) return;
+      authMode = status.auth_mode;
+      writeStoredAuthMode(status.auth_mode);
+      canMigrateDefault = Boolean(status.can_migrate_default);
+      if (!status.authenticated) {
+        if (status.auth_mode === 'local') {
+          clearSessionMemory();
+          authExpired = false;
+          authGate = status.setup_required
+            ? 'setup'
+            : status.recovery_required
+              ? 'recovery'
+              : 'login';
+          return;
+        }
+        handleAuthExpired(new ApiError('Sign-in required', 401), silentOffline);
+        return;
+      }
+
+      authGate = 'none';
       const [b, j, m, sr, cr, ar] = await Promise.all([
         api.listBooks(),
         api.listJobs(),
@@ -336,7 +476,10 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
         api.listCollections().catch(() => null),
         api.listAuthors().catch(() => null),
       ]);
+      if (epoch !== sessionEpoch) return;
       authExpired = false;
+      authMode = m.auth_mode;
+      writeStoredAuthMode(m.auth_mode);
       offline.setServerReachable(true);
       books = b.books;
       jobs = j.jobs;
@@ -348,29 +491,88 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       pendingMatches = m.pending_matches_count ?? 0;
       unresolvedFlags = m.unresolved_flags_count ?? 0;
       await offline.cacheServerMeta(m);
+      if (epoch !== sessionEpoch) return;
+      connectSSE();
       const { syncedProgress, syncedAnnotations } = await offline.flushSyncQueue();
+      if (epoch !== sessionEpoch) return;
       if (syncedProgress > 0 || syncedAnnotations > 0) {
         if (syncedProgress > 0) evictAllDetailCache();
         const refreshed = await api.listBooks().catch(() => null);
+        if (epoch !== sessionEpoch) return;
         if (refreshed) books = refreshed.books;
         opts.onNotify(formatOfflineSyncToast(syncedProgress, syncedAnnotations));
       }
     } catch (e: any) {
+      if (epoch !== sessionEpoch) return;
       if (isAuthExpired(e)) {
         handleAuthExpired(e, silentOffline);
         return;
       }
       if (isNetworkError(e)) {
         offline.setServerReachable(false);
+        if (!hasUsableOfflineSession()) {
+          authGate = authGate === 'setup' || authGate === 'recovery' ? authGate : 'login';
+          if (!silentOffline) {
+            opts.onNotify('Server unreachable — check your connection and try again.', true);
+          }
+          return;
+        }
+        authGate = 'none';
         await loadOfflineFallback();
         if (!silentOffline && books.length === 0) {
           opts.onNotify('Offline — no books saved on this device yet.', true);
         }
         return;
       }
+      if (authGate === 'loading' && !hasUsableOfflineSession()) {
+        authGate = 'login';
+      } else if (authGate === 'loading') {
+        authGate = 'none';
+      }
       if (!silentOffline) {
         opts.onNotify(e.message || 'Failed to connect to server', true);
       }
+    }
+  }
+
+  async function completeLocalAuth() {
+    setPendingLogout(false);
+    // Synchronously wipe any prior user's memory, detail/view caches, offline handle, and SSE stream
+    // before loading the newly signed-in user (prevents cross-user SSE/UI leaks on invite switches).
+    clearSessionMemory();
+    authMode = 'local';
+    writeStoredAuthMode('local');
+    authExpired = false;
+    authGate = 'none';
+    canMigrateDefault = false;
+    booksLoaded = false;
+    await refreshAll(false);
+  }
+
+  async function signOut(): Promise<boolean> {
+    if (signingOut) return false;
+    signingOut = true;
+    const prevEpoch = sessionEpoch;
+    try {
+      let serverLoggedOut = false;
+      try {
+        await api.authLogout();
+        serverLoggedOut = true;
+        setPendingLogout(false);
+      } catch {
+        // Persist pending_logout so reconnect revokes the HttpOnly cookie before checking authStatus.
+        setPendingLogout(true);
+      }
+      clearSessionMemory();
+      await offline.detachSession();
+      authMode = 'local';
+      writeStoredAuthMode('local');
+      authExpired = false;
+      authGate = 'login';
+      booksLoaded = true;
+      return serverLoggedOut && prevEpoch >= 0;
+    } finally {
+      signingOut = false;
     }
   }
 
@@ -440,7 +642,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   function scheduleSSEReconnect() {
-    if (sseRetryTimer || !navigator.onLine || authExpired) return;
+    if (sseRetryTimer || !navigator.onLine || authExpired || authGate !== 'none') return;
     const delay = sseBackoffMs;
     sseBackoffMs = Math.min(15000, Math.round(sseBackoffMs * 1.8));
     sseRetryTimer = setTimeout(() => {
@@ -450,7 +652,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   function connectSSE() {
-    if (!navigator.onLine || authExpired) return;
+    if (!navigator.onLine || authExpired || authGate !== 'none') return;
     if (es && es.readyState !== EventSource.CLOSED) return;
     if (es) {
       es.close();
@@ -470,6 +672,28 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       if (src.readyState === EventSource.CLOSED) {
         src.close();
         es = null;
+        if (navigator.onLine && !sseAuthProbing && authGate === 'none' && !authExpired) {
+          const epoch = sessionEpoch;
+          sseAuthProbing = true;
+          void api
+            .authStatus()
+            .then((st) => {
+              if (epoch !== sessionEpoch) return;
+              if (!st.authenticated) {
+                authMode = st.auth_mode;
+                handleAuthExpired(new ApiError('Session expired', 401), false);
+              } else {
+                scheduleSSEReconnect();
+              }
+            })
+            .catch(() => {
+              if (epoch === sessionEpoch) scheduleSSEReconnect();
+            })
+            .finally(() => {
+              sseAuthProbing = false;
+            });
+          return;
+        }
         scheduleSSEReconnect();
       }
     };
@@ -614,7 +838,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       return;
     }
     await refreshAll(false);
-    if (!offline.isOffline) {
+    if (!offline.isOffline && authGate === 'none' && !authExpired) {
       connectSSE();
       opts.onReloadActiveBook();
       opts.onReloadActiveDetail(undefined, { force: true });
@@ -624,13 +848,22 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   }
 
   function mount(): () => void {
-    void refreshAll(false);
+    setOnUnauthorized((_url, err) => {
+      if (authGate === 'none' && !authExpired) {
+        handleAuthExpired(err, false);
+      }
+    });
+
+    if (opts.getRoute().name !== 'invite') {
+      void refreshAll(false);
+    }
 
     const onOnline = async () => {
       offline.setOnline(true);
-      connectSSE();
+      if (opts.getRoute().name === 'invite') return;
       await refreshAll(true);
-      if (!offline.isOffline) {
+      if (!offline.isOffline && authGate === 'none' && !authExpired) {
+        connectSSE();
         opts.onReloadActiveBook();
         opts.onReloadActiveDetail(undefined, { force: true });
         if (opts.getRoute().name === 'studio') opts.onReloadStudio();
@@ -639,12 +872,20 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     const onOffline = () => {
       offline.setOnline(false);
       disconnectSSE();
-      if (opts.getRoute().name === 'shelf') {
+      if (opts.getRoute().name === 'shelf' && authGate === 'none') {
         void loadOfflineFallback();
       }
     };
     const onVisibility = () => {
-      if (document.visibilityState !== 'visible' || !navigator.onLine || authExpired) return;
+      if (
+        document.visibilityState !== 'visible' ||
+        !navigator.onLine ||
+        authExpired ||
+        authGate !== 'none' ||
+        opts.getRoute().name === 'invite'
+      ) {
+        return;
+      }
       if (!es || es.readyState === EventSource.CLOSED) {
         connectSSE();
       }
@@ -670,7 +911,9 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     // per-origin HTTP/1.1 connection slots; re-establish if the page is restored.
     const onPageHide = () => disconnectSSE();
     const onPageShow = (e: PageTransitionEvent) => {
-      if (e.persisted) connectSSE();
+      if (e.persisted && authGate === 'none' && !authExpired && opts.getRoute().name !== 'invite') {
+        connectSSE();
+      }
     };
 
     window.addEventListener('online', onOnline);
@@ -679,9 +922,8 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('pageshow', onPageShow);
 
-    connectSSE();
-
     return () => {
+      setOnUnauthorized(null);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       document.removeEventListener('visibilitychange', onVisibility);
@@ -712,6 +954,15 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     },
     get authExpired() {
       return authExpired;
+    },
+    get authMode() {
+      return authMode ?? meta?.auth_mode ?? null;
+    },
+    get authGate() {
+      return authGate;
+    },
+    get canMigrateDefault() {
+      return canMigrateDefault;
     },
     get jobs() {
       return jobs;
@@ -783,6 +1034,10 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     refreshRequestsCount,
     syncPendingOffline,
     handleReconnect,
+    refreshAll,
+    completeLocalAuth,
+    signOut,
+    clearSessionMemory,
     rescanLibrary,
     handleOrganizationChanged,
     handleBookProgressChanged,

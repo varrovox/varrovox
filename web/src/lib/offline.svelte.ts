@@ -335,6 +335,15 @@ class OfflineManager {
     return Object.keys(this.savedBooks).length;
   }
 
+  get isDetached(): boolean {
+    return isOfflineDbDetached();
+  }
+
+  hasSavedUserHint(): boolean {
+    const hint = readLastUserHint();
+    return Boolean(hint && hint !== 'default');
+  }
+
   async init(): Promise<void> {
     if (this.initPromise) return this.initPromise;
     this.initPromise = this._init();
@@ -537,8 +546,14 @@ class OfflineManager {
   }
 
   async listOfflineBooksAsSummaries(): Promise<BookSummary[]> {
-    if (!this.supported) return [];
-    const recs = await idbListBooks();
+    if (!this.supported || isOfflineDbDetached()) return [];
+    let recs: OfflineBookRecord[];
+    try {
+      recs = await idbListBooks();
+    } catch (e) {
+      logIdbError('listOfflineBooksAsSummaries', e);
+      return [];
+    }
     const out: BookSummary[] = recs.map((r) => {
       const summary: BookSummary = { ...r.detail.summary };
       if (r.detail.progress) {

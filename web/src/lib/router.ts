@@ -7,6 +7,7 @@ export type AdminTab = 'overview' | 'people' | 'libraries' | 'organize' | 'jobs'
 export type AppRoute =
   | { name: 'shelf'; tab: ShelfTab }
   | { name: 'admin'; tab: AdminTab }
+  | { name: 'invite'; token: string }
   | { name: 'series'; slug: string; manage?: boolean }
   | { name: 'collection'; slug: string; manage?: boolean }
   | { name: 'author'; slug: string; manage?: boolean }
@@ -73,6 +74,9 @@ function splitHashSegments(hash: string): string[] {
 
 export function parseRouteHash(hash: string): AppRoute {
   const parts = splitHashSegments(hash);
+  if (parts[0] === 'invite') {
+    return { name: 'invite', token: parts[1] || '' };
+  }
   if (parts[0] === 'admin') {
     return { name: 'admin', tab: parseAdminTab(parts[1]) };
   }
@@ -118,6 +122,8 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
       return b.name === 'shelf' && a.tab === b.tab;
     case 'admin':
       return b.name === 'admin' && a.tab === b.tab;
+    case 'invite':
+      return b.name === 'invite' && a.token === b.token;
     case 'series':
       return b.name === 'series' && a.slug === b.slug && Boolean(a.manage) === Boolean(b.manage);
     case 'collection':

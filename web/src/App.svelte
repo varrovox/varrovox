@@ -6,10 +6,10 @@
   import { createLibraryStore } from './lib/libraryStore.svelte';
   import { createAppNavigation, isAudioOnlyRoute } from './lib/navigation.svelte';
   import { offline } from './lib/offline.svelte';
-  import { formatPageTitle, resolveKnownEntityTitle } from './lib/routeTitle';
+  import { formatAuthPageTitle, formatPageTitle, resolveKnownEntityTitle } from './lib/routeTitle';
   import { adminTabPath } from './lib/router';
   import { preferNativeShare, shareActionIcon, shareActionLabel } from './lib/share';
-  import { ConfirmDialog, Icon, IconButton, type IconName } from './lib/ui';
+  import { ConfirmDialog, Icon, IconButton, focusPageHeading, type IconName } from './lib/ui';
   import EpubReader from './components/EpubReader.svelte';
   import TopBar, { resolveActiveSection } from './shell/TopBar.svelte';
   import TabBar from './shell/TabBar.svelte';
@@ -18,9 +18,11 @@
   import OfflineSheet from './shell/OfflineSheet.svelte';
   import EreaderSyncDialog from './shell/EreaderSyncDialog.svelte';
   import InstallAppDialog from './shell/InstallAppDialog.svelte';
+  import AccountDialog from './shell/AccountDialog.svelte';
   import RequestsSheet from './shell/RequestsSheet.svelte';
   import ActivitySheet from './shell/ActivitySheet.svelte';
   import Toasts from './shell/Toasts.svelte';
+  import AuthScreen from './screens/auth/AuthScreen.svelte';
   import AdminScreen from './screens/admin/AdminScreen.svelte';
   import ShelfScreen from './screens/shelf/ShelfScreen.svelte';
   import SeriesScreen from './screens/shelf/SeriesScreen.svelte';
@@ -46,6 +48,8 @@
   let offlineOpen = $state(false);
   let installOpen = $state(false);
   let syncOpen = $state(false);
+  let accountOpen = $state(false);
+  let invitePurpose = $state<'invite' | 'reset' | undefined>(undefined);
   let addBookOpen = $state(false);
   let pendingDropFiles = $state<File[] | null>(null);
   let shelfChoosing = $state(false);
@@ -172,13 +176,21 @@
       (offline.isOffline || activeDownloads.length > 0 || offline.pendingSyncCount > 0)
   );
 
+  let isAuthSurface = $derived(
+    route.name === 'invite' || library.authGate !== 'none'
+  );
+
   $effect(() => {
-    if (library.authExpired) {
+    if (library.authExpired || isAuthSurface) {
       offlineOpen = false;
       syncOpen = false;
+      accountOpen = false;
+      installOpen = false;
       requestsOpen = false;
       addBookOpen = false;
+      pendingDropFiles = null;
       jobsOpen = false;
+      manageOpen = false;
     }
   });
 
@@ -381,6 +393,8 @@
   });
 
   let pageTitle = $derived.by(() => {
+    if (route.name === 'invite') return formatAuthPageTitle('invite', invitePurpose);
+    if (library.authGate !== 'none') return formatAuthPageTitle(library.authGate);
     const entityName = resolveKnownEntityTitle(route, {
       books: library.books,
       seriesList: library.seriesList,
@@ -403,6 +417,7 @@
   });
 
   $effect(() => {
+    if (isAuthSurface || library.authExpired) return;
     if (!(library.meta !== null || library.booksLoaded) || library.isAdmin) return;
     if (route.name === 'admin') {
       nav.replaceCurrentRoute('/');
@@ -489,6 +504,36 @@
     };
   });
 
+  async function handleLocalAuthenticated(fromInvite = false) {
+    if (fromInvite) {
+      library.clearSessionMemory();
+      nav.replaceCurrentRoute('/');
+    }
+    await library.completeLocalAuth();
+    await tick();
+    focusPageHeading(mainPageEl, false);
+  }
+
+  function handleBackFromInvite() {
+    nav.replaceCurrentRoute('/');
+    if (!library.currentUser && library.authGate === 'loading') {
+      void library.refreshAll(false);
+    }
+  }
+
+  function handleSignOut() {
+    leaveGuard.requestLeave(() => {
+      void library.signOut().then((serverCleared) => {
+        nav.replaceCurrentRoute('/');
+        notify(
+          serverCleared
+            ? 'Signed out'
+            : 'Signed out on this device — session will clear when back online'
+        );
+      });
+    });
+  }
+
   async function triggerNativeInstall() {
     if (!deferredInstallPrompt) return;
     deferredInstallPrompt.prompt();
@@ -545,6 +590,28 @@
 {/snippet}
 
 <div class="qs-shell" bind:this={shellEl}>
+  {#if route.name === 'invite'}
+    <AuthScreen
+      mode="invite"
+      inviteToken={route.token}
+      signedInUserLabel={library.currentUser
+        ? library.currentUser.display_name || library.currentUser.id
+        : ''}
+      onInvitePurposeChange={(p) => (invitePurpose = p)}
+      onAuthenticated={() => handleLocalAuthenticated(true)}
+      onBackToSignIn={handleBackFromInvite}
+    />
+  {:else if library.authGate === 'loading'}
+    <main class="qs-auth-loading" aria-busy="true">
+      <p class="qs-read-loading">Loading…</p>
+    </main>
+  {:else if library.authGate === 'setup' || library.authGate === 'login' || library.authGate === 'recovery'}
+    <AuthScreen
+      mode={library.authGate}
+      canMigrateDefault={library.canMigrateDefault}
+      onAuthenticated={() => handleLocalAuthenticated(false)}
+    />
+  {:else}
   {#if !isQuietReaderRoute}
     <TopBar
       {activeSection}
@@ -1069,6 +1136,7 @@
   {#if showTabBar}
     <TabBar {activeSection} onNavigate={nav.guardedNavigate} />
   {/if}
+  {/if}
 </div>
 
 <ConfirmDialog
@@ -1092,6 +1160,7 @@
   isAdmin={library.isAdmin}
   {isDesktop}
   authExpired={library.authExpired}
+  authMode={library.authMode}
   sourceUrl={library.meta?.source_url}
   showIdentity={library.showIdentity}
   userName={library.currentUser?.display_name || library.currentUser?.id || ''}
@@ -1116,6 +1185,15 @@
   onOpenRequests={() => (requestsOpen = true)}
   onOpenAddBook={() => openAddBook()}
   onChooseBooks={enterChooseBooks}
+  onOpenAccount={() => (accountOpen = true)}
+  onSignOut={handleSignOut}
+/>
+
+<AccountDialog
+  bind:open={accountOpen}
+  userId={library.currentUser?.id || ''}
+  userName={library.currentUser?.display_name || library.currentUser?.id || ''}
+  onNotify={notify}
 />
 
 {#if library.isAdmin}
@@ -1170,7 +1248,7 @@
 />
 <EreaderSyncDialog bind:open={syncOpen} onNotify={notify} />
 
-<Toasts items={toasts} hasTabBar={showTabBar} />
+<Toasts items={toasts} hasTabBar={showTabBar && !isAuthSurface} />
 
 <style>
   .qs-shell {
@@ -1189,6 +1267,15 @@
     flex: 1 0 auto;
     width: 100%;
     padding-top: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top));
+    background: var(--color-bg);
+  }
+
+  .qs-auth-loading {
+    flex: 1 0 auto;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     background: var(--color-bg);
   }
 

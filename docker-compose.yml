@@ -16,24 +16,34 @@ services:
     # group_add: ["100"]
     # user: "${PUID:-1000}:${PGID:-1000}"
     ports:
-      # Loopback-only by default while VARROVOX_AUTH_MODE=none; use "${VARROVOX_PORT:-8080}:8080" on a trusted LAN
-      # or expose behind a reverse proxy / Cloudflare Tunnel with auth configured below.
-      - "127.0.0.1:${VARROVOX_PORT:-8080}:8080"
+      # Built-in sign-in is enabled by default (create your admin account on first open).
+      # On a public VPS behind a reverse proxy — or if disabling auth with VARROVOX_AUTH_MODE=none —
+      # bind loopback-only ("127.0.0.1:${VARROVOX_PORT:-8080}:8080") or set VARROVOX_INITIAL_ADMIN_* before first start.
+      - "${VARROVOX_PORT:-8080}:8080"
     environment:
       VARROVOX_ADDR: ":8080"
       VARROVOX_WORKER_IDLE: "5m"
+      # Built-in authentication (default): open the web UI to create the first admin account,
+      # or optionally seed one on first boot (ignored once accounts exist):
+      # VARROVOX_INITIAL_ADMIN_USER: "admin"
+      # VARROVOX_INITIAL_ADMIN_PASSWORD: "" # or VARROVOX_INITIAL_ADMIN_PASSWORD_FILE: "/run/secrets/admin_pw"
+      # VARROVOX_INITIAL_ADMIN_NAME: "Admin"
+      # Running behind Caddy / Nginx Proxy Manager / Traefik / Cloudflare Tunnel?
+      # Set your proxy's IP/CIDR so rate limiting, HTTPS Secure cookies, and invite/OPDS/Kobo links work accurately:
+      # VARROVOX_TRUSTED_PROXIES: "172.18.0.0/16"
+      # VARROVOX_PUBLIC_URL: "https://books.example.com"
+      # To disable sign-in on a private loopback/dev machine:
+      # VARROVOX_AUTH_MODE: "none"
       # Optional: offload Kokoro rendering to a remote `varrovox agent` (use a 32+ byte random secret)
       # VARROVOX_WORKER_TOKEN: ""
-      # Optional: Family Multi-User Auth behind Cloudflare Access (JWT verified)
+      # Optional: External SSO behind Cloudflare Access (auto-selected when both vars are set)
       # VARROVOX_CF_ACCESS_TEAM_DOMAIN: "your-team.cloudflareaccess.com"
       # VARROVOX_CF_ACCESS_AUD: "your-cloudflare-access-application-aud"
       # VARROVOX_ADMIN_USERS: "you@example.com,spouse@example.com"
       # VARROVOX_DEFAULT_READER_TAGS: "kids,family"
-      # Or trust a reverse-proxy header (e.g. Tailscale / Authelia / Authentik):
-      # VARROVOX_TRUST_PROXY_USER_HEADER: "Tailscale-User-Login" # or "Remote-User"
-      # VARROVOX_TRUSTED_PROXIES: "172.18.0.0/16" # required with the header above: your proxy's IP/CIDR as seen from this container
-      # Optional: pin canonical external origin for OPDS/Kobo/sync URLs behind reverse proxies
-      # VARROVOX_PUBLIC_URL: "https://books.example.com"
+      # Or trust a reverse-proxy header (e.g. Authelia / Authentik / Tailscale — auto-selected when header is set;
+      # also set VARROVOX_TRUSTED_PROXIES above):
+      # VARROVOX_TRUST_PROXY_USER_HEADER: "Remote-User" # or "Tailscale-User-Login"
       # Optional: drop-in external libraries (Plex / Jellyfin / Audiobookshelf / Calibre)
       # Mount your existing media folders (read-only :ro, or :rw for audiobooks if auto-publishing M4Bs):
       # VARROVOX_LIBRARY_EBOOK_DIRS: "/media/books"
@@ -79,7 +89,7 @@ services:
       context: .
       target: server-only
     ports:
-      - "127.0.0.1:${VARROVOX_PORT:-8080}:8080"
+      - "${VARROVOX_PORT:-8080}:8080"
     environment:
       VARROVOX_ADDR: ":8080"
       # Optional: offload Kokoro rendering to a remote `varrovox agent`

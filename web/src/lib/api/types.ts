@@ -461,6 +461,34 @@ export interface CurrentUser {
   env_admin?: boolean;
 }
 
+export type AuthMode = 'local' | 'none' | 'cloudflare' | 'proxy';
+
+export interface AuthStatusResponse {
+  auth_mode: AuthMode;
+  authenticated: boolean;
+  setup_required: boolean;
+  recovery_required: boolean;
+  can_migrate_default?: boolean;
+  user?: CurrentUser;
+}
+
+export interface AuthInviteInfo {
+  valid: boolean;
+  user_id: string;
+  display_name: string;
+  purpose: 'invite' | 'reset';
+  expires_at: string;
+}
+
+export interface CreatedAuthInvite {
+  id: string;
+  user_id: string;
+  purpose: 'invite' | 'reset';
+  expires_at: string;
+  invite_url: string;
+  token: string;
+}
+
 export interface UserRow {
   id: string;
   display_name: string;
@@ -469,6 +497,9 @@ export interface UserRow {
   can_discover: boolean;
   discover_override?: boolean | null;
   env_admin?: boolean;
+  has_password?: boolean;
+  password_updated_at?: string;
+  invite_expires_at?: string;
   in_progress_count?: number;
   finished_count?: number;
   last_activity_at?: string;
@@ -502,7 +533,7 @@ export interface ServerMeta {
   pending_requests_count?: number;
   unresolved_flags_count?: number;
   gutenberg_catalog_count?: number;
-  auth_mode: 'none' | 'cloudflare' | 'proxy';
+  auth_mode: AuthMode;
   current_user: CurrentUser;
   all_tags: string[];
   all_genres?: string[];
@@ -855,7 +886,7 @@ export interface AdminLibraryStats {
 }
 
 export interface AdminSystemInfo {
-  auth_mode: 'none' | 'cloudflare' | 'proxy' | string;
+  auth_mode: AuthMode | string;
   watch_dir_enabled: boolean;
   export_m4b_enabled: boolean;
   export_readaloud_enabled: boolean;

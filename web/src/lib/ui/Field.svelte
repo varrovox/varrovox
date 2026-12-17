@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import type { FullAutoFill } from 'svelte/elements';
   import Icon from './Icon.svelte';
   import type { IconName } from './icons';
 
@@ -34,6 +35,10 @@
     maxlength?: number;
     inputmode?: InputMode;
     enterkeyhint?: EnterKeyHint;
+    autocomplete?: FullAutoFill;
+    autocapitalize?: 'off' | 'none' | 'on' | 'sentences' | 'words' | 'characters';
+    spellcheck?: boolean;
+    ignorePasswordManager?: boolean;
     list?: string;
     oninput?: (e: Event) => void;
     onchange?: (e: Event) => void;
@@ -63,6 +68,10 @@
     maxlength,
     inputmode,
     enterkeyhint,
+    autocomplete,
+    autocapitalize,
+    spellcheck,
+    ignorePasswordManager = false,
     list,
     oninput,
     onchange,
@@ -127,6 +136,7 @@
         class={['vv-control', 'vv-textarea', { 'vv-mono': mono, 'vv-error-border': Boolean(error) }]}
         bind:value
         {rows}
+        dir={mono ? 'ltr' : undefined}
         {placeholder}
         {disabled}
         {readonly}
@@ -163,6 +173,12 @@
         {maxlength}
         {inputmode}
         {enterkeyhint}
+        {autocomplete}
+        {autocapitalize}
+        {spellcheck}
+        dir={mono ? 'ltr' : undefined}
+        data-1p-ignore={ignorePasswordManager ? 'true' : undefined}
+        data-lpignore={ignorePasswordManager ? 'true' : undefined}
         {list}
         aria-invalid={error ? 'true' : undefined}
         aria-describedby={describedBy}

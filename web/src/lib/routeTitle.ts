@@ -36,6 +36,7 @@ export function routeEntityKey(route: AppRoute): string {
       return route.slug ? `collection:${route.slug}` : '';
     case 'shelf':
     case 'admin':
+    case 'invite':
       return '';
   }
 }
@@ -80,6 +81,7 @@ export function resolveKnownEntityTitle(
     }
     case 'shelf':
     case 'admin':
+    case 'invite':
       return '';
   }
 }
@@ -87,6 +89,19 @@ export function resolveKnownEntityTitle(
 function joinAppTitle(pageLabel: string): string {
   const clean = pageLabel.trim();
   return clean ? `${clean} · ${APP_TITLE}` : APP_TITLE;
+}
+
+export function formatAuthPageTitle(
+  gate: 'loading' | 'setup' | 'login' | 'recovery' | 'invite',
+  invitePurpose?: 'invite' | 'reset'
+): string {
+  if (gate === 'setup') return joinAppTitle('Set up');
+  if (gate === 'login') return joinAppTitle('Sign in');
+  if (gate === 'recovery') return joinAppTitle('Account recovery');
+  if (gate === 'invite') {
+    return joinAppTitle(invitePurpose === 'reset' ? 'Reset password' : 'Accept invitation');
+  }
+  return APP_TITLE;
 }
 
 function prefixEntity(section: string, entityName?: string): string {
@@ -118,6 +133,9 @@ export function formatPageTitle(route: AppRoute, ctx: RouteTitleContext = {}): s
       if (route.tab === 'jobs') return joinAppTitle('Admin: Jobs');
       if (route.tab === 'system') return joinAppTitle('Admin: System');
       return joinAppTitle('Admin');
+
+    case 'invite':
+      return joinAppTitle('Accept invitation');
 
     case 'book':
       if (route.manage) {

@@ -43,13 +43,17 @@ type Config struct {
 	LLMModel    string
 	LLMBaseURL  string
 
-	AuthMode           string   // "none" | "cloudflare" | "proxy"
-	CFAccessTeamDomain string   // e.g. "myteam.cloudflareaccess.com"
-	CFAccessAUD        string   // Cloudflare Access Application Audience tag
-	ProxyUserHeader    string   // e.g. "Cf-Access-Authenticated-User-Email" or "Remote-User"
-	AdminUsers         []string // lowercased emails/usernames always granted admin role
-	DefaultReaderTags  []string // default allowed shelf tags for newly seen non-admin users (empty = all)
-	TrustedProxies     []string // CIDRs/IPs allowed to assert identity via ProxyUserHeader (loopback is always trusted)
+	AuthMode                 string   // "local" | "none" | "cloudflare" | "proxy"
+	CFAccessTeamDomain       string   // e.g. "myteam.cloudflareaccess.com"
+	CFAccessAUD              string   // Cloudflare Access Application Audience tag
+	ProxyUserHeader          string   // e.g. "Cf-Access-Authenticated-User-Email" or "Remote-User"
+	AdminUsers               []string // lowercased emails/usernames always granted admin role
+	DefaultReaderTags        []string // default allowed shelf tags for newly seen non-admin users (empty = all)
+	TrustedProxies           []string // CIDRs/IPs allowed to assert identity via ProxyUserHeader (loopback is always trusted)
+	InitialAdminUser         string   // optional one-time local admin bootstrap username/email (VARROVOX_INITIAL_ADMIN_USER)
+	InitialAdminPassword     string   // optional one-time local admin bootstrap password (VARROVOX_INITIAL_ADMIN_PASSWORD)
+	InitialAdminPasswordFile string   // optional file holding initial local admin password (VARROVOX_INITIAL_ADMIN_PASSWORD_FILE)
+	InitialAdminName         string   // optional display name for seeded local admin (VARROVOX_INITIAL_ADMIN_NAME)
 
 	DiscoverDisabled  bool   // set via VARROVOX_DISCOVER_ENABLED=false to turn off external discovery
 	DiscoverLibbyURL  string // optional OverDrive/Libby library base URL (VARROVOX_LIBBY_URL)
@@ -112,13 +116,17 @@ func Load() Config {
 		LLMModel:           getEnv("LLM_MODEL"),
 		LLMBaseURL:         getEnv("LLM_BASE_URL"),
 
-		AuthMode:           strings.ToLower(strings.TrimSpace(getEnv("AUTH_MODE"))),
-		CFAccessTeamDomain: normalizeTeamDomain(getEnv("CF_ACCESS_TEAM_DOMAIN")),
-		CFAccessAUD:        strings.TrimSpace(getEnv("CF_ACCESS_AUD")),
-		ProxyUserHeader:    strings.TrimSpace(getEnv("TRUST_PROXY_USER_HEADER")),
-		AdminUsers:         splitCSVLower(getEnv("ADMIN_USERS")),
-		DefaultReaderTags:  splitCSVLower(getEnv("DEFAULT_READER_TAGS")),
-		TrustedProxies:     splitCSVLower(getEnv("TRUSTED_PROXIES")),
+		AuthMode:                 strings.ToLower(strings.TrimSpace(getEnv("AUTH_MODE"))),
+		CFAccessTeamDomain:       normalizeTeamDomain(getEnv("CF_ACCESS_TEAM_DOMAIN")),
+		CFAccessAUD:              strings.TrimSpace(getEnv("CF_ACCESS_AUD")),
+		ProxyUserHeader:          strings.TrimSpace(getEnv("TRUST_PROXY_USER_HEADER")),
+		AdminUsers:               splitCSVLower(getEnv("ADMIN_USERS")),
+		DefaultReaderTags:        splitCSVLower(getEnv("DEFAULT_READER_TAGS")),
+		TrustedProxies:           splitCSVLower(getEnv("TRUSTED_PROXIES")),
+		InitialAdminUser:         strings.ToLower(strings.TrimSpace(getEnv("INITIAL_ADMIN_USER"))),
+		InitialAdminPassword:     getEnv("INITIAL_ADMIN_PASSWORD"),
+		InitialAdminPasswordFile: strings.TrimSpace(getEnv("INITIAL_ADMIN_PASSWORD_FILE")),
+		InitialAdminName:         strings.TrimSpace(getEnv("INITIAL_ADMIN_NAME")),
 
 		DiscoverDisabled:  !parseBoolEnv(getEnv("DISCOVER_ENABLED"), true),
 		DiscoverLibbyURL:  strings.TrimRight(strings.TrimSpace(getEnv("LIBBY_URL")), "/"),
@@ -132,7 +140,7 @@ func Load() Config {
 		case cfg.ProxyUserHeader != "":
 			cfg.AuthMode = "proxy"
 		default:
-			cfg.AuthMode = "none"
+			cfg.AuthMode = "local"
 		}
 	}
 	if cfg.AuthMode == "proxy" && cfg.ProxyUserHeader == "" {
@@ -192,13 +200,20 @@ func (c Config) Validate() error {
 		return errors.New("VARROVOX_CF_ACCESS_TEAM_DOMAIN and VARROVOX_CF_ACCESS_AUD must be set together")
 	}
 	switch c.AuthMode {
-	case "none", "proxy":
+	case "local", "none", "proxy":
 	case "cloudflare":
 		if c.CFAccessTeamDomain == "" {
 			return errors.New("VARROVOX_AUTH_MODE=cloudflare requires VARROVOX_CF_ACCESS_TEAM_DOMAIN and VARROVOX_CF_ACCESS_AUD")
 		}
 	default:
-		return fmt.Errorf("unsupported VARROVOX_AUTH_MODE %q (want none, proxy, cloudflare, or auto)", c.AuthMode)
+		return fmt.Errorf("unsupported VARROVOX_AUTH_MODE %q (want local, none, proxy, cloudflare, or auto)", c.AuthMode)
+	}
+	if c.InitialAdminPassword != "" && c.InitialAdminPasswordFile != "" {
+		return errors.New("set either VARROVOX_INITIAL_ADMIN_PASSWORD or VARROVOX_INITIAL_ADMIN_PASSWORD_FILE, not both")
+	}
+	hasInitPass := c.InitialAdminPassword != "" || c.InitialAdminPasswordFile != ""
+	if (c.InitialAdminUser != "") != hasInitPass {
+		return errors.New("VARROVOX_INITIAL_ADMIN_USER and VARROVOX_INITIAL_ADMIN_PASSWORD (or VARROVOX_INITIAL_ADMIN_PASSWORD_FILE) must be set together")
 	}
 	for _, p := range c.TrustedProxies {
 		if _, err := ParseProxyPrefix(p); err != nil {

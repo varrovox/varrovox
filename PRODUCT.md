@@ -25,7 +25,7 @@ A lean, files-first, self-hosted library ("Plex for digital books") that combine
 
 ## Operating Context
 
-- **Deployment:** Self-hosted on a Linux server or NAS (optionally behind Cloudflare Tunnel + Access or another reverse proxy), with an optional pull-based remote worker (`varrovox agent`) on faster hardware (e.g., Apple Silicon Mac or GPU host) for rapid synthesis. Local single-user mode (`VARROVOX_AUTH_MODE=none`) is also supported.
+- **Deployment:** Self-hosted on a Linux server, NAS, or cloud pod with built-in multi-user sign-in enabled by default (or optionally behind Cloudflare Tunnel + Access, Authelia/Authentik, or Tailscale), plus an optional pull-based remote worker (`varrovox agent`) on faster hardware (e.g., Apple Silicon Mac or GPU host) for rapid synthesis. Explicit no-login single-user mode (`VARROVOX_AUTH_MODE=none`) is also supported for private loopback use.
 - **Primary reading environments:** Phones (iOS and Android installed PWA in standalone mode, including offline reading/listening and lock-screen Media Session controls), desktop web browsers, and dedicated e-readers via OPDS, KOReader KoSync, and selective Kobo Sync.
 - **Primary operator environments:** Desktop web browser for library management, metadata matching, Narration studio proofing, and job monitoring, alongside NAS/Calibre/Plex/Audiobookshelf media folders mounted read-only or watch-folder imports.
 - **Media rituals:** Switching mid-book between eyes-on reading and eyes-free listening; pausing to fix or flag a mispronounced name; saving books offline for travel; organizing large libraries by Series, Authors, Collections, and household access shelves.
@@ -39,7 +39,7 @@ A lean, files-first, self-hosted library ("Plex for digital books") that combine
 - **Narration studio & Auto-Prep:** Deterministic pre-flight scanning (unknown words, heteronyms, numbers/acronyms, Roman numerals, symbols), shared topic lexicons (`lexicons/*.toml`), per-book `lexicon.toml`, inline script overrides, proof audio reel, local non-LLM Auto-Prep, and optional BYO-key LLM Auto-Prep.
 - **Ingestion, external libraries & discovery:** Web upload, watch-folder auto-import, read-only external library mounting (Plex/Audiobookshelf/Calibre) with zero-copy playback and automatic ebook-to-audiobook matching, Project Gutenberg discovery/import, and household book requests.
 - **Eject & e-reader sync:** Download or auto-export `.m4b` audiobooks, Readaloud EPUB3 (SMIL), and original EPUBs; built-in OPDS feed, KOReader KoSync, and selective Kobo Sync.
-- **Multi-user & jobs:** Cloudflare Access RS256 JWT or trusted proxy-header auth, `admin` vs. `reader` roles, private per-user progress and annotations, and a resumable checkpointed job queue with SSE updates.
+- **Multi-user & jobs:** Built-in Argon2id + SQLite session auth (first-run setup, one-time invite/reset links, self-service password changes) plus Cloudflare Access RS256 JWT or trusted proxy-header auth, `admin` vs. `reader` roles, private per-user progress and annotations, and a resumable checkpointed job queue with SSE updates.
 
 ### Technical & Domain Constraints
 - **DRM-free only:** Never include, host, or document DRM removal tools; users supply DRM-free files or public-domain imports.

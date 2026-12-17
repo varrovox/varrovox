@@ -6,6 +6,7 @@
     isAdmin: boolean;
     isDesktop?: boolean;
     authExpired?: boolean;
+    authMode?: string | null;
     sourceUrl?: string;
     showIdentity: boolean;
     userName: string;
@@ -27,6 +28,8 @@
     onOpenRequests: () => void;
     onOpenAddBook: () => void;
     onChooseBooks: () => void;
+    onOpenAccount?: () => void;
+    onSignOut?: () => void;
   }
 
   let {
@@ -34,6 +37,7 @@
     isAdmin,
     isDesktop = false,
     authExpired = false,
+    authMode = null,
     sourceUrl = 'https://github.com/varrovox/varrovox',
     showIdentity,
     userName,
@@ -55,6 +59,8 @@
     onOpenRequests,
     onOpenAddBook,
     onChooseBooks,
+    onOpenAccount,
+    onSignOut,
   }: Props = $props();
 
   let dialogTitle = $derived(isAdmin && !isDesktop ? 'Manage' : 'More');
@@ -66,6 +72,7 @@
     !isAdmin && !isOffline && !authExpired && (discoverEnabled || pendingRequests > 0)
   );
   let showAdminSections = $derived(isAdmin && !isOffline && !authExpired);
+  let showLocalAccount = $derived(authMode === 'local' && !authExpired && Boolean(onSignOut));
   let resolvedSourceUrl = $derived(
     /^https?:\/\//i.test(sourceUrl) ? sourceUrl : 'https://github.com/varrovox/varrovox'
   );
@@ -195,6 +202,34 @@
         </div>
       </section>
     {/if}
+  {/if}
+
+  {#if showLocalAccount}
+    <section class="qs-sheet-group">
+      <h3 class="qs-sheet-group-title">Account</h3>
+      <div class="qs-sheet-rows">
+        {#if !isOffline && onOpenAccount}
+          <ListRow
+            title="Change password"
+            subtitle="Password and signed-in devices"
+            onclick={() => run(onOpenAccount)}
+          >
+            {#snippet leading()}<Icon name="lock" size="md" />{/snippet}
+            {#snippet trailing()}{@render chevronMeta()}{/snippet}
+          </ListRow>
+        {/if}
+        {#if onSignOut}
+          <ListRow
+            title="Sign out"
+            subtitle={isOffline ? 'Reconnect to sign out' : undefined}
+            disabled={isOffline}
+            onclick={() => run(onSignOut)}
+          >
+            {#snippet leading()}<Icon name="log-out" size="md" />{/snippet}
+          </ListRow>
+        {/if}
+      </div>
+    </section>
   {/if}
 
   <footer class="qs-sheet-about">

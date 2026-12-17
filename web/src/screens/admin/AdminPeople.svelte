@@ -14,7 +14,7 @@
   import { covers } from '../../lib/covers.svelte';
   import { displayBookTitle, fmtRelativeTime, fmtRelativeTimeInline } from '../../lib/format';
   import { ACCEPTED_EBOOK_EXTENSIONS, isSupportedEbookFilename } from '../../lib/importFormats';
-  import { formatPersonActivity, formatPersonMeta } from '../../lib/personForm';
+  import { formatPersonAccessStatus, formatPersonActivity, formatPersonMeta } from '../../lib/personForm';
   import { handleNavLink } from '../../lib/router';
   import {
     Button,
@@ -27,6 +27,7 @@
     focusAfterRowRemoval,
   } from '../../lib/ui';
   import PersonFormDialog from '../../shell/PersonFormDialog.svelte';
+  import UserAccessDialog from '../../shell/UserAccessDialog.svelte';
 
   interface Props {
     currentUserId: string;
@@ -73,6 +74,11 @@
   let formOpen = $state(false);
   let formMode = $state<'add' | 'edit'>('add');
   let editingUser = $state<UserRow | null>(null);
+
+  let accessOpen = $state(false);
+  let accessTargetId = $state('');
+  let accessTarget = $derived(users.find((u) => u.id === accessTargetId) ?? null);
+  let existingUserIds = $derived(users.map((u) => u.id));
 
   let removeTarget = $state<UserRow | null>(null);
   let removeConfirmOpen = $state(false);
@@ -183,6 +189,11 @@
     formMode = 'edit';
     editingUser = u;
     formOpen = true;
+  }
+
+  function openAccessDialog(u: UserRow) {
+    accessTargetId = u.id;
+    accessOpen = true;
   }
 
   function requestRemove(u: UserRow) {
@@ -347,7 +358,9 @@
 
         <p class="ap-hint">
           {#if authMode === 'none'}
-            Everyone using this device is the admin. People you add here take effect once the server is behind a sign-in.
+            Everyone using this device is the admin. People you add here take effect once the server uses sign-in.
+          {:else if authMode === 'local'}
+            Add family members with an invite link or password, choose their role, or limit them to certain shelves.
           {:else}
             People appear here the first time they sign in. Add someone ahead of time to choose their role or limit them to certain shelves.
           {/if}
@@ -361,6 +374,7 @@
               {@const displayName = u.display_name || u.id}
               {@const isSelf = u.id === currentUserId}
               {@const counts = formatReadingCounts(u)}
+              {@const accessStatus = formatPersonAccessStatus(u, authMode)}
               {@const totalBooks = (u.in_progress_count ?? 0) + (u.finished_count ?? 0)}
               {@const isExpanded = expandedUserId === u.id}
               {@const userItems = userActivityById[u.id] ?? []}
@@ -376,7 +390,7 @@
                     {#if u.display_name && u.display_name !== u.id}
                       <p class="ap-id">{u.id}</p>
                     {/if}
-                    <p class="ap-meta">{formatPersonMeta(u)}</p>
+                    <p class="ap-meta">{formatPersonMeta(u)}{accessStatus ? ` · ${accessStatus}` : ''}</p>
                     <p class="ap-seen ap-tabular">
                       {formatPersonActivity(u, fmtRelativeTimeInline)}{counts ? ` · ${counts}` : ''}
                     </p>
@@ -390,6 +404,15 @@
                         onclick={() => void toggleUserActivity(u.id)}
                       >
                         {isExpanded ? 'Hide books' : `Books (${totalBooks})`}
+                      </Button>
+                    {/if}
+                    {#if authMode === 'local' && !isSelf && u.id !== 'default'}
+                      <Button
+                        variant="ghost"
+                        ariaLabel={`Manage sign-in for ${displayName}`}
+                        onclick={() => openAccessDialog(u)}
+                      >
+                        Sign-in
                       </Button>
                     {/if}
                     <Button
@@ -643,10 +666,19 @@
 <PersonFormDialog
   bind:open={formOpen}
   mode={formMode}
+  {authMode}
   user={editingUser}
+  {existingUserIds}
   {currentUserId}
   {allTags}
   onSaved={() => reload(true)}
+  {onNotify}
+/>
+
+<UserAccessDialog
+  bind:open={accessOpen}
+  user={accessTarget}
+  onChanged={() => reload(true)}
   {onNotify}
 />
 

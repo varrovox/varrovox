@@ -63,15 +63,39 @@ type BookRow struct {
 }
 
 type UserRow struct {
-	ID               string   `json:"id"`
-	DisplayName      string   `json:"display_name"`
-	Role             string   `json:"role"` // "admin" | "reader"
-	AllowedTags      []string `json:"allowed_tags"`
-	CanDiscover      bool     `json:"can_discover"`
-	DiscoverOverride *bool    `json:"discover_override,omitempty"`
-	SyncToken        string   `json:"-"`
-	CreatedAt        string   `json:"created_at"`
-	LastSeenAt       string   `json:"last_seen_at"`
+	ID                string   `json:"id"`
+	DisplayName       string   `json:"display_name"`
+	Role              string   `json:"role"` // "admin" | "reader"
+	AllowedTags       []string `json:"allowed_tags"`
+	CanDiscover       bool     `json:"can_discover"`
+	DiscoverOverride  *bool    `json:"discover_override,omitempty"`
+	SyncToken         string   `json:"-"`
+	PasswordHash      string   `json:"-"`
+	PasswordUpdatedAt string   `json:"password_updated_at,omitempty"`
+	HasPassword       bool     `json:"has_password"`
+	CreatedAt         string   `json:"created_at"`
+	LastSeenAt        string   `json:"last_seen_at"`
+}
+
+type SessionRow struct {
+	ID         string `json:"id"`
+	UserID     string `json:"user_id"`
+	TokenHash  string `json:"-"`
+	UserAgent  string `json:"user_agent,omitempty"`
+	CreatedAt  string `json:"created_at"`
+	LastSeenAt string `json:"last_seen_at"`
+	ExpiresAt  string `json:"expires_at"`
+}
+
+type AuthInviteRow struct {
+	ID        string `json:"id"`
+	UserID    string `json:"user_id"`
+	Purpose   string `json:"purpose"` // "invite" | "reset"
+	TokenHash string `json:"-"`
+	CreatedBy string `json:"created_by,omitempty"`
+	CreatedAt string `json:"created_at"`
+	ExpiresAt string `json:"expires_at"`
+	UsedAt    string `json:"used_at,omitempty"`
 }
 
 type CurrentUserInfo struct {

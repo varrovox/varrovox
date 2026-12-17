@@ -15,7 +15,9 @@ Varrovox builds on, embeds, and optionally downloads the following open-source p
 - **`github.com/BurntSushi/toml`** — MIT — Copyright (c) 2013 TOML authors.
 - **`github.com/google/uuid`** — BSD-3-Clause — Copyright (c) 2009, 2014 Google Inc.
 - **`github.com/mattn/go-isatty`** — MIT — Copyright (c) Yasuhiro MATSUMOTO.
+- **`golang.org/x/crypto`** — BSD-3-Clause — Copyright 2009 The Go Authors.
 - **`golang.org/x/sys`** — BSD-3-Clause — Copyright 2009 The Go Authors.
+- **`golang.org/x/term`** — BSD-3-Clause — Copyright 2009 The Go Authors.
 
 ### Compiled Indirect Modules & Transpiled C Components
 - **`modernc.org/libc`** — BSD-3-Clause — Copyright (c) 2017 The Libc Authors. Includes code from **Go** (BSD-3-Clause, Copyright (c) 2009 The Go Authors), **musl libc** (MIT, Copyright © 2005–2020 Rich Felker et al.), **go-netdb** (MIT, Copyright (c) 2012 Dominik Honnef), and **NixOS/nixpkgs** (MIT, Copyright (c) 2003–2025 Eelco Dolstra and the Nixpkgs/NixOS contributors).

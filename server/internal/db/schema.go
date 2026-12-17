@@ -21,10 +21,12 @@ import (
 type DB struct {
 	sql *sql.DB
 
-	lastSeenMu      sync.Mutex
-	lastSeen        map[string]time.Time
-	tokenLastUsedMu sync.Mutex
-	tokenLastUsed   map[string]time.Time
+	lastSeenMu         sync.Mutex
+	lastSeen           map[string]time.Time
+	tokenLastUsedMu    sync.Mutex
+	tokenLastUsed      map[string]time.Time
+	sessionLastTouchMu sync.Mutex
+	sessionLastTouch   map[string]time.Time
 }
 
 type rowScanner interface {
@@ -48,6 +50,8 @@ type (
 	AuthorRow            = model.AuthorRow
 	BookAuthorLink       = model.BookAuthorLink
 	BookMetadataUpdate   = model.BookMetadataUpdate
+	SessionRow           = model.SessionRow
+	AuthInviteRow        = model.AuthInviteRow
 )
 
 const schemaSQL = `
@@ -100,6 +104,8 @@ CREATE TABLE IF NOT EXISTS users (
 	allowed_tags_json TEXT NOT NULL DEFAULT '[]',
 	can_discover INTEGER NOT NULL DEFAULT -1,
 	sync_token TEXT NOT NULL DEFAULT '',
+	password_hash TEXT NOT NULL DEFAULT '',
+	password_updated_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	last_seen_at TEXT NOT NULL
 );
@@ -372,6 +378,30 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 	revoked_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS sessions (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	user_agent TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS auth_invites (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	purpose TEXT NOT NULL DEFAULT 'invite',
+	token_hash TEXT NOT NULL UNIQUE,
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	used_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_auth_invites_user ON auth_invites(user_id);
 `
 
 func openSQLiteConn(path string, foreignKeys bool) (*sql.DB, error) {
@@ -436,6 +466,8 @@ func Open(path string) (*DB, error) {
 		{"books", "locked_fields_json", "ALTER TABLE books ADD COLUMN locked_fields_json TEXT NOT NULL DEFAULT '[]';"},
 		{"users", "sync_token", "ALTER TABLE users ADD COLUMN sync_token TEXT NOT NULL DEFAULT '';"},
 		{"users", "can_discover", "ALTER TABLE users ADD COLUMN can_discover INTEGER NOT NULL DEFAULT -1;"},
+		{"users", "password_hash", "ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT '';"},
+		{"users", "password_updated_at", "ALTER TABLE users ADD COLUMN password_updated_at TEXT NOT NULL DEFAULT '';"},
 		{"progress", "percentage", "ALTER TABLE progress ADD COLUMN percentage REAL NOT NULL DEFAULT 0;"},
 		{"progress", "external_progress", "ALTER TABLE progress ADD COLUMN external_progress TEXT NOT NULL DEFAULT '';"},
 		{"progress", "device", "ALTER TABLE progress ADD COLUMN device TEXT NOT NULL DEFAULT '';"},

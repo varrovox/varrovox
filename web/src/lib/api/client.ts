@@ -5,6 +5,8 @@ import type {
   AlignmentFile,
   AnnotationRow,
   APITokenInfo,
+  AuthInviteInfo,
+  AuthStatusResponse,
   AuthorDetailResponse,
   AuthorSummary,
   BookConfig,
@@ -18,6 +20,8 @@ import type {
   CollectionRow,
   CollectionSummary,
   CreatedAPIToken,
+  CreatedAuthInvite,
+  CurrentUser,
   DiscoverDetail,
   DiscoverSearchResponse,
   EPUBManifest,
@@ -74,6 +78,24 @@ export function isAuthExpired(err: unknown): boolean {
   return err instanceof ApiError && err.status === 401;
 }
 
+type UnauthorizedHandler = (url: string, err: ApiError) => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setOnUnauthorized(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+function isCredentialCheckPath(url: string): boolean {
+  return (
+    url === '/api/auth/status' ||
+    url === '/api/auth/login' ||
+    url === '/api/auth/setup' ||
+    url === '/api/auth/logout' ||
+    url === '/api/auth/password' ||
+    url.startsWith('/api/auth/invite/')
+  );
+}
+
 export function parseApiResponse<T>(status: number, ok: boolean, contentType: string, text: string): T {
   const ct = (contentType || '').toLowerCase();
   const trimmed = (text || '').trimStart();
@@ -113,7 +135,14 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     throw new ApiError(e?.message || 'Network unavailable', 0, true);
   }
   const text = await res.text();
-  return parseApiResponse<T>(res.status, res.ok, res.headers.get('content-type') || '', text);
+  try {
+    return parseApiResponse<T>(res.status, res.ok, res.headers.get('content-type') || '', text);
+  } catch (e: unknown) {
+    if (unauthorizedHandler && isAuthExpired(e) && !isCredentialCheckPath(url)) {
+      unauthorizedHandler(url, e as ApiError);
+    }
+    throw e;
+  }
 }
 
 function jsonReq<T>(url: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body: unknown): Promise<T> {
@@ -209,6 +238,27 @@ export function jobKindLabel(kind: string, active = false): string {
 }
 
 export const api = {
+  authStatus: () => req<AuthStatusResponse>('/api/auth/status'),
+  authSetup: (body: {
+    id: string;
+    display_name?: string;
+    password: string;
+    migrate_default?: boolean;
+  }) => jsonReq<{ ok: boolean; user: CurrentUser; migrated_default?: boolean }>('/api/auth/setup', 'POST', body),
+  authLogin: (body: { id: string; password: string }) =>
+    jsonReq<{ ok: boolean; user: CurrentUser }>('/api/auth/login', 'POST', body),
+  authLogout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  authLogoutAll: (keepCurrent = true) =>
+    jsonReq<{ ok: boolean; kept_current: boolean }>('/api/auth/logout-all', 'POST', {
+      keep_current: keepCurrent,
+    }),
+  authChangePassword: (body: { current_password: string; new_password: string }) =>
+    jsonReq<{ ok: boolean }>('/api/auth/password', 'POST', body),
+  inspectAuthInvite: (token: string) =>
+    jsonReq<AuthInviteInfo>('/api/auth/invite/inspect', 'POST', { token }),
+  acceptAuthInvite: (body: { token: string; password: string; display_name?: string }) =>
+    jsonReq<{ ok: boolean; user: CurrentUser }>('/api/auth/invite/accept', 'POST', body),
+
   meta: () => req<ServerMeta>('/api/meta'),
   listBooks: () => req<{ books: BookSummary[] }>('/api/books'),
   syncBooks: () => req<{ books: BookSummary[] }>('/api/books/sync', { method: 'POST' }),
@@ -745,8 +795,16 @@ export const api = {
     role: 'admin' | 'reader';
     allowed_tags: string[];
     can_discover?: boolean | null;
+    password?: string;
+    create_only?: boolean;
   }) => jsonReq<UserRow>('/api/users', 'PUT', u),
   deleteUser: (id: string) => req<{ ok: boolean }>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  createUserInvite: (id: string, body?: { purpose?: 'invite' | 'reset'; expires_in_days?: number }) =>
+    jsonReq<CreatedAuthInvite>(`/api/users/${encodeURIComponent(id)}/invite`, 'POST', body || {}),
+  setUserPassword: (id: string, password: string) =>
+    jsonReq<{ ok: boolean }>(`/api/users/${encodeURIComponent(id)}/password`, 'POST', { password }),
+  revokeUserSessions: (id: string) =>
+    req<{ ok: boolean }>(`/api/users/${encodeURIComponent(id)}/sessions`, { method: 'DELETE' }),
   getAdminDashboard: (opts?: { user_id?: string; limit?: number }) => {
     const sp = new URLSearchParams();
     if (opts?.user_id) sp.set('user_id', opts.user_id);

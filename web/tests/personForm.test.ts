@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 
 import {
   buildPersonUpsertPayload,
+  formatPersonAccessStatus,
   formatPersonActivity,
+  validateAccountIdentifier,
+  validateLocalPassword,
 } from '../src/lib/personForm.ts';
 
 test('buildPersonUpsertPayload refuses adding a shelf-restricted reader with zero shelves', () => {
@@ -153,4 +156,139 @@ test('formatPersonActivity treats equal last_seen_at/created_at as pre-added rat
   assert.notEqual(signedInLater, preAddedEqual);
   assert.ok(signedInLater.includes('2d ago'));
   assert.ok(emptyTimestamps.length > 0 && !emptyTimestamps.includes('2d ago'));
+});
+
+test('local auth person form supports usernames, initial passwords, and access status labels', () => {
+  assert.equal(validateAccountIdentifier('leo', false), null);
+  assert.equal(validateAccountIdentifier('mom@example.com', false), null);
+  assert.ok(validateAccountIdentifier('default', false));
+  assert.ok(validateAccountIdentifier('a', false));
+  assert.ok(validateAccountIdentifier('bad user', false));
+
+  assert.equal(validateLocalPassword('correct-horse'), null);
+  assert.ok(validateLocalPassword('short'));
+  assert.ok(validateLocalPassword('        '));
+
+  const pwMissing = buildPersonUpsertPayload({
+    mode: 'add',
+    authMode: 'local',
+    email: 'leo',
+    name: 'Leo',
+    effectiveRole: 'reader',
+    shelfScope: 'all',
+    selectedTags: [],
+    canDiscover: true,
+    discoverTouched: false,
+    password: 'short',
+    requirePassword: true,
+  });
+  assert.equal(pwMissing.ok, false);
+  if (!pwMissing.ok) {
+    assert.equal(pwMissing.field, 'password');
+  }
+
+  const withPw = buildPersonUpsertPayload({
+    mode: 'add',
+    authMode: 'local',
+    email: 'Leo',
+    name: '',
+    effectiveRole: 'reader',
+    shelfScope: 'selected',
+    selectedTags: ['kids'],
+    canDiscover: false,
+    discoverTouched: false,
+    password: 'leo-password-123',
+    requirePassword: true,
+  });
+  assert.deepEqual(withPw, {
+    ok: true,
+    payload: {
+      id: 'leo',
+      display_name: 'leo',
+      role: 'reader',
+      allowed_tags: ['kids'],
+      can_discover: null,
+      password: 'leo-password-123',
+    },
+  });
+
+  assert.equal(
+    formatPersonAccessStatus({ has_password: false, invite_expires_at: '2026-12-23T00:00:00Z' }, 'local'),
+    'invite pending'
+  );
+  assert.equal(
+    formatPersonAccessStatus({ has_password: true, invite_expires_at: '2026-12-23T00:00:00Z' }, 'local'),
+    'reset link active'
+  );
+  assert.equal(formatPersonAccessStatus({ has_password: false }, 'local'), 'no password set');
+  assert.equal(formatPersonAccessStatus({ has_password: true }, 'local'), '');
+  assert.equal(formatPersonAccessStatus({ has_password: false }, 'cloudflare'), '');
+});
+
+test('buildPersonUpsertPayload prevents overwriting existing accounts when existingUserIds is provided', () => {
+  const dup = buildPersonUpsertPayload({
+    mode: 'add',
+    authMode: 'local',
+    existingUserIds: ['admin', 'Leo'],
+    email: '  leo  ',
+    name: 'Leo',
+    effectiveRole: 'reader',
+    shelfScope: 'all',
+    selectedTags: [],
+    canDiscover: true,
+    discoverTouched: false,
+  });
+  assert.equal(dup.ok, false);
+  if (!dup.ok) {
+    assert.equal(dup.field, 'email');
+    assert.ok(dup.error.includes('already exists'));
+  }
+
+  const fresh = buildPersonUpsertPayload({
+    mode: 'add',
+    authMode: 'local',
+    existingUserIds: ['admin', 'leo'],
+    email: 'maya',
+    name: 'Maya',
+    effectiveRole: 'reader',
+    shelfScope: 'all',
+    selectedTags: [],
+    canDiscover: true,
+    discoverTouched: false,
+  });
+  assert.deepEqual(fresh, {
+    ok: true,
+    payload: {
+      id: 'maya',
+      display_name: 'Maya',
+      role: 'reader',
+      allowed_tags: [],
+      can_discover: null,
+      create_only: true,
+    },
+  });
+});
+
+test('buildPersonUpsertPayload preserves non-local SSO identifiers in proxy/cloudflare mode', () => {
+  const proxyId = buildPersonUpsertPayload({
+    mode: 'add',
+    authMode: 'proxy',
+    email: "google-oauth2|o'brien@example.com",
+    name: "O'Brien",
+    effectiveRole: 'reader',
+    shelfScope: 'all',
+    selectedTags: [],
+    canDiscover: true,
+    discoverTouched: false,
+  });
+  assert.deepEqual(proxyId, {
+    ok: true,
+    payload: {
+      id: "google-oauth2|o'brien@example.com",
+      display_name: "O'Brien",
+      role: 'reader',
+      allowed_tags: [],
+      can_discover: null,
+    },
+  });
 });

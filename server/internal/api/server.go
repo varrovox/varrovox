@@ -63,10 +63,12 @@ type Server struct {
 	uploadLocks       map[string]*sync.Mutex
 	enrichMu          sync.Mutex
 	inflightGutenberg map[int]bool
-	bgCtx             context.Context
-	bgCancel          context.CancelFunc
+	bgCtx               context.Context
+	bgCancel            context.CancelFunc
 	bgWg                sync.WaitGroup
+	setupMu             sync.Mutex
 	authLimiter         *authFailureLimiter
+	accountLimiter      *authFailureLimiter
 	liveActivityMu      sync.Mutex
 	liveActivity        map[string]liveActivityEntry
 	liveActivityLastPub map[string]time.Time
@@ -144,6 +146,7 @@ func New(cfg config.Config, database *db.DB, lib *library.Service, w worker.Conv
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
 		authLimiter:       newAuthFailureLimiter(),
+		accountLimiter:    newAuthFailureLimiterWithLimit(authFailureWindow, accountFailureMaxAttempts),
 	}
 	if jm != nil {
 		jm.MetadataEnricher = func(ctx context.Context, params map[string]any, updateProgress func(int, string)) (any, error) {
@@ -234,6 +237,7 @@ func (s *Server) Handler() http.Handler {
 		if devOrigin != "" {
 			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Origin", devOrigin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Cf-Access-Jwt-Assertion, Cf-Access-Authenticated-User-Email")
 			if r.Method == http.MethodOptions {
@@ -245,13 +249,13 @@ func (s *Server) Handler() http.Handler {
 			writeErr(w, http.StatusForbidden, fmt.Errorf("cross-origin request blocked: %w", err))
 			return
 		}
-		// Authenticate all /api/* routes except /api/health (used by container healthchecks).
-		// Static SPA assets (/, manifest, icons, JS/CSS) stay accessible so iOS PWA icon/manifest
-		// fetches (which omit cookies) always succeed while Cloudflare Access gates the domain.
-		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" {
-			hasAuthHeader := strings.TrimSpace(r.Header.Get("Authorization")) != ""
-			hasCFJWT := s.Auth.Mode == "cloudflare" && (strings.TrimSpace(r.Header.Get("Cf-Access-Jwt-Assertion")) != "" || hasNonEmptyCookie(r, "CF_Authorization"))
-			rateLimitAuth := hasAuthHeader || hasCFJWT
+		// Authenticate all /api/* routes except public auth/health endpoints (/api/health,
+		// /api/auth/status, /api/auth/setup, /api/auth/login, /api/auth/logout, /api/auth/invite/*).
+		// Static SPA assets (/, manifest, icons, JS/CSS) stay accessible so the login UI renders
+		// and iOS PWA icon/manifest fetches (which omit cookies) always succeed.
+		cleanAPIPath := path.Clean(r.URL.Path)
+		if strings.HasPrefix(cleanAPIPath, "/api/") && !isPublicAuthAPIPath(cleanAPIPath) {
+			rateLimitAuth := s.shouldRateLimitAuth(r)
 			if rateLimitAuth && !s.checkAuthRateLimit(w, r) {
 				return
 			}
@@ -263,19 +267,31 @@ func (s *Server) Handler() http.Handler {
 				writeErr(w, http.StatusUnauthorized, err)
 				return
 			}
+			if user.SessionRefreshed {
+				if c, cerr := r.Cookie(auth.SessionCookieName); cerr == nil && strings.TrimSpace(c.Value) != "" {
+					s.setSessionCookie(w, r, c.Value, db.DefaultSessionTTL)
+				}
+			}
 			if user.TokenID != "" {
-				cleanPath := path.Clean(r.URL.Path)
 				isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
 				if user.TokenScope != "write" && !isReadMethod {
 					writeErr(w, http.StatusForbidden, fmt.Errorf("API token is read-only"))
 					return
 				}
-				if cleanPath == "/api/me/sync" || strings.HasPrefix(cleanPath, "/api/me/sync/") {
+				if cleanAPIPath == "/api/me/sync" || strings.HasPrefix(cleanAPIPath, "/api/me/sync/") {
 					writeErr(w, http.StatusForbidden, fmt.Errorf("API tokens cannot access e-reader sync credentials"))
 					return
 				}
-				if (cleanPath == "/api/me/tokens" || strings.HasPrefix(cleanPath, "/api/me/tokens/")) && !isReadMethod {
+				if (cleanAPIPath == "/api/me/tokens" || strings.HasPrefix(cleanAPIPath, "/api/me/tokens/")) && !isReadMethod {
 					writeErr(w, http.StatusForbidden, fmt.Errorf("API tokens cannot create or revoke API tokens; use an interactive session"))
+					return
+				}
+				if strings.HasPrefix(cleanAPIPath, "/api/auth/") {
+					writeErr(w, http.StatusForbidden, fmt.Errorf("API tokens cannot manage login credentials or sessions; use an interactive session"))
+					return
+				}
+				if strings.HasPrefix(cleanAPIPath, "/api/users/") && (strings.HasSuffix(cleanAPIPath, "/invite") || strings.HasSuffix(cleanAPIPath, "/password") || strings.HasSuffix(cleanAPIPath, "/sessions")) {
+					writeErr(w, http.StatusForbidden, fmt.Errorf("API tokens cannot manage user credentials or sessions; use an interactive session"))
 					return
 				}
 			}
@@ -440,6 +456,16 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/health", s.handleHealth)
 	m.HandleFunc("GET /api/meta", s.handleMeta)
 
+	// Built-in local authentication, first-run setup, session lifecycle, and one-time invites
+	m.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	m.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
+	m.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	m.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	m.HandleFunc("POST /api/auth/logout-all", s.handleAuthLogoutAll)
+	m.HandleFunc("POST /api/auth/password", s.handleAuthChangePassword)
+	m.HandleFunc("POST /api/auth/invite/inspect", s.handleInspectAuthInvite)
+	m.HandleFunc("POST /api/auth/invite/accept", s.handleAcceptAuthInvite)
+
 	m.HandleFunc("GET /api/books", s.handleListBooks)
 	m.HandleFunc("POST /api/books/sync", s.handleSyncBooks)
 	m.HandleFunc("POST /api/books/bulk", s.handleBulkBooksOrganize)
@@ -573,6 +599,9 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/users", s.handleUpsertUser)
 	m.HandleFunc("PUT /api/users", s.handleUpsertUser)
 	m.HandleFunc("DELETE /api/users/{id}", s.handleDeleteUser)
+	m.HandleFunc("POST /api/users/{id}/invite", s.handleCreateUserInvite)
+	m.HandleFunc("POST /api/users/{id}/password", s.handleAdminSetUserPassword)
+	m.HandleFunc("DELETE /api/users/{id}/sessions", s.handleAdminRevokeUserSessions)
 	m.HandleFunc("GET /api/admin/dashboard", s.handleAdminDashboard)
 	m.HandleFunc("GET /api/admin/users/{id}/activity", s.handleAdminUserActivity)
 

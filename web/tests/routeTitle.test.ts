@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  formatAuthPageTitle,
   formatPageTitle,
   resolveKnownEntityTitle,
   routeEntityKey,
@@ -50,6 +51,15 @@ describe('routeTitle helpers', () => {
     assert.equal(formatPageTitle({ name: 'admin', tab: 'organize' }), 'Admin: Organize · Varrovox');
     assert.equal(formatPageTitle({ name: 'admin', tab: 'jobs' }), 'Admin: Jobs · Varrovox');
     assert.equal(formatPageTitle({ name: 'admin', tab: 'system' }), 'Admin: System · Varrovox');
+    assert.equal(formatPageTitle({ name: 'invite', token: 'vvi_123' }), 'Accept invitation · Varrovox');
+
+    // Auth gate titles
+    assert.equal(formatAuthPageTitle('loading'), 'Varrovox');
+    assert.equal(formatAuthPageTitle('setup'), 'Set up · Varrovox');
+    assert.equal(formatAuthPageTitle('login'), 'Sign in · Varrovox');
+    assert.equal(formatAuthPageTitle('recovery'), 'Account recovery · Varrovox');
+    assert.equal(formatAuthPageTitle('invite', 'invite'), 'Accept invitation · Varrovox');
+    assert.equal(formatAuthPageTitle('invite', 'reset'), 'Reset password · Varrovox');
   });
 
   it('resolves entity titles preferring loaded detail over summary lists and splitting subtitles', () => {

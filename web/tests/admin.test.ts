@@ -81,9 +81,22 @@ describe('admin dashboard helpers & routing', () => {
       '1 reader · 1 reading'
     );
 
+    assert.equal(formatAuthModeLabel('local'), 'Built-in accounts');
     assert.equal(formatAuthModeLabel('cloudflare'), 'Cloudflare Access');
     assert.equal(formatAuthModeLabel('proxy'), 'Reverse proxy header');
     assert.equal(formatAuthModeLabel('none'), 'Local mode · no sign-in');
+
+    assert.deepEqual(parseRouteHash('#/invite/vvi_abc123'), { name: 'invite', token: 'vvi_abc123' });
+    assert.deepEqual(parseRouteHash('#/invite'), { name: 'invite', token: '' });
+    assert.deepEqual(parseRouteHash('#/invite/'), { name: 'invite', token: '' });
+    assert.equal(
+      routesEqual({ name: 'invite', token: 'vvi_abc123' }, { name: 'invite', token: 'vvi_abc123' }),
+      true
+    );
+    assert.equal(
+      routesEqual({ name: 'invite', token: 'vvi_abc123' }, { name: 'invite', token: 'vvi_other' }),
+      false
+    );
 
     assert.equal(
       totalAdminAttentionCount({

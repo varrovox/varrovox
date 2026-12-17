@@ -12,7 +12,7 @@ import (
 
 func (a *App) cmdUsers(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		fmt.Fprint(a.Out, "Usage: vv users (list | upsert <email> | delete <email>)\n")
+		fmt.Fprint(a.Out, "Usage: vv users (list | upsert <user-id> | delete <user-id>)\n")
 		if a.Global.Help {
 			return nil
 		}
@@ -59,7 +59,7 @@ func (a *App) cmdUsers(ctx context.Context, args []string) error {
 		fs.String(&tagsCSV, "tags", "", "", "Allowed shelf tags (comma-separated; empty string clears to all shelves)")
 		fs.String(&canDiscoverStr, "can-discover", "", "", "Book discovery override: true | false | default")
 		if a.Global.Help {
-			fmt.Fprintf(a.Out, "Usage: vv users upsert <email> [--name ...] [--role admin|reader] [--tags ...] [--can-discover true|false|default] [--dry-run]\n\nPreserves omitted fields for existing users so partial updates never clear shelf tags.\n\nFlags:\n%s", fs.FormatUsage())
+			fmt.Fprintf(a.Out, "Usage: vv users upsert <user-id> [--name ...] [--role admin|reader] [--tags ...] [--can-discover true|false|default] [--dry-run]\n\nPreserves omitted fields for existing users so partial updates never clear shelf tags.\n\nFlags:\n%s", fs.FormatUsage())
 			return nil
 		}
 		if err := fs.Parse(rest); err != nil {
@@ -67,7 +67,7 @@ func (a *App) cmdUsers(ctx context.Context, args []string) error {
 		}
 		pos := fs.Args()
 		if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
-			return &CLIError{Code: ExitUsage, Message: "usage: vv users upsert <email> [flags]"}
+			return &CLIError{Code: ExitUsage, Message: "usage: vv users upsert <user-id> [flags]"}
 		}
 		targetID := strings.ToLower(strings.TrimSpace(pos[0]))
 		c, _, err := a.client()
@@ -146,11 +146,11 @@ func (a *App) cmdUsers(ctx context.Context, args []string) error {
 
 	case "delete":
 		if a.Global.Help || len(rest) != 1 {
-			fmt.Fprintln(a.Out, "Usage: vv users delete <email> [--dry-run]")
+			fmt.Fprintln(a.Out, "Usage: vv users delete <user-id> [--dry-run]")
 			if a.Global.Help {
 				return nil
 			}
-			return &CLIError{Code: ExitUsage, Message: "usage: vv users delete <email>"}
+			return &CLIError{Code: ExitUsage, Message: "usage: vv users delete <user-id>"}
 		}
 		id := strings.TrimSpace(rest[0])
 		if a.Global.DryRun {

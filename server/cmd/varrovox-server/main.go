@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -16,7 +18,10 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/varrovox/varrovox/server/internal/api"
+	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/config"
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/events"
@@ -72,8 +77,12 @@ func main() {
 	cfg := config.Load()
 	var showVersion bool
 	var healthcheck bool
+	var resetPasswordUser string
+	var createAdminUser string
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.BoolVar(&healthcheck, "healthcheck", false, "Probe local /api/health endpoint and exit")
+	flag.StringVar(&resetPasswordUser, "reset-password", "", "Reset the local login password for an existing user and exit")
+	flag.StringVar(&createAdminUser, "create-admin", "", "Create or promote a local admin account with a password and exit")
 	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address")
 	flag.StringVar(&cfg.BooksDir, "books", cfg.BooksDir, "Books directory")
 	flag.StringVar(&cfg.LexiconsDir, "lexicons", cfg.LexiconsDir, "Shared lexicons directory")
@@ -88,6 +97,9 @@ func main() {
 	if healthcheck {
 		os.Exit(runHealthcheck(cfg.Addr))
 	}
+	if strings.TrimSpace(resetPasswordUser) != "" || strings.TrimSpace(createAdminUser) != "" {
+		os.Exit(runAccountCLI(cfg.DBPath, strings.TrimSpace(resetPasswordUser), strings.TrimSpace(createAdminUser)))
+	}
 
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("invalid configuration: %v", err)
@@ -101,6 +113,10 @@ func main() {
 		log.Fatalf("open db: %v", err)
 	}
 	defer database.Close()
+
+	if err := bootstrapInitialLocalAdmin(cfg, database); err != nil {
+		log.Fatalf("initial admin setup: %v", err)
+	}
 
 	lib := &library.Service{
 		BooksDir:     cfg.BooksDir,
@@ -231,6 +247,17 @@ func main() {
 			remoteMode = "enabled"
 		}
 		log.Printf("[varrovox-server] listening on http://%s (auth=%s, prep=%s, remote_worker=%s, idle worker timeout=%s)", displayAddr, cfg.AuthMode, prepMode, remoteMode, cfg.WorkerIdleTimeout)
+		if cfg.AuthMode == "local" {
+			if setupReq, recReq, serr := srv.Auth.LocalSetupState(); serr == nil {
+				if setupReq {
+					log.Printf("[varrovox-server] first-run setup required — open http://%s to create the admin account", displayAddr)
+				} else if recReq {
+					log.Printf("[varrovox-server] WARNING: existing accounts have no local password — run 'varrovox-server --reset-password <user>' or '--create-admin <user>' to enable sign-in")
+				} else if n, cerr := database.CountCredentialedAdmins(); cerr == nil && n == 0 {
+					log.Printf("[varrovox-server] WARNING: no admin account has a local password — run 'varrovox-server --create-admin <user>' or '--reset-password <admin>'")
+				}
+			}
+		}
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %v", err)
 		}
@@ -241,4 +268,214 @@ func main() {
 	<-sigCh
 	log.Printf("[varrovox-server] shutting down gracefully (pausing active jobs for resume)...")
 	shutdown()
+}
+
+func resolveInitialAdminPassword(cfg config.Config) (string, error) {
+	if cfg.InitialAdminPasswordFile != "" {
+		raw, err := fsutil.ReadFileBounded(cfg.InitialAdminPasswordFile, 4096)
+		if err != nil {
+			return "", fmt.Errorf("read VARROVOX_INITIAL_ADMIN_PASSWORD_FILE: %w", err)
+		}
+		return strings.TrimRight(string(raw), "\r\n"), nil
+	}
+	return cfg.InitialAdminPassword, nil
+}
+
+func bootstrapInitialLocalAdmin(cfg config.Config, database *db.DB) error {
+	if cfg.AuthMode != "local" || cfg.InitialAdminUser == "" {
+		return nil
+	}
+	// Skip before reading any password file so removing a one-time secret file after initial
+	// bootstrap never breaks container restarts.
+	nonDefault, err := database.CountNonDefaultUsers()
+	if err != nil {
+		return err
+	}
+	if nonDefault > 0 {
+		log.Printf("[varrovox-server] skipping VARROVOX_INITIAL_ADMIN_USER: accounts already exist in database")
+		return nil
+	}
+	id, err := auth.ValidateUserID(cfg.InitialAdminUser)
+	if err != nil {
+		return fmt.Errorf("VARROVOX_INITIAL_ADMIN_USER: %w", err)
+	}
+	pw, err := resolveInitialAdminPassword(cfg)
+	if err != nil {
+		return err
+	}
+	if err := auth.ValidatePassword(pw); err != nil {
+		return fmt.Errorf("VARROVOX_INITIAL_ADMIN_PASSWORD: %w", err)
+	}
+	hash, err := auth.HashPassword(pw)
+	if err != nil {
+		return err
+	}
+	name := auth.ClampDisplayName(cfg.InitialAdminName)
+	if name == "" {
+		if i := strings.Index(id, "@"); i > 0 {
+			name = id[:i]
+		} else {
+			name = id
+		}
+	}
+	if _, err := database.CreateInitialAdmin(db.UserRow{
+		ID:          id,
+		DisplayName: name,
+		Role:        "admin",
+		AllowedTags: []string{},
+	}, hash); err != nil {
+		return err
+	}
+	_ = database.MigrateDefaultUserData(id)
+	log.Printf("[varrovox-server] seeded initial local admin account %q", id)
+	return nil
+}
+
+func runAccountCLI(dbPath, resetUser, createAdmin string) int {
+	return runAccountCLIWithIO(dbPath, resetUser, createAdmin, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func readPasswordFromReader(r io.Reader, stderr io.Writer, prompt string) (string, error) {
+	if f, ok := r.(*os.File); ok {
+		fd := int(f.Fd())
+		if term.IsTerminal(fd) {
+			fmt.Fprint(stderr, prompt)
+			pw1, err := term.ReadPassword(fd)
+			fmt.Fprintln(stderr)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprint(stderr, "Confirm password: ")
+			pw2, err := term.ReadPassword(fd)
+			fmt.Fprintln(stderr)
+			if err != nil {
+				return "", err
+			}
+			if string(pw1) != string(pw2) {
+				return "", fmt.Errorf("passwords do not match")
+			}
+			return string(pw1), nil
+		}
+	}
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && err != io.EOF {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func runAccountCLIWithIO(dbPath, resetUser, createAdmin string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if resetUser != "" && createAdmin != "" {
+		fmt.Fprintln(stderr, "error: specify only one of --reset-password or --create-admin")
+		return 2
+	}
+	if resetUser != "" && dbPath != ":memory:" {
+		if _, err := os.Stat(dbPath); err != nil {
+			fmt.Fprintf(stderr, "error: database %q not found: %v\n", dbPath, err)
+			return 1
+		}
+	}
+	database, err := db.Open(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: open db: %v\n", err)
+		return 1
+	}
+	defer database.Close()
+
+	if resetUser != "" {
+		id, err := auth.ValidateUserID(resetUser)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 2
+		}
+		existing, err := database.GetUser(id)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: lookup user: %v\n", err)
+			return 1
+		}
+		if existing == nil {
+			fmt.Fprintf(stderr, "error: user %q not found (use --create-admin %q to create a new admin)\n", id, id)
+			return 1
+		}
+		pw, err := readPasswordFromReader(stdin, stderr, fmt.Sprintf("New password for %s: ", id))
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if err := auth.ValidatePassword(pw); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 2
+		}
+		hash, err := auth.HashPassword(pw)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if err := database.SetUserPassword(id, hash, true, ""); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Password updated for %s (existing sessions signed out).\n", id)
+		return 0
+	}
+
+	id, err := auth.ValidateUserID(createAdmin)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	pw, err := readPasswordFromReader(stdin, stderr, fmt.Sprintf("Password for admin %s: ", id))
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := auth.ValidatePassword(pw); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	hash, err := auth.HashPassword(pw)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	existing, err := database.GetUser(id)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: lookup user: %v\n", err)
+		return 1
+	}
+	if existing != nil {
+		existing.Role = "admin"
+		existing.AllowedTags = []string{}
+		existing.DiscoverOverride = nil
+		if _, err := database.UpsertUserAtomic(*existing, hash, false, false); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Admin account %s updated (existing sessions signed out).\n", id)
+		return 0
+	}
+
+	nonDefault, err := database.CountNonDefaultUsers()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: count users: %v\n", err)
+		return 1
+	}
+	name := id
+	if i := strings.Index(id, "@"); i > 0 {
+		name = id[:i]
+	}
+	if _, err := database.CreateUserWithPassword(db.UserRow{
+		ID:          id,
+		DisplayName: name,
+		Role:        "admin",
+		AllowedTags: []string{},
+	}, hash); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if nonDefault == 0 {
+		_ = database.MigrateDefaultUserData(id)
+	}
+	fmt.Fprintf(stdout, "Admin account %s created.\n", id)
+	return 0
 }

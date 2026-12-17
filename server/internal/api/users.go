@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -138,19 +140,26 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	allTags, _ := s.DB.ListAllBookTags()
 	progressStats, _ := s.DB.ListAdminUserProgressStats()
+	pendingInvites, _ := s.DB.ListPendingInviteUserIDs()
 	type userDTO struct {
 		db.UserRow
 		EnvAdmin        bool   `json:"env_admin"`
+		InviteExpiresAt string `json:"invite_expires_at,omitempty"`
 		InProgressCount int    `json:"in_progress_count"`
 		FinishedCount   int    `json:"finished_count"`
 		LastActivityAt  string `json:"last_activity_at,omitempty"`
 	}
 	out := make([]userDTO, 0, len(users))
+	hideDefault := s.Auth != nil && s.Auth.Mode != "" && s.Auth.Mode != "none"
 	for _, u := range users {
+		if hideDefault && u.ID == model.DefaultUserID {
+			continue
+		}
 		st := progressStats[u.ID]
 		out = append(out, userDTO{
 			UserRow:         u,
 			EnvAdmin:        s.Auth.IsEnvAdmin(u.ID) || u.ID == model.DefaultUserID,
+			InviteExpiresAt: pendingInvites[u.ID],
 			InProgressCount: st.InProgress,
 			FinishedCount:   st.Finished,
 			LastActivityAt:  st.LastActivityAt,
@@ -193,14 +202,74 @@ func (s *Server) handleUpsertUser(w http.ResponseWriter, r *http.Request) {
 		Role        string               `json:"role"`
 		AllowedTags []string             `json:"allowed_tags"`
 		CanDiscover optionalNullableBool `json:"can_discover"`
+		Password    string               `json:"password"`
+		CreateOnly  bool                 `json:"create_only"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	id := strings.ToLower(strings.TrimSpace(req.ID))
-	if id == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("user id (email) is required"))
+	rawID := strings.ToLower(strings.TrimSpace(req.ID))
+	var id string
+	switch {
+	case rawID == model.DefaultUserID && (s.Auth.Mode == "" || s.Auth.Mode == "none"):
+		id = model.DefaultUserID
+	case s.Auth.Mode == "local":
+		validID, err := auth.ValidateUserID(rawID)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		id = validID
+	default:
+		// In cloudflare / proxy / none modes, preserve compatibility with external IdP user IDs
+		// (e.g., OAuth sub values, apostrophe emails, or domain logins).
+		validID, err := auth.ValidateExternalUserID(rawID)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		id = validID
+	}
+	var passwordHash string
+	if req.Password != "" {
+		if s.Auth.Mode != "local" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("passwords can only be set in built-in local authentication mode"))
+			return
+		}
+		if actor.TokenID != "" {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("API tokens cannot set user passwords; use an interactive session"))
+			return
+		}
+		if id == actor.ID {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("use Change password to update your own password"))
+			return
+		}
+		if s.Auth.IsEnvAdmin(id) && !actor.EnvAdmin {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("cannot manage credentials for an env-pinned admin"))
+			return
+		}
+		if err := auth.ValidatePassword(req.Password); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		var err error
+		passwordHash, err = auth.HashPasswordContext(r.Context(), req.Password)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, fmt.Errorf("failed to secure password"))
+			return
+		}
+	}
+	existing, err := s.DB.GetUser(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if req.CreateOnly && existing != nil {
+		writeErr(w, http.StatusConflict, fmt.Errorf("user %q already exists", id))
 		return
 	}
 	role := req.Role
@@ -214,7 +283,7 @@ func (s *Server) handleUpsertUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("cannot demote your own admin account"))
 		return
 	}
-	name := strings.TrimSpace(req.DisplayName)
+	name := auth.ClampDisplayName(req.DisplayName)
 	if name == "" {
 		if i := strings.Index(id, "@"); i > 0 {
 			name = id[:i]
@@ -229,7 +298,7 @@ func (s *Server) handleUpsertUser(w http.ResponseWriter, r *http.Request) {
 		discoverOverride = nil
 	} else if req.CanDiscover.Set {
 		discoverOverride = req.CanDiscover.Value
-	} else if existing, err := s.DB.GetUser(id); err == nil && existing != nil {
+	} else if existing != nil {
 		// Preserve existing override when caller omits the can_discover field
 		discoverOverride = existing.DiscoverOverride
 	}
@@ -240,12 +309,16 @@ func (s *Server) handleUpsertUser(w http.ResponseWriter, r *http.Request) {
 		AllowedTags:      tags,
 		DiscoverOverride: discoverOverride,
 	}
-	if err := s.DB.UpsertUser(row); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	saved, err := s.DB.GetUser(id)
+	saved, err := s.DB.UpsertUserAtomic(row, passwordHash, req.CreateOnly, s.Auth.Mode == "local")
 	if err != nil {
+		if errors.Is(err, db.ErrUserExists) {
+			writeErr(w, http.StatusConflict, fmt.Errorf("user %q already exists", id))
+			return
+		}
+		if errors.Is(err, db.ErrLastAdmin) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -270,7 +343,11 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("cannot delete current user or env-pinned admin"))
 		return
 	}
-	if err := s.DB.DeleteUser(id); err != nil {
+	if err := s.DB.DeleteUserChecked(id, s.Auth.Mode == "local"); err != nil {
+		if errors.Is(err, db.ErrLastAdmin) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}

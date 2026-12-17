@@ -284,6 +284,12 @@ func (s *Server) revalidateSSEUser(user auth.User) (auth.User, bool) {
 			return user, false
 		}
 	}
+	if s.DB != nil && user.SessionID != "" {
+		active, err := s.DB.IsSessionActive(user.SessionID)
+		if err != nil || !active {
+			return user, false
+		}
+	}
 	if s.DB != nil && s.Auth != nil && s.Auth.Mode != "" && s.Auth.Mode != "none" {
 		row, err := s.DB.GetUser(user.ID)
 		if err != nil || row == nil {
@@ -292,6 +298,7 @@ func (s *Server) revalidateSSEUser(user auth.User) (auth.User, bool) {
 		refreshed := s.Auth.UserFromRow(row)
 		refreshed.TokenID = user.TokenID
 		refreshed.TokenScope = user.TokenScope
+		refreshed.SessionID = user.SessionID
 		refreshed.ExpiresAt = user.ExpiresAt
 		return refreshed, true
 	}

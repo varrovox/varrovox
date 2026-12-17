@@ -16,8 +16,10 @@ import (
 
 type User struct {
 	model.CurrentUserInfo
-	Authenticated bool  `json:"-"`
-	ExpiresAt     int64 `json:"-"` // optional JWT exp (Unix seconds) for long-lived stream revalidation
+	Authenticated    bool   `json:"-"`
+	SessionID        string `json:"-"` // active local session ID (for SSE revalidation and self-session preservation)
+	SessionRefreshed bool   `json:"-"` // true when sliding session expiry was just extended in DB
+	ExpiresAt        int64  `json:"-"` // optional JWT or session exp (Unix seconds) for long-lived stream revalidation
 }
 
 func (u User) CanAccessTags(bookTags []string) bool {
@@ -51,8 +53,10 @@ func FromContext(ctx context.Context) User {
 	}
 }
 
+const SessionCookieName = "vv_session"
+
 type Authenticator struct {
-	Mode              string // "none" | "cloudflare" | "proxy"
+	Mode              string // "local" | "none" | "cloudflare" | "proxy"
 	ProxyUserHeader   string
 	AdminEmails       map[string]bool
 	DefaultReaderTags []string
@@ -178,6 +182,8 @@ func (a *Authenticator) Authenticate(r *http.Request) (User, error) {
 	switch a.Mode {
 	case "none", "":
 		return a.resolveDBUser(model.DefaultUserID, "Local Admin", true)
+	case "local":
+		return a.authenticateSession(r)
 	case "proxy":
 		hdr := a.ProxyUserHeader
 		if hdr == "" {
@@ -233,6 +239,66 @@ func (a *Authenticator) Authenticate(r *http.Request) (User, error) {
 	default:
 		return User{}, fmt.Errorf("unsupported auth mode %q", a.Mode)
 	}
+}
+
+func (a *Authenticator) authenticateSession(r *http.Request) (User, error) {
+	if a.DB == nil {
+		return User{}, errors.New("session authentication unavailable")
+	}
+	c, err := r.Cookie(SessionCookieName)
+	if err != nil || strings.TrimSpace(c.Value) == "" {
+		return User{}, errors.New("sign in required")
+	}
+	sess, expUnix, err := a.DB.LookupActiveSession(c.Value)
+	if err != nil {
+		return User{}, fmt.Errorf("verify session: %w", err)
+	}
+	if sess == nil {
+		return User{}, errors.New("session expired — please sign in again")
+	}
+	if sess.UserID == model.DefaultUserID {
+		return User{}, fmt.Errorf("reserved user id %q is not permitted in local auth mode", model.DefaultUserID)
+	}
+	row, err := a.DB.GetUser(sess.UserID)
+	if err != nil {
+		return User{}, fmt.Errorf("load session user: %w", err)
+	}
+	if row == nil {
+		return User{}, errors.New("session user no longer exists")
+	}
+	var sessionRefreshed bool
+	if nextExp, touched := a.DB.TouchSession(sess.ID, row.ID, db.DefaultSessionTTL); touched && nextExp > 0 {
+		expUnix = nextExp
+		sessionRefreshed = true
+	}
+	u := a.UserFromRow(row)
+	u.SessionID = sess.ID
+	u.SessionRefreshed = sessionRefreshed
+	u.ExpiresAt = expUnix
+	return u, nil
+}
+
+// LocalSetupState reports whether a local-auth server still needs initial admin setup
+// or operator password recovery (when non-default users exist without passwords).
+func (a *Authenticator) LocalSetupState() (setupRequired, recoveryRequired bool, err error) {
+	if a == nil || a.Mode != "local" || a.DB == nil {
+		return false, false, nil
+	}
+	nonDefault, err := a.DB.CountNonDefaultUsers()
+	if err != nil {
+		return false, false, err
+	}
+	if nonDefault == 0 {
+		return true, false, nil
+	}
+	credUsers, err := a.DB.CountCredentialedUsers()
+	if err != nil {
+		return false, false, err
+	}
+	if credUsers == 0 {
+		return false, true, nil
+	}
+	return false, false, nil
 }
 
 func (a *Authenticator) PeerTrusted(remoteAddr string) bool {

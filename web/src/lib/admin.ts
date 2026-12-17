@@ -38,6 +38,7 @@ export function formatPopularReaders(
 }
 
 export function formatAuthModeLabel(mode?: string | null): string {
+  if (mode === 'local') return 'Built-in accounts';
   if (mode === 'cloudflare') return 'Cloudflare Access';
   if (mode === 'proxy') return 'Reverse proxy header';
   return 'Local mode · no sign-in';
