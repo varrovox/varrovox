@@ -777,3 +777,75 @@ type SeriesOrderPreview struct {
 	MismatchCount    int                     `json:"mismatch_count"`
 	UnmatchedCount   int                     `json:"unmatched_count"`
 }
+
+type AdminActivityEntry struct {
+	UserID        string `json:"user_id"`
+	UserName      string `json:"user_name"`
+	BookSlug      string `json:"book_slug"`
+	BookTitle     string `json:"book_title"`
+	BookSubtitle  string `json:"book_subtitle,omitempty"`
+	BookSeries    string `json:"book_series,omitempty"`
+	BookAuthor    string `json:"book_author"`
+	CoverPath     string `json:"cover_path"`
+	BookUpdatedAt string `json:"book_updated_at"`
+	ChapterFile   string `json:"chapter_file"`
+	ChapterIndex  int    `json:"chapter_index"`
+	ChapterTitle  string `json:"chapter_title"`
+	PositionMS    int64  `json:"position_ms"`
+	Percent       int    `json:"percent"`
+	Device        string `json:"device"`
+	Mode          string `json:"mode,omitempty"` // "reading" | "listening"
+	FinishedAt    string `json:"finished_at,omitempty"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+type AdminPopularBook struct {
+	BookSlug        string `json:"book_slug"`
+	Title           string `json:"title"`
+	Subtitle        string `json:"subtitle,omitempty"`
+	Series          string `json:"series,omitempty"`
+	Author          string `json:"author"`
+	CoverPath       string `json:"cover_path"`
+	UpdatedAt       string `json:"updated_at"`
+	ActiveReaders   int    `json:"active_readers"`
+	FinishedReaders int    `json:"finished_readers"`
+	TotalReaders    int    `json:"total_readers"`
+	LastActivityAt  string `json:"last_activity_at"`
+}
+
+type AdminPronunciationFlag struct {
+	ID           string `json:"id"`
+	BookSlug     string `json:"book_slug"`
+	BookTitle    string `json:"book_title"`
+	BookSubtitle string `json:"book_subtitle,omitempty"`
+	BookSeries   string `json:"book_series,omitempty"`
+	UserID       string `json:"user_id"`
+	UserName     string `json:"user_name"`
+	ChapterFile  string `json:"chapter_file"`
+	ChapterTitle string `json:"chapter_title"`
+	SentenceID   string `json:"sentence_id"`
+	QuoteText    string `json:"quote_text"`
+	Note         string `json:"note"`
+	CreatedAt    string `json:"created_at"`
+}
+
+type AdminLibraryStats struct {
+	TotalBooks       int   `json:"total_books"`
+	SyncedBooks      int   `json:"synced_books"`
+	ReadyToSyncBooks int   `json:"ready_to_sync_books"`
+	EbookOnlyBooks   int   `json:"ebook_only_books"`
+	AudioOnlyBooks   int   `json:"audio_only_books"`
+	MissingBooks     int   `json:"missing_books"`
+	HiddenBooks      int   `json:"hidden_books"`
+	TotalDurationMS  int64 `json:"total_duration_ms"`
+	SeriesCount      int   `json:"series_count"`
+	AuthorsCount     int   `json:"authors_count"`
+	CollectionsCount int   `json:"collections_count"`
+}
+
+type AdminUserProgressStats struct {
+	UserID         string `json:"user_id"`
+	InProgress     int    `json:"in_progress_count"`
+	Finished       int    `json:"finished_count"`
+	LastActivityAt string `json:"last_activity_at,omitempty"`
+}

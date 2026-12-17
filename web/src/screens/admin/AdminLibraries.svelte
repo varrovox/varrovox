@@ -5,29 +5,29 @@
     type BookSummary,
     type LibraryRootRow,
     type MatchSuggestionRow,
-  } from '../lib/api';
-  import { covers } from '../lib/covers.svelte';
+  } from '../../lib/api';
+  import { covers } from '../../lib/covers.svelte';
   import {
     displayBookTitle,
     fmtRelativeTime,
     fmtRelativeTimeInline,
     isAudioOnlyBook,
-  } from '../lib/format';
-  import { acceptSuggestedMatch, removeAcceptedMatch } from '../lib/matches';
+  } from '../../lib/format';
+  import { acceptSuggestedMatch, removeAcceptedMatch } from '../../lib/matches';
   import {
     Button,
     ConfirmDialog,
     Cover,
-    Dialog,
     Disclosure,
     ProgressBar,
     Skeleton,
     ToggleRow,
     focusAfterRowRemoval,
-  } from '../lib/ui';
-  import MatchDismissConfirm from '../components/MatchDismissConfirm.svelte';
-  import FolderFormDialog from './FolderFormDialog.svelte';
-  import MatchSuggestionRowItem from './MatchSuggestionRow.svelte';
+    focusIsLost,
+  } from '../../lib/ui';
+  import MatchDismissConfirm from '../../components/MatchDismissConfirm.svelte';
+  import FolderFormDialog from '../../shell/FolderFormDialog.svelte';
+  import MatchSuggestionRowItem from '../../shell/MatchSuggestionRow.svelte';
 
   export interface ScanProgressEvent {
     root_id?: string;
@@ -37,16 +37,20 @@
   }
 
   interface Props {
-    open?: boolean;
+    rescanning: boolean;
+    watchDirEnabled: boolean;
     onOpenBook: (slug: string) => void;
+    onRescan: () => void;
     onMatchesChanged?: (pendingCount: number) => void;
     onLibraryChanged?: () => void;
     onNotify: (msg: string, isErr?: boolean) => void;
   }
 
   let {
-    open = $bindable(false),
+    rescanning,
+    watchDirEnabled,
     onOpenBook,
+    onRescan,
     onMatchesChanged,
     onLibraryChanged,
     onNotify,
@@ -101,10 +105,8 @@
   let dismissMatchTarget = $state<{ match: MatchSuggestionRow; idx: number } | null>(null);
   let dismissMatchConfirmOpen = $state(false);
 
-  let sheetScopeEl = $state<HTMLDivElement | null>(null);
-  let dialogRef = $state<Dialog | null>(null);
+  let scopeEl = $state<HTMLDivElement | null>(null);
   let reloadSeq = 0;
-  let wasOpen = false;
 
   let anyScanning = $derived(
     roots.some((r) => r.status === 'scanning') || Object.keys(liveProgress).length > 0
@@ -213,9 +215,9 @@
 
   export async function reload(silent = false) {
     const seq = ++reloadSeq;
-    const retryingFromError = !silent && !hasLoadedOnce && Boolean(loadError);
     if (!silent) {
       loading = true;
+      loadError = '';
     }
     try {
       const [libRes, matchRes, hidRes, missRes] = await Promise.all([
@@ -237,7 +239,6 @@
       hasLoadedOnce = true;
       loadError = '';
 
-      // Reconcile liveProgress against authoritative server root status so finished/deleted roots never stick.
       const scanningIds = new Set(nextRoots.filter((r) => r.status === 'scanning').map((r) => r.id));
       let lpChanged = false;
       const nextLP: Record<string, ScanProgressEvent> = {};
@@ -248,15 +249,9 @@
           lpChanged = true;
         }
       }
-      if (lpChanged) {
-        liveProgress = nextLP;
-      }
+      if (lpChanged) liveProgress = nextLP;
 
       onMatchesChanged?.(matches.length);
-      if (retryingFromError) {
-        await tick();
-        dialogRef?.focusTitle();
-      }
     } catch (e: unknown) {
       if (seq === reloadSeq) {
         const msg =
@@ -280,30 +275,14 @@
         delete next[ev.root_id];
         liveProgress = next;
       }
-      if (open) void reload(true);
+      void reload(true);
       return;
     }
     liveProgress = { ...liveProgress, [ev.root_id]: ev };
   }
 
   $effect(() => {
-    if (open && !wasOpen) {
-      loadError = '';
-      void reload(false);
-    } else if (!open && wasOpen) {
-      reloadSeq++;
-      loading = false;
-      folderDialogOpen = false;
-      editingRoot = null;
-      removeConfirmOpen = false;
-      removeTarget = null;
-      dismissMatchConfirmOpen = false;
-      dismissMatchTarget = null;
-      missingOpen = false;
-      pruneAllConfirmOpen = false;
-      hiddenOpen = false;
-    }
-    wasOpen = open;
+    void reload(false);
   });
 
   function openAddDialog() {
@@ -345,7 +324,7 @@
   function handleRemoveDone() {
     removeTarget = null;
     void tick().then(() => {
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="folder-remove"]', removeFocusIdx);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="folder-remove"]', removeFocusIdx, '#al-folders-heading');
     });
   }
 
@@ -406,7 +385,7 @@
     }
     if (removed) {
       await tick();
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="match-link"]', idx);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="match-link"]', idx, '#al-matches-heading');
     }
   }
 
@@ -433,7 +412,7 @@
     }
     if (changed) {
       await tick();
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="match-link"]', 0);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="match-link"]', 0, '#al-matches-heading');
     }
   }
 
@@ -463,7 +442,7 @@
     dismissMatchTarget = null;
     if (!target) return;
     void tick().then(() => {
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="match-dismiss"]', target.idx);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="match-dismiss"]', target.idx, '#al-matches-heading');
     });
   }
 
@@ -484,7 +463,7 @@
     }
     if (removed) {
       await tick();
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="hidden-restore"]', idx);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="hidden-restore"]', idx, '#al-folders-heading');
     }
   }
 
@@ -517,10 +496,17 @@
     const idx = pruneOneTarget?.idx ?? 0;
     pruneOneTarget = null;
     void tick().then(() => {
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="missing-remove"]', idx);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="missing-remove"]', idx, '#al-folders-heading');
     });
   }
 
+  function handleAfterPruneAllMissing() {
+    void tick().then(() => {
+      if (focusIsLost()) {
+        scopeEl?.querySelector<HTMLElement>('#al-folders-heading')?.focus({ preventScroll: true });
+      }
+    });
+  }
   async function confirmPruneAllMissing() {
     if (busyAction) return;
     busyAction = { id: '__all__', kind: 'prune_all_missing' };
@@ -539,65 +525,32 @@
   }
 </script>
 
-<div class="lib-sheet-scope" bind:this={sheetScopeEl}>
-  <Dialog
-    bind:this={dialogRef}
-    bind:open
-    title="External libraries"
-    subtitle="Calibre, Plex, Jellyfin and Audiobookshelf folders, read in place"
-    placement="end"
-    width="wide"
-  >
-    {#snippet headerAction()}
-      {@const scanAllBusy = isBusy('__all__', 'scan_all') || anyScanning}
-      <Button
-        variant="secondary"
-        busy={scanAllBusy}
-        disabled={!scanAllBusy && (roots.length === 0 || Boolean(busyAction))}
-        onclick={() => void scanNow()}
-      >
-        {scanAllBusy ? 'Scanning…' : 'Scan all'}
+<div class="al-scope" bind:this={scopeEl}>
+  {#if loading && !hasLoadedOnce && !loadError}
+    <div class="al-loading" role="status" aria-busy="true">
+      <span class="sr-only">Loading libraries</span>
+      <Skeleton width="title" />
+      <Skeleton width="full" size="sm" />
+      <Skeleton width="title" />
+    </div>
+  {:else if loadError && !hasLoadedOnce}
+    <div class="al-error" role="alert">
+      <p class="al-error-text">{loadError}</p>
+      <Button variant="primary" busy={loading} onclick={() => void reload(false)}>
+        {loading ? 'Trying again…' : 'Try again'}
       </Button>
-    {/snippet}
-
-    {#if loading && !hasLoadedOnce && !loadError}
-      <div class="lib-loading" role="status" aria-busy="true">
-        <span class="sr-only">Loading external libraries</span>
-        <div class="lib-sk-row">
-          <Skeleton width="title" />
-          <Skeleton width="short" size="sm" />
-        </div>
-        <div class="lib-sk-row">
-          <Skeleton width="full" />
-          <Skeleton width="short" size="sm" />
-        </div>
-        <div class="lib-sk-row">
-          <Skeleton width="title" />
-          <Skeleton width="short" size="sm" />
-        </div>
-      </div>
-    {:else if loadError && !hasLoadedOnce}
-      <div class="lib-error-box" role="alert">
-        <p class="lib-error-text">{loadError}</p>
-        <Button variant="primary" busy={loading} onclick={() => void reload(false)}>
-          {loading ? 'Trying again…' : 'Try again'}
-        </Button>
-      </div>
-    {:else}
+    </div>
+  {:else}
+    <div class="al-stack">
       {#if matches.length > 0}
-        <section class="lib-section" aria-labelledby="lib-matches-heading">
-          <div class="lib-section-head">
-            <h3 id="lib-matches-heading" class="lib-section-title">Matches</h3>
-            <span class="lib-section-count">{matches.length}</span>
-          </div>
-          <p class="lib-hint">
-            EPUB and audiobook pairs that need confirmation, such as abridged, dramatized or ambiguous editions.
-          </p>
-
-          {#if matches.length > 1 && safeMatchCount > 0}
-            {@const skippedCount = matches.length - safeMatchCount}
-            {@const acceptAllBusy = isBusy('__all__', 'accept_all')}
-            <div class="lib-bulk-bar">
+        <section class="al-section" aria-labelledby="al-matches-heading">
+          <div class="al-head">
+            <div class="al-head-line">
+              <h2 id="al-matches-heading" class="al-title" tabindex="-1">Suggested matches</h2>
+              <span class="al-count">{matches.length}</span>
+            </div>
+            {#if matches.length > 1 && safeMatchCount > 0}
+              {@const acceptAllBusy = isBusy('__all__', 'accept_all')}
               <Button
                 variant="secondary"
                 busy={acceptAllBusy}
@@ -606,15 +559,19 @@
               >
                 {acceptAllBusy ? 'Linking…' : `Link and merge all (${safeMatchCount})`}
               </Button>
-              {#if skippedCount > 0}
-                <p class="lib-meta">
-                  Skips {skippedCount} ambiguous or edition-flagged match{skippedCount === 1 ? '' : 'es'}
-                </p>
-              {/if}
-            </div>
+            {/if}
+          </div>
+          <p class="al-hint">
+            EPUB and audiobook pairs that need confirmation, such as abridged, dramatized or ambiguous editions.
+          </p>
+          {#if matches.length > 1 && safeMatchCount > 0 && matches.length - safeMatchCount > 0}
+            {@const skippedCount = matches.length - safeMatchCount}
+            <p class="al-meta">
+              Bulk link skips {skippedCount} ambiguous or edition-flagged match{skippedCount === 1 ? '' : 'es'}.
+            </p>
           {/if}
 
-          <div class="lib-list">
+          <div class="al-list">
             {#each matches as m, idx (m.id)}
               {@const acceptBusy = isBusy(m.id, 'accept')}
               {@const dismissBusy = isBusy(m.id, 'dismiss')}
@@ -623,10 +580,7 @@
                 {acceptBusy}
                 {dismissBusy}
                 otherBusy={Boolean(busyAction)}
-                onOpenBook={(slug) => {
-                  open = false;
-                  onOpenBook(slug);
-                }}
+                {onOpenBook}
                 onAccept={() => void acceptMatch(m, idx)}
                 onDismiss={() => requestDismissMatch(m, idx)}
               />
@@ -635,30 +589,37 @@
         </section>
       {/if}
 
-      <section
-        class="lib-section"
-        class:lib-section-divided={matches.length > 0}
-        aria-labelledby="lib-folders-heading"
-      >
-        <div class="lib-section-head lib-section-head-with-action">
-          <div class="lib-section-label">
-            <h3 id="lib-folders-heading" class="lib-section-title">Folders</h3>
-            <span class="lib-section-count">{roots.length}</span>
+      <section class="al-section" aria-labelledby="al-folders-heading">
+        <div class="al-head">
+          <div class="al-head-copy">
+            <div class="al-head-line">
+              <h2 id="al-folders-heading" class="al-title" tabindex="-1">External folders</h2>
+              <span class="al-count">{roots.length}</span>
+            </div>
+            <p class="al-meta">Calibre, Plex, Jellyfin and Audiobookshelf folders, indexed in place</p>
           </div>
-          {#if roots.length > 0}
+          <div class="al-head-actions">
+            {#if roots.length > 0}
+              {@const scanAllBusy = isBusy('__all__', 'scan_all') || anyScanning}
+              <Button
+                variant="ghost"
+                busy={scanAllBusy}
+                disabled={!scanAllBusy && Boolean(busyAction)}
+                onclick={() => void scanNow()}
+              >
+                {scanAllBusy ? 'Scanning…' : 'Scan all'}
+              </Button>
+            {/if}
             <Button variant="secondary" onclick={openAddDialog}>Add folder</Button>
-          {/if}
+          </div>
         </div>
 
         {#if roots.length === 0}
-          <div class="lib-empty-block">
-            <p class="lib-empty">
-              No external folders yet. Point Varrovox at your Calibre, Plex, Jellyfin or Audiobookshelf folders. Files are indexed in place and nothing is copied.
-            </p>
-            <Button variant="secondary" onclick={openAddDialog}>Add folder</Button>
-          </div>
+          <p class="al-hint">
+            No external folders yet. Point Varrovox at your Calibre, Plex, Jellyfin or Audiobookshelf folders. Files are indexed in place and nothing is copied.
+          </p>
         {:else}
-          <div class="lib-list">
+          <div class="al-list">
             {#each roots as r (r.id)}
               {@const lp = liveProgress[r.id]}
               {@const isScanning = Boolean(lp) || r.status === 'scanning'}
@@ -666,62 +627,66 @@
               {@const lastScan = formatLastScan(r)}
               {@const scanBusy = isBusy(r.id, 'scan')}
               {@const folderScanBusy = scanBusy || isScanning}
-              <div class="lib-row">
-                <div class="lib-folder-top">
-                  <p class="lib-item-title">{r.name}</p>
-                  {#if status}
-                    <span class={['lib-status', { 'lib-status-danger': status.danger }]}>
-                      {status.text}
-                    </span>
-                  {/if}
-                </div>
-                <p class="lib-path">{r.path}</p>
-                <p class="lib-meta">{folderMetaLine(r)}</p>
+              <div class="al-row">
+                <div class="al-row-main">
+                  <div class="al-row-copy">
+                    <div class="al-folder-top">
+                      <p class="al-item-title">{r.name}</p>
+                      {#if status}
+                        <span class={['al-status', { 'al-status-danger': status.danger }]}>
+                          {status.text}
+                        </span>
+                      {/if}
+                    </div>
+                    <p class="al-path">{r.path}</p>
+                    <p class="al-meta">{folderMetaLine(r)}</p>
 
-                {#if isScanning}
-                  <div class="lib-scan-live">
-                    <ProgressBar value={0} indeterminate label={`Scanning ${r.name}`} tone="neutral" />
-                    <p class="lib-meta">Scanning {lp?.name || r.name}…</p>
+                    {#if isScanning}
+                      <div class="al-scan-live">
+                        <ProgressBar value={0} indeterminate label={`Scanning ${r.name}`} tone="neutral" />
+                        <p class="al-meta">Scanning {lp?.name || r.name}…</p>
+                      </div>
+                    {:else if r.last_error}
+                      <p class="al-row-err">{r.last_error}</p>
+                    {:else if lastScan}
+                      <p class="al-meta al-tabular">{lastScan}</p>
+                    {/if}
+
+                    {#if (r.exclude_globs || []).length > 0}
+                      <p class="al-meta">Ignoring: {r.exclude_globs.join(', ')}</p>
+                    {/if}
                   </div>
-                {:else if r.last_error}
-                  <p class="lib-row-err">{r.last_error}</p>
-                {:else if lastScan}
-                  <p class="lib-meta lib-tabular">{lastScan}</p>
-                {/if}
 
-                {#if (r.exclude_globs || []).length > 0}
-                  <p class="lib-meta">Ignoring: {r.exclude_globs.join(', ')}</p>
-                {/if}
-
-                <div class="lib-actions">
-                  <Button
-                    variant="secondary"
-                    busy={folderScanBusy}
-                    disabled={!r.enabled || (!folderScanBusy && Boolean(busyAction))}
-                    ariaLabel={folderScanBusy ? `Scanning ${r.name}` : `Scan ${r.name}`}
-                    onclick={() => void scanNow(r.id)}
-                  >
-                    {folderScanBusy ? 'Scanning…' : 'Scan'}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    ariaLabel={`Edit ${r.name}`}
-                    onclick={() => openEditDialog(r)}
-                  >
-                    Edit
-                  </Button>
-                  {#if !r.from_env}
-                    <span class="lib-focus-slot" data-focus-action="folder-remove">
-                      <Button
-                        variant="ghost"
-                        disabled={Boolean(busyAction)}
-                        ariaLabel={`Remove ${r.name}`}
-                        onclick={() => requestRemoveRoot(r)}
-                      >
-                        Remove
-                      </Button>
-                    </span>
-                  {/if}
+                  <div class="al-actions">
+                    <Button
+                      variant="secondary"
+                      busy={folderScanBusy}
+                      disabled={!r.enabled || (!folderScanBusy && Boolean(busyAction))}
+                      ariaLabel={folderScanBusy ? `Scanning ${r.name}` : `Scan ${r.name}`}
+                      onclick={() => void scanNow(r.id)}
+                    >
+                      {folderScanBusy ? 'Scanning…' : 'Scan'}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      ariaLabel={`Edit ${r.name}`}
+                      onclick={() => openEditDialog(r)}
+                    >
+                      Edit
+                    </Button>
+                    {#if !r.from_env}
+                      <span class="al-focus-slot" data-focus-action="folder-remove">
+                        <Button
+                          variant="ghost"
+                          disabled={Boolean(busyAction)}
+                          ariaLabel={`Remove ${r.name}`}
+                          onclick={() => requestRemoveRoot(r)}
+                        >
+                          Remove
+                        </Button>
+                      </span>
+                    {/if}
+                  </div>
                 </div>
               </div>
             {/each}
@@ -729,18 +694,32 @@
         {/if}
       </section>
 
-      <section class="lib-section lib-section-divided" aria-labelledby="lib-publish-heading">
-        <div class="lib-section-head">
-          <h3 id="lib-publish-heading" class="lib-section-title">M4B publishing</h3>
+      <section class="al-section" aria-labelledby="al-managed-heading">
+        <div class="al-head">
+          <div class="al-head-copy">
+            <h2 id="al-managed-heading" class="al-title">Managed library folder</h2>
+            <p class="al-meta">
+              {watchDirEnabled
+                ? 'Watch folder auto-import is active.'
+                : 'Rescan checks the server books folder for files added directly on disk.'}
+            </p>
+          </div>
+          <Button variant="secondary" busy={rescanning} disabled={rescanning} onclick={onRescan}>
+            {rescanning ? 'Rescanning…' : 'Rescan library folder'}
+          </Button>
         </div>
-        <p class="lib-hint">
+      </section>
+
+      <section class="al-section" aria-labelledby="al-publish-heading">
+        <h2 id="al-publish-heading" class="al-title">M4B publishing</h2>
+        <p class="al-hint">
           {#if activePublishDir}
             {#if activePublishLabel}
-              Finished audiobooks are published to {activePublishLabel} (<span class="lib-mono-inline"
+              Finished audiobooks are published to {activePublishLabel} (<span class="al-mono-inline"
                 >{activePublishDir}</span
               >).
             {:else}
-              Finished audiobooks are published to <span class="lib-mono-inline"
+              Finished audiobooks are published to <span class="al-mono-inline"
                 >{activePublishDir}</span
               >.
             {/if}
@@ -761,121 +740,120 @@
         />
       </section>
 
-      {#if missingBooks.length > 0}
-        <div class="lib-hidden-section">
-          <Disclosure label={`Missing files (${missingBooks.length})`} bind:open={missingOpen}>
-            <p class="lib-hint">
-              External files that are no longer on disk are hidden from your library so reading history is not lost. Remove stale entries here; files on disk are never touched.
-            </p>
-            {#if missingBooks.length > 1}
-              {@const pruneAllBusy = isBusy('__all__', 'prune_all_missing')}
-              <div class="lib-bulk-bar">
-                <Button
-                  variant="secondary"
-                  busy={pruneAllBusy}
-                  disabled={Boolean(busyAction) && !pruneAllBusy}
-                  onclick={() => (pruneAllConfirmOpen = true)}
-                >
-                  {pruneAllBusy ? 'Removing…' : `Remove all (${missingBooks.length})`}
-                </Button>
+      {#if missingBooks.length > 0 || hiddenBooks.length > 0}
+        <section class="al-section" aria-label="Missing and hidden entries">
+          {#if missingBooks.length > 0}
+            <Disclosure label={`Missing files (${missingBooks.length})`} bind:open={missingOpen}>
+              <p class="al-hint">
+                External files that are no longer on disk are hidden from your library so reading history is not lost. Remove stale entries here; files on disk are never touched.
+              </p>
+              {#if missingBooks.length > 1}
+                {@const pruneAllBusy = isBusy('__all__', 'prune_all_missing')}
+                <div class="al-bulk-bar">
+                  <Button
+                    variant="secondary"
+                    busy={pruneAllBusy}
+                    disabled={Boolean(busyAction) && !pruneAllBusy}
+                    onclick={() => (pruneAllConfirmOpen = true)}
+                  >
+                    {pruneAllBusy ? 'Removing…' : `Remove all (${missingBooks.length})`}
+                  </Button>
+                </div>
+              {/if}
+              <div class="al-list">
+                {#each missingBooks as b, idx (b.slug)}
+                  {@const title = displayTitle(b, b.slug)}
+                  {@const pruneBusy = isBusy(b.slug, 'prune_missing')}
+                  <div class="al-hidden-row">
+                    <Cover
+                      size="thumb"
+                      src={covers.forBook(b)}
+                      {title}
+                      decorative
+                      onerror={() => covers.markFailed(b.slug, covers.forBook(b))}
+                    />
+                    <div class="al-hidden-info">
+                      <p class="al-item-title">{title}</p>
+                      <p class="al-meta">
+                        {b.author || 'Unknown author'} · {isAudioOnlyBook(b)
+                          ? 'Audiobook'
+                          : b.has_external_audio
+                            ? 'Paired'
+                            : 'EPUB'}{b.chapter_count > 0
+                          ? ` · ${b.chapter_count} chapter${b.chapter_count === 1 ? '' : 's'}`
+                          : ''}
+                      </p>
+                    </div>
+                    <span class="al-focus-slot" data-focus-action="missing-remove">
+                      <Button
+                        variant="ghost"
+                        busy={pruneBusy}
+                        disabled={Boolean(busyAction) && !pruneBusy}
+                        ariaLabel={pruneBusy ? `Removing ${title}` : `Remove ${title}`}
+                        onclick={() => requestPruneMissingBook(b, idx)}
+                      >
+                        {pruneBusy ? 'Removing…' : 'Remove'}
+                      </Button>
+                    </span>
+                  </div>
+                {/each}
               </div>
-            {/if}
-            <div class="lib-list">
-              {#each missingBooks as b, idx (b.slug)}
-                {@const title = displayTitle(b, b.slug)}
-                {@const pruneBusy = isBusy(b.slug, 'prune_missing')}
-                <div class="lib-hidden-row">
-                  <Cover
-                    size="thumb"
-                    src={covers.forBook(b)}
-                    {title}
-                    decorative
-                    onerror={() => covers.markFailed(b.slug, covers.forBook(b))}
-                  />
-                  <div class="lib-hidden-info">
-                    <p class="lib-item-title">{title}</p>
-                    <p class="lib-meta">
-                      {b.author || 'Unknown author'} · {isAudioOnlyBook(b)
-                        ? 'Audiobook'
-                        : b.has_external_audio
-                          ? 'Paired'
-                          : 'EPUB'}{b.chapter_count > 0
-                        ? ` · ${b.chapter_count} chapter${b.chapter_count === 1 ? '' : 's'}`
-                        : ''}
-                    </p>
-                  </div>
-                  <span class="lib-focus-slot" data-focus-action="missing-remove">
-                    <Button
-                      variant="ghost"
-                      busy={pruneBusy}
-                      disabled={Boolean(busyAction) && !pruneBusy}
-                      ariaLabel={pruneBusy ? `Removing ${title}` : `Remove ${title}`}
-                      onclick={() => requestPruneMissingBook(b, idx)}
-                    >
-                      {pruneBusy ? 'Removing…' : 'Remove'}
-                    </Button>
-                  </span>
-                </div>
-              {/each}
-            </div>
-          </Disclosure>
-        </div>
-      {/if}
+            </Disclosure>
+          {/if}
 
-      {#if hiddenBooks.length > 0}
-        <div class="lib-hidden-section">
-          <Disclosure label={`Hidden books (${hiddenBooks.length})`} bind:open={hiddenOpen}>
-            <p class="lib-hint">
-              External books hidden from Varrovox stay untouched on disk. Restore any book below to bring it back to your library.
-            </p>
-            <div class="lib-list">
-              {#each hiddenBooks as b, idx (b.slug)}
-                {@const title = displayTitle(b, b.slug)}
-                {@const restoreBusy = isBusy(b.slug, 'restore')}
-                <div class="lib-hidden-row">
-                  <Cover
-                    size="thumb"
-                    src={covers.forBook(b)}
-                    {title}
-                    decorative
-                    onerror={() => covers.markFailed(b.slug, covers.forBook(b))}
-                  />
-                  <div class="lib-hidden-info">
-                    <p class="lib-item-title">{title}</p>
-                    <p class="lib-meta">
-                      {b.author || 'Unknown author'} · {isAudioOnlyBook(b)
-                        ? 'Audiobook'
-                        : b.has_external_audio
-                          ? 'Paired'
-                          : 'EPUB'}{b.dedup_state === 'auto_hidden'
-                        ? ' · Duplicate of managed book'
-                        : ''}
-                    </p>
+          {#if hiddenBooks.length > 0}
+            <Disclosure label={`Hidden books (${hiddenBooks.length})`} bind:open={hiddenOpen}>
+              <p class="al-hint">
+                External books hidden from Varrovox stay untouched on disk. Restore any book below to bring it back to your library.
+              </p>
+              <div class="al-list">
+                {#each hiddenBooks as b, idx (b.slug)}
+                  {@const title = displayTitle(b, b.slug)}
+                  {@const restoreBusy = isBusy(b.slug, 'restore')}
+                  <div class="al-hidden-row">
+                    <Cover
+                      size="thumb"
+                      src={covers.forBook(b)}
+                      {title}
+                      decorative
+                      onerror={() => covers.markFailed(b.slug, covers.forBook(b))}
+                    />
+                    <div class="al-hidden-info">
+                      <p class="al-item-title">{title}</p>
+                      <p class="al-meta">
+                        {b.author || 'Unknown author'} · {isAudioOnlyBook(b)
+                          ? 'Audiobook'
+                          : b.has_external_audio
+                            ? 'Paired'
+                            : 'EPUB'}{b.dedup_state === 'auto_hidden'
+                          ? ' · Duplicate of managed book'
+                          : ''}
+                      </p>
+                    </div>
+                    <span class="al-focus-slot" data-focus-action="hidden-restore">
+                      <Button
+                        variant="secondary"
+                        busy={restoreBusy}
+                        disabled={Boolean(busyAction) && !restoreBusy}
+                        ariaLabel={restoreBusy ? `Restoring ${title}` : `Restore ${title}`}
+                        onclick={() => void restoreHiddenBook(b, idx)}
+                      >
+                        {restoreBusy ? 'Restoring…' : 'Restore'}
+                      </Button>
+                    </span>
                   </div>
-                  <span class="lib-focus-slot" data-focus-action="hidden-restore">
-                    <Button
-                      variant="secondary"
-                      busy={restoreBusy}
-                      disabled={Boolean(busyAction) && !restoreBusy}
-                      ariaLabel={restoreBusy ? `Restoring ${title}` : `Restore ${title}`}
-                      onclick={() => void restoreHiddenBook(b, idx)}
-                    >
-                      {restoreBusy ? 'Restoring…' : 'Restore'}
-                    </Button>
-                  </span>
-                </div>
-              {/each}
-            </div>
-          </Disclosure>
-        </div>
+                {/each}
+              </div>
+            </Disclosure>
+          {/if}
+        </section>
       {/if}
-    {/if}
-  </Dialog>
+    </div>
+  {/if}
 </div>
 
 <FolderFormDialog
   bind:open={folderDialogOpen}
-  sheetOpen={open}
   mode={folderDialogMode}
   root={editingRoot}
   {mediaRoot}
@@ -923,6 +901,7 @@
   confirmLabel="Remove all"
   tone="danger"
   onconfirm={confirmPruneAllMissing}
+  onafterconfirm={handleAfterPruneAllMissing}
 />
 
 <MatchDismissConfirm
@@ -936,123 +915,108 @@
 />
 
 <style>
-  .lib-sheet-scope {
+  .al-scope,
+  .al-focus-slot {
     display: contents;
   }
 
-  .lib-focus-slot {
-    display: contents;
-  }
-
-  .lib-loading {
+  .al-loading {
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
+    gap: var(--space-3);
   }
 
-  .lib-sk-row {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    padding-bottom: var(--space-4);
-    border-bottom: var(--border-hairline) solid var(--color-line);
-  }
-
-  .lib-sk-row:last-child {
-    border-bottom: 0;
-    padding-bottom: 0;
-  }
-
-  .lib-error-box {
+  .al-error {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: var(--space-3);
   }
 
-  .lib-error-text {
+  .al-error-text,
+  .al-row-err {
     margin: 0;
     font-family: var(--font-sans);
     font-size: var(--text-sm);
-    line-height: var(--leading-normal);
     color: var(--color-danger);
+    overflow-wrap: anywhere;
   }
 
-  .lib-section {
+  .al-stack {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: var(--space-8);
   }
 
-  .lib-section-divided {
-    margin-top: var(--space-5);
-    padding-top: var(--space-5);
-    border-top: var(--border-hairline) solid var(--color-line);
-  }
-
-  .lib-section-head {
+  .al-section {
     display: flex;
-    align-items: baseline;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding-bottom: var(--space-6);
+    border-bottom: var(--border-hairline) solid var(--color-line);
+  }
+
+  .al-section:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .al-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
     justify-content: space-between;
-    gap: var(--space-2);
+    gap: var(--space-3);
   }
 
-  .lib-section-head-with-action {
-    align-items: center;
+  .al-head-copy {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
   }
 
-  .lib-section-label {
+  .al-head-line {
     display: inline-flex;
     align-items: baseline;
     gap: var(--space-2);
   }
 
-  .lib-section-title {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    font-weight: var(--weight-semibold);
-    line-height: var(--leading-snug);
-    color: var(--color-ink);
-  }
-
-  .lib-section-count {
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    color: var(--color-ink-tertiary);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .lib-hint {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    color: var(--color-ink-secondary);
-    max-width: var(--prose-max);
-  }
-
-  .lib-mono-inline {
-    font-family: var(--font-mono);
-    overflow-wrap: anywhere;
-  }
-
-  .lib-bulk-bar {
+  .al-head-actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
-    padding-top: var(--space-1);
   }
 
-  .lib-empty-block {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-3);
+  .al-title {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: var(--text-md);
+    font-weight: var(--weight-semibold);
+    line-height: var(--leading-tight);
+    letter-spacing: var(--tracking-tight);
+    color: var(--color-ink);
   }
 
-  .lib-empty {
+  .al-title:focus {
+    outline: none;
+  }
+
+  .al-title:focus-visible {
+    outline: var(--border-indicator) solid var(--color-ink);
+    outline-offset: var(--focus-offset);
+    border-radius: var(--radius-sm);
+  }
+
+  .al-count {
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--color-ink-tertiary);
+  }
+
+  .al-hint {
     margin: 0;
     font-family: var(--font-sans);
     font-size: var(--text-sm);
@@ -1061,34 +1025,49 @@
     max-width: var(--prose-max);
   }
 
-  .lib-list {
+  .al-mono-inline {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--color-ink);
+    overflow-wrap: anywhere;
+  }
+
+  .al-list {
     display: flex;
     flex-direction: column;
   }
 
-  .lib-row {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
+  .al-row {
     padding: var(--space-3) 0;
     border-bottom: var(--border-hairline) solid var(--color-line);
-    min-width: 0;
   }
 
-  .lib-row:last-child {
+  .al-row:last-child {
     border-bottom: 0;
     padding-bottom: 0;
   }
 
-  .lib-folder-top {
+  .al-row-main {
     display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--space-3);
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .al-row-copy {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
     min-width: 0;
   }
 
-  .lib-item-title {
+  .al-folder-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-2);
+  }
+
+  .al-item-title {
     margin: 0;
     font-family: var(--font-sans);
     font-size: var(--text-sm);
@@ -1096,24 +1075,20 @@
     line-height: var(--leading-snug);
     color: var(--color-ink);
     overflow-wrap: break-word;
-    min-width: 0;
   }
 
-  .lib-status {
-    flex-shrink: 0;
+  .al-status {
     font-family: var(--font-sans);
     font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    line-height: var(--leading-snug);
     color: var(--color-ink-secondary);
-    white-space: nowrap;
   }
 
-  .lib-status-danger {
+  .al-status-danger {
     color: var(--color-danger);
+    font-weight: var(--weight-medium);
   }
 
-  .lib-path {
+  .al-path {
     margin: 0;
     font-family: var(--font-mono);
     font-size: var(--text-xs);
@@ -1122,68 +1097,68 @@
     overflow-wrap: anywhere;
   }
 
-  .lib-meta {
+  .al-meta {
     margin: 0;
     font-family: var(--font-sans);
     font-size: var(--text-xs);
     line-height: var(--leading-snug);
-    color: var(--color-ink-tertiary);
-    overflow-wrap: break-word;
+    color: var(--color-ink-secondary);
   }
 
-  .lib-row-err {
-    margin: var(--space-1) 0 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    color: var(--color-danger);
-    overflow-wrap: anywhere;
-  }
-
-  .lib-tabular {
+  .al-tabular {
     font-variant-numeric: tabular-nums;
   }
 
-  .lib-scan-live {
+  .al-scan-live {
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
     margin-top: var(--space-1);
+    max-width: var(--search-desktop-w);
   }
 
-  .lib-actions {
+  .al-actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
-    margin-top: var(--space-2);
   }
 
-  .lib-hidden-section {
-    margin-top: var(--space-5);
-    padding-top: var(--space-2);
-    border-top: var(--border-hairline) solid var(--color-line);
+  .al-bulk-bar {
+    margin: var(--space-2) 0;
   }
 
-  .lib-hidden-row {
+  .al-hidden-row {
     display: flex;
     align-items: center;
     gap: var(--space-3);
     padding: var(--space-3) 0;
     border-bottom: var(--border-hairline) solid var(--color-line);
-    min-width: 0;
   }
 
-  .lib-hidden-row:last-child {
+  .al-hidden-row:last-child {
     border-bottom: 0;
     padding-bottom: 0;
   }
 
-  .lib-hidden-info {
+  .al-hidden-info {
     flex: 1 1 auto;
     min-width: 0;
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
+  }
+
+  @media (min-width: 640px) {
+    .al-row-main {
+      flex-direction: row;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--space-4);
+    }
+
+    .al-actions {
+      flex-shrink: 0;
+    }
   }
 </style>

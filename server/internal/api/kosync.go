@@ -156,12 +156,15 @@ func (s *Server) handleKoSyncPutProgress(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if updated && saved != nil && s.Hub != nil {
-		s.Hub.Publish("progress_updated", map[string]any{
-			"user_id":  u.ID,
-			"slug":     book.Slug,
-			"progress": saved,
-		})
+	if updated && saved != nil {
+		if s.Hub != nil {
+			s.Hub.Publish("progress_updated", map[string]any{
+				"user_id":  u.ID,
+				"slug":     book.Slug,
+				"progress": saved,
+			})
+		}
+		s.recordLiveActivity(u.ID, book.Slug, saved.ChapterFile, saved.PositionMS, saved.Percentage, saved.Device, "reading")
 	}
 	ts := time.Now().UTC().Unix()
 	if saved != nil && saved.UpdatedAt != "" {

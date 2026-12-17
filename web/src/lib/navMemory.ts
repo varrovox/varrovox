@@ -6,7 +6,7 @@ export type ArrivalKind = 'push' | 'history';
 
 export type NavDirection = 'none' | 'back' | 'forward' | 'push';
 
-export type BookBackLabel = 'Library' | 'Series' | 'Author' | 'Collection';
+export type BookBackLabel = 'Library' | 'Series' | 'Author' | 'Collection' | 'Admin';
 
 export type DetailBackLabel =
   | 'Library'
@@ -15,7 +15,8 @@ export type DetailBackLabel =
   | 'Author'
   | 'Collections'
   | 'Collection'
-  | 'Book';
+  | 'Book'
+  | 'Admin';
 
 export interface NavEntry {
   pos: number;
@@ -44,6 +45,7 @@ export interface NavMemoryOptions {
 
 export function bookBackLabelForPath(returnPath?: string | null): BookBackLabel {
   const p = navPathname(returnPath);
+  if (p === '/admin' || p.startsWith('/admin/')) return 'Admin';
   if (p === '/series' || p.startsWith('/series/')) return 'Series';
   if (p === '/authors' || p.startsWith('/authors/')) return 'Author';
   if (p === '/collections' || p.startsWith('/collections/')) return 'Collection';
@@ -52,7 +54,14 @@ export function bookBackLabelForPath(returnPath?: string | null): BookBackLabel 
 
 function isBookOriginPath(path: string): boolean {
   const p = navPathname(path);
-  if (p === '/' || p === '/series' || p === '/authors' || p === '/collections') {
+  if (
+    p === '/' ||
+    p === '/series' ||
+    p === '/authors' ||
+    p === '/collections' ||
+    p === '/admin' ||
+    p.startsWith('/admin/')
+  ) {
     return true;
   }
   if (/^\/(series|authors|collections)\/[^/]+$/.test(p)) {
@@ -73,6 +82,7 @@ export function detailBackLabelForPath(
   fallback: 'Series' | 'Authors' | 'Collections'
 ): DetailBackLabel {
   const p = navPathname(returnPath);
+  if (p === '/admin' || p.startsWith('/admin/')) return 'Admin';
   if (p === '/') return 'Library';
   if (p === '/series' || p.startsWith('/series/')) return 'Series';
   if (p === '/authors') return 'Authors';
@@ -122,8 +132,14 @@ export function resolveAudioReturnTarget(
 export function resolveStudioReturnTarget(
   prevPath: string | null | undefined,
   slug: string
-): ReturnTarget<'Book' | 'Book settings' | 'Narration and audio'> {
+): ReturnTarget<'Book' | 'Book settings' | 'Narration and audio' | 'Admin'> {
   const enc = encodeURIComponent(slug);
+  if (prevPath) {
+    const p = navPathname(prevPath);
+    if (p === '/admin' || p.startsWith('/admin/')) {
+      return { path: p, label: 'Admin' };
+    }
+  }
   if (sameBookSubpath(prevPath, slug, '')) {
     return { path: `/books/${enc}`, label: 'Book' };
   }

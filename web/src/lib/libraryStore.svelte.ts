@@ -61,6 +61,7 @@ export interface LibraryStoreOptions {
   onLibrariesReload: () => void;
   onOrganizeReload: () => void;
   onRequestsReload: () => void;
+  onAdminOverviewReload?: () => void;
 }
 
 export function createLibraryStore(opts: LibraryStoreOptions) {
@@ -77,6 +78,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
   let meta = $state<ServerMeta | null>(null);
   let pendingRequests = $state(0);
   let pendingMatches = $state(0);
+  let unresolvedFlags = $state(0);
   let requestsVersion = $state(0);
   let rescanning = $state(false);
 
@@ -238,6 +240,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     authorsList = [];
     pendingRequests = 0;
     pendingMatches = 0;
+    unresolvedFlags = 0;
     evictAllDetailCache();
     covers.invalidate();
     if (!silent) {
@@ -343,6 +346,7 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       if (ar) authorsList = ar.authors || [];
       pendingRequests = m.pending_requests_count ?? 0;
       pendingMatches = m.pending_matches_count ?? 0;
+      unresolvedFlags = m.unresolved_flags_count ?? 0;
       await offline.cacheServerMeta(m);
       const { syncedProgress, syncedAnnotations } = await offline.flushSyncQueue();
       if (syncedProgress > 0 || syncedAnnotations > 0) {
@@ -549,6 +553,30 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       if (r.name === 'studio' && (evSlug === '*' || evSlug === r.slug)) {
         opts.onReloadStudio();
       }
+      if (r.name === 'admin' && r.tab === 'overview') {
+        opts.onAdminOverviewReload?.();
+      }
+    });
+    src.addEventListener('admin_activity', () => {
+      if (!isAdmin) return;
+      const r = opts.getRoute();
+      if (r.name === 'admin' && r.tab === 'overview') {
+        opts.onAdminOverviewReload?.();
+      }
+    });
+    src.addEventListener('flags_updated', () => {
+      if (!isAdmin) return;
+      api
+        .meta()
+        .then((m) => {
+          meta = m;
+          unresolvedFlags = m.unresolved_flags_count ?? 0;
+        })
+        .catch(() => {});
+      const r = opts.getRoute();
+      if (r.name === 'admin' && r.tab === 'overview') {
+        opts.onAdminOverviewReload?.();
+      }
     });
     src.addEventListener('library_scan_progress', (ev: MessageEvent) => {
       const d = parseEventJSON(ev);
@@ -559,6 +587,10 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
       void refreshRequestsCount();
       if (opts.isRequestsOpen()) {
         opts.onRequestsReload();
+      }
+      const r = opts.getRoute();
+      if (r.name === 'admin' && r.tab === 'overview') {
+        opts.onAdminOverviewReload?.();
       }
     });
     src.addEventListener('workers_updated', (ev: MessageEvent) => {
@@ -732,6 +764,12 @@ export function createLibraryStore(opts: LibraryStoreOptions) {
     },
     set pendingMatches(n: number) {
       pendingMatches = n;
+    },
+    get unresolvedFlags() {
+      return unresolvedFlags;
+    },
+    set unresolvedFlags(n: number) {
+      unresolvedFlags = n;
     },
     get requestsVersion() {
       return requestsVersion;

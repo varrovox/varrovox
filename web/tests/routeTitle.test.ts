@@ -42,6 +42,14 @@ describe('routeTitle helpers', () => {
       formatPageTitle({ name: 'read', slug: 'unsouled', file: '' }, { isAudioOnly: false, entityName: 'Unsouled' }),
       namedBook
     );
+
+    // Admin routes have clear distinct page titles
+    assert.equal(formatPageTitle({ name: 'admin', tab: 'overview' }), 'Admin · Varrovox');
+    assert.equal(formatPageTitle({ name: 'admin', tab: 'people' }), 'Admin: People · Varrovox');
+    assert.equal(formatPageTitle({ name: 'admin', tab: 'libraries' }), 'Admin: Libraries · Varrovox');
+    assert.equal(formatPageTitle({ name: 'admin', tab: 'organize' }), 'Admin: Organize · Varrovox');
+    assert.equal(formatPageTitle({ name: 'admin', tab: 'jobs' }), 'Admin: Jobs · Varrovox');
+    assert.equal(formatPageTitle({ name: 'admin', tab: 'system' }), 'Admin: System · Varrovox');
   });
 
   it('resolves entity titles preferring loaded detail over summary lists and splitting subtitles', () => {

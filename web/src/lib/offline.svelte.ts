@@ -1174,7 +1174,14 @@ class OfflineManager {
 
   async saveProgress(
     slug: string,
-    p: { chapter_file: string; sentence_id: string; position_ms: number; finished?: boolean; finished_at?: string }
+    p: {
+      chapter_file: string;
+      sentence_id: string;
+      position_ms: number;
+      finished?: boolean;
+      finished_at?: string;
+      mode?: 'reading' | 'listening';
+    }
   ): Promise<ProgressRow | null> {
     const now = new Date().toISOString();
     const userId = this.currentUserId || 'default';

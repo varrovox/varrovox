@@ -438,7 +438,7 @@
     lastSavedMS = clamped;
     void saveAudioProgress(
       mountedSlug,
-      { chapterFile: chFile, positionMs: clamped, finished },
+      { chapterFile: chFile, positionMs: clamped, finished, mode: 'listening' },
       (saved) => {
         if (saved?.updated_at) lastProgressUpdatedAt = saved.updated_at;
       }
@@ -1272,6 +1272,7 @@
           chapterFile: activeChapter.file,
           positionMs: readCurrentPositionMs(),
           finished: isFinished,
+          mode: 'listening',
         });
       }
       onSwitchToReader();
@@ -1355,6 +1356,7 @@
           chapterFile: activeChapter.file,
           positionMs: liveMs,
           finished: false,
+          mode: 'listening',
         });
       }
     }

@@ -5,26 +5,24 @@
     type CleanupSuggestion,
     type JobRow,
     type MetadataStats,
-  } from '../lib/api';
+  } from '../../lib/api';
   import {
     Button,
     ConfirmDialog,
-    Dialog,
     ProgressBar,
     Skeleton,
     focusAfterRowRemoval,
     focusIsLost,
-  } from '../lib/ui';
-  import NarratorMoveDialog from './NarratorMoveDialog.svelte';
+  } from '../../lib/ui';
+  import NarratorMoveDialog from '../../shell/NarratorMoveDialog.svelte';
   import {
     pruneIgnoredCleanupIds,
     readIgnoredCleanupIds,
     writeIgnoredCleanupIds,
-  } from '../lib/organize';
-  import { slugRenames } from '../lib/slugRenames';
+  } from '../../lib/organize';
+  import { slugRenames } from '../../lib/slugRenames';
 
   interface Props {
-    open?: boolean;
     activeEnrichJob?: JobRow | null;
     discoverEnabled?: boolean;
     onLibraryChanged?: () => void;
@@ -33,7 +31,6 @@
   }
 
   let {
-    open = $bindable(false),
     activeEnrichJob = null,
     discoverEnabled = true,
     onLibraryChanged,
@@ -69,14 +66,12 @@
   let mergeTarget = $state<{ suggestion: CleanupSuggestion; idx: number } | null>(null);
   let mergeConfirmOpen = $state(false);
 
-  let dialogRef = $state<Dialog | null>(null);
-  let sheetScopeEl = $state<HTMLDivElement | null>(null);
+  let scopeEl = $state<HTMLDivElement | null>(null);
   let enrichHeadingEl = $state<HTMLHeadingElement | null>(null);
   let suggHeadingEl = $state<HTMLHeadingElement | null>(null);
   let reloadSeq = 0;
   let statsSeq = 0;
   let suggestionsSeq = 0;
-  let wasOpen = false;
   let wasEnrichRunning = false;
 
   let visibleCleanup = $derived(cleanupSuggestions.filter((s) => !dismissedCleanupIds.has(s.id)));
@@ -118,12 +113,11 @@
     const seq = ++reloadSeq;
     const sSeq = ++statsSeq;
     const cSeq = ++suggestionsSeq;
-    // A full reload supersedes a section retry in flight; that retry can no longer clear its own flag.
     statsRetrying = false;
     suggestionsRetrying = false;
-    const retryingFromError = !silent && !hasLoadedOnce && Boolean(loadError);
     if (!silent) {
       loading = true;
+      loadError = '';
     }
     try {
       const [cleanupRes, statsRes] = await Promise.allSettled([
@@ -174,15 +168,14 @@
           statsError = 'Could not load counts';
         }
       }
-
-      if (retryingFromError) {
-        await tick();
-        dialogRef?.focusTitle();
-      }
     } finally {
       if (seq === reloadSeq) loading = false;
     }
   }
+
+  $effect(() => {
+    void reload(false);
+  });
 
   async function retryStats() {
     if (statsRetrying) return;
@@ -236,15 +229,15 @@
 
   $effect(() => {
     const running = Boolean(activeEnrichJob);
-    if (running && pendingStopFocus && open) {
+    if (running && pendingStopFocus) {
       pendingStopFocus = false;
       void tick().then(() => {
-        const stopBtn = sheetScopeEl?.querySelector<HTMLElement>(
+        const stopBtn = scopeEl?.querySelector<HTMLElement>(
           '[data-focus-action="enrich-stop"] button'
         );
         stopBtn?.focus({ preventScroll: true });
       });
-    } else if (wasEnrichRunning && !running && open) {
+    } else if (wasEnrichRunning && !running) {
       pendingStopFocus = false;
       void tick().then(() => {
         if (focusIsLost()) {
@@ -256,25 +249,6 @@
     wasEnrichRunning = running;
   });
 
-  $effect(() => {
-    if (open && !wasOpen) {
-      loadError = '';
-      void reload(false);
-    } else if (!open && wasOpen) {
-      reloadSeq++;
-      statsSeq++;
-      suggestionsSeq++;
-      loading = false;
-      statsRetrying = false;
-      suggestionsRetrying = false;
-      pendingStopFocus = false;
-      swapDialogOpen = false;
-      swapTarget = null;
-      organizeConfirmOpen = false;
-    }
-    wasOpen = open;
-  });
-
   async function startLibraryMetadataEnrich(scope: 'missing_cover' | 'missing_any') {
     if (enrichingScope || activeEnrichJob) return;
     enrichingScope = scope;
@@ -284,13 +258,13 @@
       onJobCreated?.(job);
       onNotify(
         scope === 'missing_cover'
-          ? 'Fetching missing covers in the background. Progress is in Activity.'
-          : 'Fetching missing covers and details in the background. Progress is in Activity.'
+          ? 'Fetching missing covers in the background. Progress is in Jobs.'
+          : 'Fetching missing covers and details in the background. Progress is in Jobs.'
       );
       await tick();
-      if (pendingStopFocus && activeEnrichJob && open) {
+      if (pendingStopFocus && activeEnrichJob) {
         pendingStopFocus = false;
-        sheetScopeEl
+        scopeEl
           ?.querySelector<HTMLElement>('[data-focus-action="enrich-stop"] button')
           ?.focus({ preventScroll: true });
       }
@@ -381,7 +355,7 @@
     const idx = mergeTarget?.idx ?? 0;
     mergeTarget = null;
     void tick().then(() => {
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="cleanup-ignore"]', idx);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="cleanup-ignore"]', idx, '#aor-sugg-heading');
     });
   }
 
@@ -413,7 +387,7 @@
   function handleSwapDone() {
     swapTarget = null;
     void tick().then(() => {
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="cleanup-ignore"]', swapFocusIdx);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="cleanup-ignore"]', swapFocusIdx, '#aor-sugg-heading');
     });
   }
 
@@ -423,7 +397,7 @@
     dismissedCleanupIds = next;
     writeIgnoredCleanupIds(next);
     void tick().then(() => {
-      focusAfterRowRemoval(sheetScopeEl, '[data-focus-action="cleanup-ignore"]', idx);
+      focusAfterRowRemoval(scopeEl, '[data-focus-action="cleanup-ignore"]', idx, '#aor-sugg-heading');
     });
   }
 
@@ -436,126 +410,110 @@
   }
 </script>
 
-<div class="org-sheet-scope" bind:this={sheetScopeEl}>
-  <Dialog
-    bind:this={dialogRef}
-    bind:open
-    title="Organize and metadata"
-    subtitle="Covers, missing details and tidy-up"
-    placement="end"
-    width="wide"
-  >
-    {#if loading && !hasLoadedOnce && !loadError}
-      <div class="org-loading" role="status" aria-busy="true">
-        <span class="sr-only">Loading organize and metadata details</span>
-        <div class="org-sk-row">
-          <Skeleton width="title" />
-          <Skeleton width="full" size="sm" />
-          <Skeleton width="short" size="sm" />
-        </div>
-        <div class="org-sk-row">
-          <Skeleton width="title" />
-          <Skeleton width="full" size="sm" />
-        </div>
-      </div>
-    {:else if loadError && !hasLoadedOnce}
-      <div class="org-error-box" role="alert">
-        <p class="org-error-text">{loadError}</p>
-        <Button variant="primary" busy={loading} onclick={() => void reload(false)}>
-          {loading ? 'Trying again…' : 'Try again'}
-        </Button>
-      </div>
-    {:else}
+<div class="aor-scope" bind:this={scopeEl}>
+  {#if loading && !hasLoadedOnce && !loadError}
+    <div class="aor-loading" role="status" aria-busy="true">
+      <span class="sr-only">Loading organize and metadata details</span>
+      <Skeleton width="title" />
+      <Skeleton width="full" size="sm" />
+      <Skeleton width="title" />
+    </div>
+  {:else if loadError && !hasLoadedOnce}
+    <div class="aor-error" role="alert">
+      <p class="aor-error-text">{loadError}</p>
+      <Button variant="primary" busy={loading} onclick={() => void reload(false)}>
+        {loading ? 'Trying again…' : 'Try again'}
+      </Button>
+    </div>
+  {:else}
+    <div class="aor-stack">
       {#if discoverEnabled || activeEnrichJob}
-        <section class="org-section" aria-labelledby="org-enrich-heading">
-        <h3
-          id="org-enrich-heading"
-          class="org-section-title"
-          tabindex="-1"
-          bind:this={enrichHeadingEl}
-        >
-          Missing covers and details
-        </h3>
-        {#if statsError && !hasLoadedStats}
-          <div class="org-inline-error" role="alert">
-            <p class="org-error-text">{statsError}</p>
-            <Button variant="secondary" busy={statsRetrying} onclick={() => void retryStats()}>
-              {statsRetrying ? 'Trying again…' : 'Try again'}
-            </Button>
-          </div>
-        {:else if statsLine}
-          <p class="org-counts">{statsLine}</p>
-        {/if}
-        <p class="org-copy">
-          Looks up high-confidence matches from Audible, Apple Books and Open Library to fill missing covers and details without overwriting locked edits or touching files on disk.
-        </p>
-
-        {#if activeEnrichJob}
-          {@const isQueued = activeEnrichJob.status === 'queued'}
-          {@const pct = Math.max(0, Math.min(100, activeEnrichJob.progress_pct || 0))}
-          <div class="org-live">
-            <p class="org-live-msg">
-              {isQueued ? 'Queued' : activeEnrichJob.progress_msg || 'Filling missing details…'}
-            </p>
-            <ProgressBar
-              value={pct}
-              indeterminate={isQueued}
-              label="Metadata fill progress"
-              tone="neutral"
-            />
-            <div class="org-live-foot">
-              <span class="org-meta org-tabular">{isQueued ? 'Waiting' : `${pct}%`}</span>
-              <span class="org-focus-slot" data-focus-action="enrich-stop">
-                <Button
-                  variant="ghost"
-                  busy={cancellingEnrich}
-                  onclick={() => void cancelActiveEnrich()}
-                >
-                  {cancellingEnrich ? 'Stopping…' : 'Stop'}
-                </Button>
-              </span>
+        <section class="aor-section" aria-labelledby="aor-enrich-heading">
+          <h2
+            id="aor-enrich-heading"
+            class="aor-title"
+            tabindex="-1"
+            bind:this={enrichHeadingEl}
+          >
+            Missing covers and details
+          </h2>
+          {#if statsError && !hasLoadedStats}
+            <div class="aor-inline-error" role="alert">
+              <p class="aor-error-text">{statsError}</p>
+              <Button variant="secondary" busy={statsRetrying} onclick={() => void retryStats()}>
+                {statsRetrying ? 'Trying again…' : 'Try again'}
+              </Button>
             </div>
-          </div>
-        {:else}
-          <div class="org-actions">
-            <Button
-              variant="secondary"
-              busy={enrichingScope === 'missing_cover'}
-              disabled={(Boolean(enrichingScope) && enrichingScope !== 'missing_cover') ||
-                metadataStats === null ||
-                metadataStats.missing_cover === 0}
-              onclick={() => void startLibraryMetadataEnrich('missing_cover')}
-            >
-              {enrichingScope === 'missing_cover'
-                ? 'Starting…'
-                : `Fill missing covers${metadataStats ? ` (${metadataStats.missing_cover})` : ''}`}
-            </Button>
-            <Button
-              variant="secondary"
-              busy={enrichingScope === 'missing_any'}
-              disabled={(Boolean(enrichingScope) && enrichingScope !== 'missing_any') ||
-                metadataStats === null ||
-                metadataStats.missing_any === 0}
-              onclick={() => void startLibraryMetadataEnrich('missing_any')}
-            >
-              {enrichingScope === 'missing_any'
-                ? 'Starting…'
-                : `Fill all missing details${metadataStats ? ` (${metadataStats.missing_any})` : ''}`}
-            </Button>
-          </div>
-        {/if}
+          {:else if statsLine}
+            <p class="aor-counts aor-tabular">{statsLine}</p>
+          {/if}
+          <p class="aor-copy">
+            Looks up high-confidence matches from Audible, Apple Books and Open Library to fill missing covers and details without overwriting locked edits or touching files on disk.
+          </p>
+
+          {#if activeEnrichJob}
+            {@const isQueued = activeEnrichJob.status === 'queued'}
+            {@const pct = Math.max(0, Math.min(100, activeEnrichJob.progress_pct || 0))}
+            <div class="aor-live">
+              <p class="aor-live-msg">
+                {isQueued ? 'Queued' : activeEnrichJob.progress_msg || 'Filling missing details…'}
+              </p>
+              <ProgressBar
+                value={pct}
+                indeterminate={isQueued}
+                label="Metadata fill progress"
+                tone="neutral"
+              />
+              <div class="aor-live-foot">
+                <span class="aor-meta aor-tabular">{isQueued ? 'Waiting' : `${pct}%`}</span>
+                <span class="aor-focus-slot" data-focus-action="enrich-stop">
+                  <Button
+                    variant="ghost"
+                    busy={cancellingEnrich}
+                    onclick={() => void cancelActiveEnrich()}
+                  >
+                    {cancellingEnrich ? 'Stopping…' : 'Stop'}
+                  </Button>
+                </span>
+              </div>
+            </div>
+          {:else}
+            <div class="aor-actions">
+              <Button
+                variant="secondary"
+                busy={enrichingScope === 'missing_cover'}
+                disabled={(Boolean(enrichingScope) && enrichingScope !== 'missing_cover') ||
+                  metadataStats === null ||
+                  metadataStats.missing_cover === 0}
+                onclick={() => void startLibraryMetadataEnrich('missing_cover')}
+              >
+                {enrichingScope === 'missing_cover'
+                  ? 'Starting…'
+                  : `Fill missing covers${metadataStats ? ` (${metadataStats.missing_cover})` : ''}`}
+              </Button>
+              <Button
+                variant="secondary"
+                busy={enrichingScope === 'missing_any'}
+                disabled={(Boolean(enrichingScope) && enrichingScope !== 'missing_any') ||
+                  metadataStats === null ||
+                  metadataStats.missing_any === 0}
+                onclick={() => void startLibraryMetadataEnrich('missing_any')}
+              >
+                {enrichingScope === 'missing_any'
+                  ? 'Starting…'
+                  : `Fill all missing details${metadataStats ? ` (${metadataStats.missing_any})` : ''}`}
+              </Button>
+            </div>
+          {/if}
         </section>
       {/if}
 
-      <section
-        class={['org-section', { 'org-section-divided': discoverEnabled || Boolean(activeEnrichJob) }]}
-        aria-labelledby="org-smart-heading"
-      >
-        <h3 id="org-smart-heading" class="org-section-title">Smart organize</h3>
-        <p class="org-copy">
+      <section class="aor-section" aria-labelledby="aor-smart-heading">
+        <h2 id="aor-smart-heading" class="aor-title">Smart organize</h2>
+        <p class="aor-copy">
           Detects numbered series folders, fixes broken or repeated tags, cleans narrator/author swaps, and collapses huge publisher catalogs into collections. Your files on disk are never touched, and manually edited fields stay locked.
         </p>
-        <div class="org-actions">
+        <div class="aor-actions">
           <Button
             variant="secondary"
             busy={reorganizing}
@@ -566,19 +524,26 @@
         </div>
       </section>
 
-      <section class="org-section org-section-divided" aria-labelledby="org-sugg-heading">
-        <div class="org-section-head">
-          <h3 id="org-sugg-heading" class="org-section-title" tabindex="-1" bind:this={suggHeadingEl}>
-            Suggestions
-          </h3>
-          {#if hasLoadedSuggestions}
-            <span class="org-section-count">{visibleCleanup.length}</span>
+      <section class="aor-section" aria-labelledby="aor-sugg-heading">
+        <div class="aor-head">
+          <div class="aor-head-line">
+            <h2 id="aor-sugg-heading" class="aor-title" tabindex="-1" bind:this={suggHeadingEl}>
+              Cleanup suggestions
+            </h2>
+            {#if hasLoadedSuggestions}
+              <span class="aor-count">{visibleCleanup.length}</span>
+            {/if}
+          </div>
+          {#if hiddenIgnoredCount > 0}
+            <Button variant="ghost" onclick={restoreIgnoredSuggestions}>
+              Show {hiddenIgnoredCount} ignored
+            </Button>
           {/if}
         </div>
 
         {#if suggestionsError && !hasLoadedSuggestions}
-          <div class="org-inline-error" role="alert">
-            <p class="org-error-text">{suggestionsError}</p>
+          <div class="aor-inline-error" role="alert">
+            <p class="aor-error-text">{suggestionsError}</p>
             <Button
               variant="secondary"
               busy={suggestionsRetrying}
@@ -588,32 +553,27 @@
             </Button>
           </div>
         {:else if visibleCleanup.length === 0}
-          {#if hiddenIgnoredCount > 0}
-            <div class="org-ignored-row">
-              <p class="org-empty">
-                {hiddenIgnoredCount === 1
-                  ? '1 suggestion ignored on this device.'
-                  : `All ${hiddenIgnoredCount} suggestions ignored on this device.`}
-              </p>
-              <Button variant="ghost" onclick={restoreIgnoredSuggestions}>
-                Show ignored
-              </Button>
-            </div>
-          {:else}
-            <p class="org-empty">
+          <p class="aor-copy">
+            {#if hiddenIgnoredCount > 0}
+              {hiddenIgnoredCount === 1
+                ? '1 suggestion ignored on this device.'
+                : `All ${hiddenIgnoredCount} suggestions ignored on this device.`}
+            {:else}
               No duplicate series, duplicate authors or narrator mix-ups found.
-            </p>
-          {/if}
+            {/if}
+          </p>
         {:else}
-          <div class="org-list">
+          <div class="aor-list">
             {#each visibleCleanup as s, idx (s.id)}
               {@const rowBusy = busySuggestionId === s.id}
               {@const otherBusy = Boolean(busySuggestionId) && !rowBusy}
-              <div class="org-row">
-                <p class="org-item-title">{s.title}</p>
-                <p class="org-meta org-tabular">{suggestionMeta(s)}</p>
-                <p class="org-item-desc">{s.description}</p>
-                <div class="org-actions">
+              <div class="aor-row">
+                <div class="aor-row-copy">
+                  <p class="aor-item-title">{s.title}</p>
+                  <p class="aor-meta aor-tabular">{suggestionMeta(s)}</p>
+                  <p class="aor-item-desc">{s.description}</p>
+                </div>
+                <div class="aor-actions">
                   {#if s.kind === 'merge_series'}
                     <Button
                       variant="secondary"
@@ -644,7 +604,7 @@
                       Move to narrator
                     </Button>
                   {/if}
-                  <span class="org-focus-slot" data-focus-action="cleanup-ignore">
+                  <span class="aor-focus-slot" data-focus-action="cleanup-ignore">
                     <Button
                       variant="ghost"
                       disabled={Boolean(busySuggestionId)}
@@ -658,17 +618,10 @@
               </div>
             {/each}
           </div>
-          {#if hiddenIgnoredCount > 0}
-            <div class="org-ignored-foot">
-              <Button variant="ghost" onclick={restoreIgnoredSuggestions}>
-                Show {hiddenIgnoredCount} ignored
-              </Button>
-            </div>
-          {/if}
         {/if}
       </section>
-    {/if}
-  </Dialog>
+    </div>
+  {/if}
 </div>
 
 <ConfirmDialog
@@ -704,41 +657,25 @@
 />
 
 <style>
-  .org-sheet-scope {
+  .aor-scope,
+  .aor-focus-slot {
     display: contents;
   }
 
-  .org-focus-slot {
-    display: contents;
-  }
-
-  .org-loading {
+  .aor-loading {
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
+    gap: var(--space-3);
   }
 
-  .org-sk-row {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    padding-bottom: var(--space-4);
-    border-bottom: var(--border-hairline) solid var(--color-line);
-  }
-
-  .org-sk-row:last-child {
-    border-bottom: 0;
-    padding-bottom: 0;
-  }
-
-  .org-error-box {
+  .aor-error {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: var(--space-3);
   }
 
-  .org-inline-error {
+  .aor-inline-error {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -746,109 +683,82 @@
     gap: var(--space-3);
   }
 
-  .org-section-title:focus {
+  .aor-error-text {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    color: var(--color-danger);
+  }
+
+  .aor-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-8);
+  }
+
+  .aor-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding-bottom: var(--space-6);
+    border-bottom: var(--border-hairline) solid var(--color-line);
+  }
+
+  .aor-section:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .aor-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .aor-head-line {
+    display: inline-flex;
+    align-items: baseline;
+    gap: var(--space-2);
+  }
+
+  .aor-title {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: var(--text-md);
+    font-weight: var(--weight-semibold);
+    line-height: var(--leading-tight);
+    letter-spacing: var(--tracking-tight);
+    color: var(--color-ink);
+  }
+
+  .aor-title:focus {
     outline: none;
   }
 
-  .org-section-title:focus-visible {
+  .aor-title:focus-visible {
     outline: var(--border-indicator) solid var(--color-ink);
     outline-offset: var(--focus-offset);
     border-radius: var(--radius-sm);
   }
 
-  .org-error-text {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    color: var(--color-danger);
-  }
-
-  .org-section {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-
-  .org-section-divided {
-    margin-top: var(--space-5);
-    padding-top: var(--space-5);
-    border-top: var(--border-hairline) solid var(--color-line);
-  }
-
-  .org-section-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
-
-  .org-section-title {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    font-weight: var(--weight-semibold);
-    line-height: var(--leading-snug);
-    color: var(--color-ink);
-  }
-
-  .org-section-count {
+  .aor-count {
     font-family: var(--font-sans);
     font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
     color: var(--color-ink-tertiary);
-    font-variant-numeric: tabular-nums;
   }
 
-  .org-counts {
+  .aor-counts {
     margin: 0;
     font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
     color: var(--color-ink);
-    font-variant-numeric: tabular-nums;
   }
 
-  .org-copy {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    color: var(--color-ink-secondary);
-    max-width: var(--prose-max);
-  }
-
-  .org-live {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-3) 0 var(--space-1);
-  }
-
-  .org-live-msg {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    line-height: var(--leading-snug);
-    color: var(--color-ink);
-    overflow-wrap: break-word;
-  }
-
-  .org-live-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
-
-  .org-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-    padding-top: var(--space-1);
-  }
-
-  .org-empty {
+  .aor-copy {
     margin: 0;
     font-family: var(--font-sans);
     font-size: var(--text-sm);
@@ -857,67 +767,97 @@
     max-width: var(--prose-max);
   }
 
-  .org-ignored-row {
+  .aor-live {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: var(--space-2);
+    max-width: var(--prose-max);
+  }
+
+  .aor-live-msg {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    color: var(--color-ink);
+  }
+
+  .aor-live-foot {
+    display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-2);
   }
 
-  .org-ignored-foot {
-    margin-top: var(--space-2);
+  .aor-actions {
     display: flex;
-    justify-content: flex-start;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
   }
 
-  .org-list {
+  .aor-list {
     display: flex;
     flex-direction: column;
   }
 
-  .org-row {
+  .aor-row {
     display: flex;
     flex-direction: column;
-    gap: var(--space-1);
+    gap: var(--space-2);
     padding: var(--space-3) 0;
     border-bottom: var(--border-hairline) solid var(--color-line);
-    min-width: 0;
   }
 
-  .org-row:last-child {
+  .aor-row:last-child {
     border-bottom: 0;
     padding-bottom: 0;
   }
 
-  .org-item-title {
+  .aor-row-copy {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .aor-item-title {
     margin: 0;
     font-family: var(--font-sans);
     font-size: var(--text-sm);
     font-weight: var(--weight-semibold);
-    line-height: var(--leading-snug);
     color: var(--color-ink);
-    overflow-wrap: break-word;
   }
 
-  .org-item-desc {
+  .aor-meta {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    color: var(--color-ink-secondary);
+  }
+
+  .aor-item-desc {
     margin: 0;
     font-family: var(--font-sans);
     font-size: var(--text-xs);
     line-height: var(--leading-normal);
     color: var(--color-ink-secondary);
-    overflow-wrap: break-word;
+    max-width: var(--prose-max);
   }
 
-  .org-meta {
-    margin: 0;
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    line-height: var(--leading-snug);
-    color: var(--color-ink-tertiary);
-  }
-
-  .org-tabular {
+  .aor-tabular {
     font-variant-numeric: tabular-nums;
+  }
+
+  @media (min-width: 640px) {
+    .aor-row {
+      flex-direction: row;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--space-4);
+    }
+
+    .aor-actions {
+      flex-shrink: 0;
+    }
   }
 </style>

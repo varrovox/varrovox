@@ -299,6 +299,7 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt   string `json:"updated_at"`
 		OnlyIfNewer bool   `json:"only_if_newer"`
 		ClientID    string `json:"client_id"`
+		Mode        string `json:"mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -340,7 +341,8 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		FinishedAt:  finishedAt,
 		UpdatedAt:   updatedAt,
 	}
-	if book, err := s.DB.GetBook(slug); err == nil && book != nil {
+	book, _ := s.DB.GetBook(slug)
+	if book != nil {
 		if p.FinishedAt != "" {
 			if p.ChapterFile == "" && len(book.ChaptersMeta) > 0 {
 				last := book.ChaptersMeta[len(book.ChaptersMeta)-1]
@@ -354,19 +356,39 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 	} else if p.FinishedAt != "" {
 		p.Percentage = 1.0
 	}
+	explicitMode := strings.ToLower(strings.TrimSpace(req.Mode))
+	recordActivity := func(saved *db.ProgressRow) {
+		if saved == nil {
+			return
+		}
+		if saved.FinishedAt != "" {
+			s.clearLiveActivity(user.ID, slug)
+			return
+		}
+		mode := "reading"
+		if explicitMode == "listening" || explicitMode == "reading" {
+			mode = explicitMode
+		} else if book != nil && (!book.HasEPUB || book.IsLegacy) {
+			mode = "listening"
+		}
+		s.recordLiveActivity(user.ID, slug, saved.ChapterFile, saved.PositionMS, saved.Percentage, saved.Device, mode)
+	}
 	if req.OnlyIfNewer {
 		updated, cur, err := s.DB.UpsertProgressIfNewer(p)
 		if err != nil {
 			writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to save progress")
 			return
 		}
-		if updated && cur != nil && s.Hub != nil {
-			s.Hub.Publish("progress_updated", map[string]any{
-				"user_id":   user.ID,
-				"slug":      slug,
-				"client_id": req.ClientID,
-				"progress":  cur,
-			})
+		if updated && cur != nil {
+			if s.Hub != nil {
+				s.Hub.Publish("progress_updated", map[string]any{
+					"user_id":   user.ID,
+					"slug":      slug,
+					"client_id": req.ClientID,
+					"progress":  cur,
+				})
+			}
+			recordActivity(cur)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
@@ -380,13 +402,16 @@ func (s *Server) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cur, _ := s.DB.GetProgress(user.ID, slug)
-	if cur != nil && s.Hub != nil {
-		s.Hub.Publish("progress_updated", map[string]any{
-			"user_id":   user.ID,
-			"slug":      slug,
-			"client_id": req.ClientID,
-			"progress":  cur,
-		})
+	if cur != nil {
+		if s.Hub != nil {
+			s.Hub.Publish("progress_updated", map[string]any{
+				"user_id":   user.ID,
+				"slug":      slug,
+				"client_id": req.ClientID,
+				"progress":  cur,
+			})
+		}
+		recordActivity(cur)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "progress": cur})
 }
@@ -410,6 +435,7 @@ func (s *Server) handleDeleteProgress(w http.ResponseWriter, r *http.Request) {
 			"reset":     true,
 		})
 	}
+	s.clearLiveActivity(user.ID, slug)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "progress": nil})
 }
 
@@ -490,6 +516,9 @@ func (s *Server) handleCreateAnnotation(w http.ResponseWriter, r *http.Request) 
 		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to create annotation")
 		return
 	}
+	if row.Kind == "pronunciation_flag" && s.Hub != nil {
+		s.Hub.Publish("flags_updated", map[string]any{"slug": slug})
+	}
 	writeJSON(w, http.StatusCreated, row)
 }
 
@@ -526,6 +555,9 @@ func (s *Server) handleUpdateAnnotation(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, fmt.Errorf("annotation not found"))
 		return
 	}
+	if updated.Kind == "pronunciation_flag" && s.Hub != nil {
+		s.Hub.Publish("flags_updated", map[string]any{"slug": slug})
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -535,9 +567,13 @@ func (s *Server) handleDeleteAnnotation(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if err := s.DB.DeleteAnnotation(slug, r.PathValue("id"), user.ID, user.IsAdmin); err != nil {
+	deletedKind, err := s.DB.DeleteAnnotation(slug, r.PathValue("id"), user.ID, user.IsAdmin)
+	if err != nil {
 		writeSafeErr(w, http.StatusInternalServerError, user, err, "failed to delete annotation")
 		return
+	}
+	if deletedKind == "pronunciation_flag" && s.Hub != nil {
+		s.Hub.Publish("flags_updated", map[string]any{"slug": slug})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

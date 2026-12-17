@@ -222,6 +222,7 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.clearLiveActivity("", slug)
 	if s.Scanner != nil {
 		s.Scanner.DedupeExternalAgainstManaged()
 	}

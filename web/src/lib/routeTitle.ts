@@ -35,6 +35,7 @@ export function routeEntityKey(route: AppRoute): string {
     case 'collection':
       return route.slug ? `collection:${route.slug}` : '';
     case 'shelf':
+    case 'admin':
       return '';
   }
 }
@@ -78,6 +79,7 @@ export function resolveKnownEntityTitle(
       return c?.name?.trim() || '';
     }
     case 'shelf':
+    case 'admin':
       return '';
   }
 }
@@ -108,6 +110,14 @@ export function formatPageTitle(route: AppRoute, ctx: RouteTitleContext = {}): s
       if (route.tab === 'authors') return joinAppTitle('Authors');
       if (route.tab === 'collections') return joinAppTitle('Collections');
       return APP_TITLE;
+
+    case 'admin':
+      if (route.tab === 'people') return joinAppTitle('Admin: People');
+      if (route.tab === 'libraries') return joinAppTitle('Admin: Libraries');
+      if (route.tab === 'organize') return joinAppTitle('Admin: Organize');
+      if (route.tab === 'jobs') return joinAppTitle('Admin: Jobs');
+      if (route.tab === 'system') return joinAppTitle('Admin: System');
+      return joinAppTitle('Admin');
 
     case 'book':
       if (route.manage) {

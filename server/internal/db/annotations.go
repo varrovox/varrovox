@@ -168,14 +168,44 @@ func (d *DB) UpdateAnnotation(bookSlug, id, userID string, isAdmin bool, note *s
 	return &a, nil
 }
 
-func (d *DB) DeleteAnnotation(bookSlug, id, userID string, isAdmin bool) error {
+func (d *DB) DeleteAnnotation(bookSlug, id, userID string, isAdmin bool) (string, error) {
 	userID = normUserID(userID)
-	if isAdmin {
-		_, err := d.sql.Exec(`DELETE FROM annotations WHERE id = ? AND book_slug = ? AND (user_id = ? OR kind = 'pronunciation_flag')`, id, bookSlug, userID)
-		return err
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return "", err
 	}
-	_, err := d.sql.Exec(`DELETE FROM annotations WHERE id = ? AND book_slug = ? AND user_id = ?`, id, bookSlug, userID)
-	return err
+	defer tx.Rollback()
+
+	var kind string
+	if isAdmin {
+		err = tx.QueryRow(`SELECT kind FROM annotations WHERE id = ? AND book_slug = ? AND (user_id = ? OR kind = 'pronunciation_flag')`, id, bookSlug, userID).Scan(&kind)
+	} else {
+		err = tx.QueryRow(`SELECT kind FROM annotations WHERE id = ? AND book_slug = ? AND user_id = ?`, id, bookSlug, userID).Scan(&kind)
+	}
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	var res sql.Result
+	if isAdmin {
+		res, err = tx.Exec(`DELETE FROM annotations WHERE id = ? AND book_slug = ? AND (user_id = ? OR kind = 'pronunciation_flag')`, id, bookSlug, userID)
+	} else {
+		res, err = tx.Exec(`DELETE FROM annotations WHERE id = ? AND book_slug = ? AND user_id = ?`, id, bookSlug, userID)
+	}
+	if err != nil {
+		return "", err
+	}
+	affected, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	if affected == 0 {
+		return "", nil
+	}
+	return kind, nil
 }
 
 func (d *DB) ResolveFlagsForSentence(bookSlug, sentenceID string) error {

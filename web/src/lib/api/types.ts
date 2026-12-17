@@ -469,6 +469,9 @@ export interface UserRow {
   can_discover: boolean;
   discover_override?: boolean | null;
   env_admin?: boolean;
+  in_progress_count?: number;
+  finished_count?: number;
+  last_activity_at?: string;
   created_at: string;
   last_seen_at: string;
 }
@@ -497,6 +500,7 @@ export interface ServerMeta {
   auto_publish_m4b?: boolean;
   discover_enabled?: boolean;
   pending_requests_count?: number;
+  unresolved_flags_count?: number;
   gutenberg_catalog_count?: number;
   auth_mode: 'none' | 'cloudflare' | 'proxy';
   current_user: CurrentUser;
@@ -783,4 +787,100 @@ export interface APITokenInfo {
 
 export interface CreatedAPIToken extends APITokenInfo {
   token: string;
+}
+
+export interface AdminActivityEntry {
+  user_id: string;
+  user_name: string;
+  book_slug: string;
+  book_title: string;
+  book_subtitle?: string;
+  book_series?: string;
+  book_author: string;
+  cover_path: string;
+  book_updated_at: string;
+  chapter_file: string;
+  chapter_index: number;
+  chapter_title: string;
+  position_ms: number;
+  percent: number;
+  device: string;
+  mode?: 'reading' | 'listening' | string;
+  finished_at?: string;
+  updated_at: string;
+}
+
+export interface AdminPopularBook {
+  book_slug: string;
+  title: string;
+  subtitle?: string;
+  series?: string;
+  author: string;
+  cover_path: string;
+  updated_at: string;
+  active_readers: number;
+  finished_readers: number;
+  total_readers: number;
+  last_activity_at: string;
+}
+
+export interface AdminPronunciationFlag {
+  id: string;
+  book_slug: string;
+  book_title: string;
+  book_subtitle?: string;
+  book_series?: string;
+  user_id: string;
+  user_name: string;
+  chapter_file: string;
+  chapter_title: string;
+  sentence_id: string;
+  quote_text: string;
+  note: string;
+  created_at: string;
+}
+
+export interface AdminLibraryStats {
+  total_books: number;
+  synced_books: number;
+  ready_to_sync_books: number;
+  ebook_only_books: number;
+  audio_only_books: number;
+  missing_books: number;
+  hidden_books: number;
+  total_duration_ms: number;
+  series_count: number;
+  authors_count: number;
+  collections_count: number;
+}
+
+export interface AdminSystemInfo {
+  auth_mode: 'none' | 'cloudflare' | 'proxy' | string;
+  watch_dir_enabled: boolean;
+  export_m4b_enabled: boolean;
+  export_readaloud_enabled: boolean;
+  auto_publish_m4b: boolean;
+  discover_enabled: boolean;
+  llm_enabled: boolean;
+  llm_provider: string;
+  worker: { running: boolean; pid?: number; idle_sec?: number; mode: string; remote?: RemoteWorkerInfo[] };
+  source_url: string;
+}
+
+export interface AdminDashboardResponse {
+  active_now: AdminActivityEntry[];
+  recent_activity: AdminActivityEntry[];
+  popular_books: AdminPopularBook[];
+  unresolved_flags: AdminPronunciationFlag[];
+  unresolved_flags_count: number;
+  library_stats: AdminLibraryStats;
+  users_count: number;
+  pending_requests_count: number;
+  pending_matches_count: number;
+  system: AdminSystemInfo;
+}
+
+export interface AdminUserActivityResponse {
+  user_id: string;
+  items: AdminActivityEntry[];
 }

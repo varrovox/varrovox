@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/config"
@@ -64,8 +65,13 @@ type Server struct {
 	inflightGutenberg map[int]bool
 	bgCtx             context.Context
 	bgCancel          context.CancelFunc
-	bgWg              sync.WaitGroup
-	authLimiter       *authFailureLimiter
+	bgWg                sync.WaitGroup
+	authLimiter         *authFailureLimiter
+	liveActivityMu      sync.Mutex
+	liveActivity        map[string]liveActivityEntry
+	liveActivityLastPub map[string]time.Time
+	liveActivityTTL     time.Duration
+	nowFunc             func() time.Time
 }
 
 var (
@@ -567,6 +573,8 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/users", s.handleUpsertUser)
 	m.HandleFunc("PUT /api/users", s.handleUpsertUser)
 	m.HandleFunc("DELETE /api/users/{id}", s.handleDeleteUser)
+	m.HandleFunc("GET /api/admin/dashboard", s.handleAdminDashboard)
+	m.HandleFunc("GET /api/admin/users/{id}/activity", s.handleAdminUserActivity)
 
 	m.HandleFunc("GET /api/discover/search", s.handleDiscoverSearch)
 	m.HandleFunc("GET /api/discover/detail", s.handleDiscoverDetail)

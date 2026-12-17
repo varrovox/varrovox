@@ -1932,9 +1932,10 @@
     cancelPendingProgressSave();
     lastSavedMS = posMS;
     inFlightProgressSaves++;
+    const mode = playing || Boolean(audioEl && !audioEl.paused) ? 'listening' : 'reading';
     void saveAudioProgress(
       mountedSlug,
-      { chapterFile: chFile, sentenceId: segId, positionMs: posMS, finished },
+      { chapterFile: chFile, sentenceId: segId, positionMs: posMS, finished, mode },
       (saved) => {
         if (
           saved?.updated_at &&

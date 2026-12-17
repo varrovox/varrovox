@@ -20,7 +20,8 @@
   /**
    * Resolve which primary section owns aria-current="page".
    * Shelf -> its tab; series/author/collection detail -> its section;
-   * book page -> the section it was opened from (lastBookReturnPath), Library by default.
+   * book page -> the section it was opened from (lastBookReturnPath), Library by default;
+   * admin routes -> null (Admin link owns aria-current="page" on desktop).
    */
   export function resolveActiveSection(route: AppRoute, lastBookReturnPath: string): ShelfTab | null {
     if (route.name === 'shelf') return route.tab;
@@ -29,6 +30,7 @@
     if (route.name === 'collection') return 'collections';
     if (route.name === 'book') {
       const p = navPathname(lastBookReturnPath);
+      if (p === '/admin' || p.startsWith('/admin/')) return null;
       if (p === '/series' || p.startsWith('/series/')) return 'series';
       if (p === '/authors' || p.startsWith('/authors/')) return 'authors';
       if (p === '/collections' || p.startsWith('/collections/')) return 'collections';
@@ -47,10 +49,14 @@
   interface Props {
     activeSection: ShelfTab | null;
     isAdmin: boolean;
+    isAdminRoute?: boolean;
+    isDesktop?: boolean;
+    authExpired?: boolean;
     manageOpen: boolean;
     failedJobs: number;
     pendingRequests: number;
     pendingMatches: number;
+    unresolvedFlags?: number;
     showOfflineStatus: boolean;
     isOffline: boolean;
     hasActiveDownload: boolean;
@@ -70,10 +76,14 @@
   let {
     activeSection,
     isAdmin,
+    isAdminRoute = false,
+    isDesktop = false,
+    authExpired = false,
     manageOpen,
     failedJobs,
     pendingRequests,
     pendingMatches,
+    unresolvedFlags = 0,
     showOfflineStatus,
     isOffline,
     hasActiveDownload,
@@ -93,20 +103,20 @@
   const uid = $props.id();
   const attentionDescId = `${uid}-attention`;
 
-  let manageLabel = $derived(isAdmin ? 'Manage' : 'More');
+  let showDesktopAdmin = $derived(isAdmin && !isOffline && !authExpired);
 
   let attentionKind = $derived<'danger' | 'neutral' | null>(
-    !isAdmin
+    !isAdmin || isOffline || authExpired
       ? null
       : failedJobs > 0
         ? 'danger'
-        : pendingRequests > 0 || pendingMatches > 0
+        : pendingRequests > 0 || pendingMatches > 0 || unresolvedFlags > 0
           ? 'neutral'
           : null
   );
 
   let attentionDescription = $derived.by(() => {
-    if (!isAdmin) return '';
+    if (!isAdmin || isOffline || authExpired) return '';
     const parts: string[] = [];
     if (failedJobs > 0) {
       parts.push(`${failedJobs} failed job${failedJobs === 1 ? '' : 's'}`);
@@ -116,6 +126,9 @@
     }
     if (pendingMatches > 0) {
       parts.push(`${pendingMatches} metadata match${pendingMatches === 1 ? '' : 'es'}`);
+    }
+    if (unresolvedFlags > 0) {
+      parts.push(`${unresolvedFlags} pronunciation flag${unresolvedFlags === 1 ? '' : 's'}`);
     }
     return parts.join(', ');
   });
@@ -171,24 +184,56 @@
       {#if trailing}
         {@render trailing()}
       {:else}
+        {#if showDesktopAdmin}
+          <a
+            href="#/admin"
+            class="qs-admin-link"
+            aria-current={isAdminRoute ? 'page' : undefined}
+            aria-describedby={isDesktop && attentionDescription ? attentionDescId : undefined}
+            onclick={(e) => handleNavLink(e, () => onNavigate('/admin'))}
+          >
+            <span class="qs-manage-icon">
+              <Icon name="sliders" size="md" />
+              {#if attentionKind === 'danger'}
+                <span class="qs-attention-dot qs-attention-danger" aria-hidden="true"></span>
+              {:else if attentionKind === 'neutral'}
+                <span class="qs-attention-dot qs-attention-neutral" aria-hidden="true"></span>
+              {/if}
+            </span>
+            <span>Admin</span>
+          </a>
+        {/if}
+
         <button
           type="button"
-          class="qs-manage-btn"
+          class={['qs-manage-btn', { 'qs-manage-btn-split': showDesktopAdmin }]}
           aria-haspopup="dialog"
           aria-expanded={manageOpen}
-          aria-describedby={attentionDescription ? attentionDescId : undefined}
+          aria-describedby={!isDesktop && attentionDescription ? attentionDescId : undefined}
           onclick={onOpenManage}
         >
-          <span class="qs-manage-icon">
-            <Icon name="sliders" size="md" />
-            {#if attentionKind === 'danger'}
-              <span class="qs-attention-dot qs-attention-danger" aria-hidden="true"></span>
-            {:else if attentionKind === 'neutral'}
-              <span class="qs-attention-dot qs-attention-neutral" aria-hidden="true"></span>
-            {/if}
-          </span>
-          <span>{manageLabel}</span>
+          {#if showDesktopAdmin}
+            <span class="qs-manage-icon qs-mobile-only">
+              <Icon name="sliders" size="md" />
+              {#if attentionKind === 'danger'}
+                <span class="qs-attention-dot qs-attention-danger" aria-hidden="true"></span>
+              {:else if attentionKind === 'neutral'}
+                <span class="qs-attention-dot qs-attention-neutral" aria-hidden="true"></span>
+              {/if}
+            </span>
+            <span class="qs-mobile-only">Manage</span>
+            <span class="qs-manage-icon qs-desktop-only">
+              <Icon name="more" size="md" />
+            </span>
+            <span class="qs-desktop-only">More</span>
+          {:else}
+            <span class="qs-manage-icon">
+              <Icon name={isAdmin ? 'sliders' : 'more'} size="md" />
+            </span>
+            <span>{isAdmin ? 'Manage' : 'More'}</span>
+          {/if}
         </button>
+
         {#if attentionDescription}
           <span id={attentionDescId} class="sr-only">{attentionDescription}</span>
         {/if}
@@ -331,6 +376,51 @@
     align-items: center;
     gap: var(--space-1);
     flex-shrink: 0;
+    height: 100%;
+  }
+
+  .qs-admin-link {
+    --icon-cutout: var(--color-bg);
+    position: relative;
+    display: none;
+    align-items: center;
+    gap: var(--space-2);
+    height: 100%;
+    min-height: var(--tap-min);
+    padding: 0 var(--space-3);
+    color: var(--color-ink-secondary);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    line-height: var(--leading-tight);
+    text-decoration: none;
+    white-space: nowrap;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    transition: color var(--duration-press) var(--ease-out);
+  }
+
+  .qs-admin-link[aria-current='page'] {
+    color: var(--color-ink);
+    font-weight: var(--weight-semibold);
+  }
+
+  .qs-admin-link[aria-current='page']::after {
+    content: '';
+    position: absolute;
+    left: var(--space-3);
+    right: var(--space-3);
+    bottom: 0;
+    height: var(--border-indicator);
+    background: var(--color-ink);
+  }
+
+  .qs-admin-link:focus-visible {
+    outline: var(--border-indicator) solid var(--color-ink);
+    outline-offset: calc(var(--focus-offset) * -1);
+    border-radius: var(--radius-sm);
   }
 
   .qs-manage-btn {
@@ -380,6 +470,10 @@
     justify-content: center;
   }
 
+  .qs-desktop-only {
+    display: none;
+  }
+
   .qs-attention-dot {
     position: absolute;
     top: calc(var(--space-1) * -1);
@@ -417,10 +511,23 @@
     .qs-desktop-nav {
       display: flex;
     }
+
+    .qs-admin-link {
+      display: inline-flex;
+    }
+
+    .qs-mobile-only {
+      display: none;
+    }
+
+    .qs-desktop-only {
+      display: inline-flex;
+    }
   }
 
   @media (hover: hover) and (pointer: fine) {
-    .qs-nav-link:hover {
+    .qs-nav-link:hover,
+    .qs-admin-link:hover {
       color: var(--color-ink);
     }
 
@@ -434,6 +541,7 @@
   @media (prefers-reduced-motion: reduce) {
     .qs-brand,
     .qs-nav-link,
+    .qs-admin-link,
     .qs-manage-btn {
       transition-duration: 0.01ms;
     }

@@ -7,6 +7,7 @@
   import { createAppNavigation, isAudioOnlyRoute } from './lib/navigation.svelte';
   import { offline } from './lib/offline.svelte';
   import { formatPageTitle, resolveKnownEntityTitle } from './lib/routeTitle';
+  import { adminTabPath } from './lib/router';
   import { preferNativeShare, shareActionIcon, shareActionLabel } from './lib/share';
   import { ConfirmDialog, Icon, IconButton, type IconName } from './lib/ui';
   import EpubReader from './components/EpubReader.svelte';
@@ -16,14 +17,11 @@
   import AddBookDialog from './shell/AddBookDialog.svelte';
   import OfflineSheet from './shell/OfflineSheet.svelte';
   import EreaderSyncDialog from './shell/EreaderSyncDialog.svelte';
-  import ApiTokensDialog from './shell/ApiTokensDialog.svelte';
   import InstallAppDialog from './shell/InstallAppDialog.svelte';
   import RequestsSheet from './shell/RequestsSheet.svelte';
   import ActivitySheet from './shell/ActivitySheet.svelte';
-  import LibrariesSheet from './shell/LibrariesSheet.svelte';
-  import OrganizeSheet from './shell/OrganizeSheet.svelte';
-  import UsersSheet from './shell/UsersSheet.svelte';
   import Toasts from './shell/Toasts.svelte';
+  import AdminScreen from './screens/admin/AdminScreen.svelte';
   import ShelfScreen from './screens/shelf/ShelfScreen.svelte';
   import SeriesScreen from './screens/shelf/SeriesScreen.svelte';
   import AuthorsScreen from './screens/shelf/AuthorsScreen.svelte';
@@ -44,14 +42,10 @@
   let mainPageEl = $state<HTMLElement | null>(null);
 
   let jobsOpen = $state(false);
-  let librariesOpen = $state(false);
-  let organizeOpen = $state(false);
-  let usersOpen = $state(false);
   let requestsOpen = $state(false);
   let offlineOpen = $state(false);
   let installOpen = $state(false);
   let syncOpen = $state(false);
-  let tokensOpen = $state(false);
   let addBookOpen = $state(false);
   let pendingDropFiles = $state<File[] | null>(null);
   let shelfChoosing = $state(false);
@@ -81,8 +75,7 @@
   let epubReaderRef = $state<EpubReader | null>(null);
   let playerRef = $state<PlayerScreen | null>(null);
   let requestsRef = $state<RequestsSheet | null>(null);
-  let librariesRef = $state<LibrariesSheet | null>(null);
-  let organizeRef = $state<OrganizeSheet | null>(null);
+  let adminRef = $state<AdminScreen | null>(null);
 
   let bookSheetOpen = $state(false);
   let bookSheetPendingMatches = $state(0);
@@ -147,9 +140,9 @@
   const library = createLibraryStore({
     getRoute: () => nav.route,
     onNotify: notify,
-    isLibrariesOpen: () => librariesOpen,
-    isOrganizeOpen: () => organizeOpen,
-    isRequestsOpen: () => requestsOpen,
+    isLibrariesOpen: () => nav.route.name === 'admin' && nav.route.tab === 'libraries',
+    isOrganizeOpen: () => nav.route.name === 'admin' && nav.route.tab === 'organize',
+    isRequestsOpen: () => requestsOpen || (nav.route.name === 'admin' && nav.route.tab === 'people'),
     onReloadActiveBook: reloadActiveBook,
     onReloadActiveDetail: reloadActiveDetail,
     onReloadStudio: () => studioRef?.reload(),
@@ -159,10 +152,14 @@
       epubReaderRef?.syncExternalProgress(progress);
       playerRef?.syncExternalProgress(progress);
     },
-    onLibrariesScanProgress: (d) => librariesRef?.handleScanProgress(d),
-    onLibrariesReload: () => librariesRef?.reload(true),
-    onOrganizeReload: () => organizeRef?.reload(true),
-    onRequestsReload: () => requestsRef?.reload(),
+    onLibrariesScanProgress: (d) => adminRef?.handleScanProgress(d),
+    onLibrariesReload: () => adminRef?.reloadLibraries(true),
+    onOrganizeReload: () => adminRef?.reloadOrganize(true),
+    onRequestsReload: () => {
+      requestsRef?.reload();
+      adminRef?.reloadPeople(true);
+    },
+    onAdminOverviewReload: () => adminRef?.reloadOverview(true),
   });
 
   let route = $derived(nav.route);
@@ -179,12 +176,8 @@
     if (library.authExpired) {
       offlineOpen = false;
       syncOpen = false;
-      tokensOpen = false;
       requestsOpen = false;
       addBookOpen = false;
-      librariesOpen = false;
-      organizeOpen = false;
-      usersOpen = false;
       jobsOpen = false;
     }
   });
@@ -235,6 +228,13 @@
   let phoneTopBar = $derived.by<PhoneTopBarConfig | null>(() => {
     if (isDesktop) return null;
     const r = route;
+
+    if (r.name === 'admin') {
+      return {
+        backLabel: 'Library',
+        onBack: () => nav.guardedGoBack('/'),
+      };
+    }
 
     if (isQuietBookRoute) {
       return {
@@ -404,7 +404,9 @@
 
   $effect(() => {
     if (!(library.meta !== null || library.booksLoaded) || library.isAdmin) return;
-    if (route.name === 'book' && route.manage) {
+    if (route.name === 'admin') {
+      nav.replaceCurrentRoute('/');
+    } else if (route.name === 'book' && route.manage) {
       nav.replaceCurrentRoute(`/books/${encodeURIComponent(route.slug)}`);
     } else if (route.name === 'studio') {
       nav.replaceCurrentRoute(`/books/${encodeURIComponent(route.slug)}`);
@@ -547,10 +549,14 @@
     <TopBar
       {activeSection}
       isAdmin={library.isAdmin}
+      isAdminRoute={route.name === 'admin'}
+      {isDesktop}
+      authExpired={library.authExpired}
       {manageOpen}
       failedJobs={library.failedJobs}
       pendingRequests={library.pendingRequests}
       pendingMatches={library.pendingMatches}
+      unresolvedFlags={library.unresolvedFlags}
       {showOfflineStatus}
       isOffline={offline.isOffline}
       hasActiveDownload={activeDownloads.length > 0}
@@ -561,7 +567,10 @@
       activeJobPct={library.activeJobPct}
       onNavigate={nav.guardedNavigate}
       onOpenOffline={() => (offlineOpen = true)}
-      onOpenJobs={() => (jobsOpen = true)}
+      onOpenJobs={() => {
+        if (library.isAdmin) nav.guardedNavigate('/admin/jobs');
+        else jobsOpen = true;
+      }}
       onOpenManage={() => (manageOpen = true)}
       leading={phoneTopBar ? phoneLeading : undefined}
       trailing={phoneTopBar && (phoneTopBar.share || phoneTopBar.action) ? phoneTrailing : undefined}
@@ -613,6 +622,54 @@
               }}
             />
           {/key}
+        {:else if route.name === 'admin'}
+          {#if library.isAdmin}
+            <AdminScreen
+              bind:this={adminRef}
+              tab={route.tab}
+              isOffline={offline.isOffline}
+              authExpired={library.authExpired}
+              meta={library.meta}
+              jobs={library.jobs}
+              books={library.books}
+              seriesList={library.seriesList}
+              currentUserId={library.currentUser?.id || 'default'}
+              failedJobsCount={library.failedJobs}
+              activeJobsCount={library.activeJobs.length}
+              activeEnrichJob={library.activeEnrichJob}
+              pendingRequests={library.pendingRequests}
+              pendingMatches={library.pendingMatches}
+              unresolvedFlags={library.unresolvedFlags}
+              remoteWorkers={library.remoteWorkers}
+              rescanning={library.rescanning}
+              activeGutenbergImports={library.activeGutenbergImports}
+              activeRequestImports={library.activeRequestImports}
+              onSwitchTab={(nextTab) => nav.replaceCurrentRoute(adminTabPath(nextTab), false)}
+              onSelectTab={(nextTab) => nav.guardedNavigate(adminTabPath(nextTab))}
+              onNavigate={nav.guardedNavigate}
+              onOpenAddBook={() => openAddBook()}
+              onRescan={library.rescanLibrary}
+              onReconnect={library.handleReconnect}
+              onImportGutenberg={library.startGutenbergImport}
+              onJobCreated={library.upsertJob}
+              onJobRemoved={library.handleJobRemoved}
+              onJobsCleared={library.handleJobsCleared}
+              onQueuedCancelled={library.handleQueuedCancelled}
+              onMatchesChanged={(n) => {
+                library.pendingMatches = n;
+              }}
+              onRequestsCountChange={(n) => {
+                library.pendingRequests = n;
+              }}
+              onFlagsCountChange={(n) => {
+                library.unresolvedFlags = n;
+              }}
+              onLibraryChanged={library.handleOrganizationChanged}
+              onNotify={notify}
+            />
+          {:else if !library.meta && !library.booksLoaded}
+            <p class="qs-read-loading">Loading…</p>
+          {/if}
         {:else if route.name === 'studio'}
           {@const activeStudioSlug = route.slug}
           {#if library.isAdmin}
@@ -1033,6 +1090,7 @@
 <ManageSheet
   bind:open={manageOpen}
   isAdmin={library.isAdmin}
+  {isDesktop}
   authExpired={library.authExpired}
   sourceUrl={library.meta?.source_url}
   showIdentity={library.showIdentity}
@@ -1044,12 +1102,10 @@
   discoverEnabled={Boolean(library.meta?.discover_enabled)}
   pendingRequests={library.pendingRequests}
   pendingMatches={library.pendingMatches}
-  externalLibrariesCount={library.meta?.external_libraries_count || 0}
+  unresolvedFlags={library.unresolvedFlags}
   activeJobsCount={library.activeJobs.length}
   failedJobsCount={library.failedJobs}
-  remoteWorkers={library.remoteWorkers}
-  rescanning={library.rescanning}
-  watchDirEnabled={Boolean(library.meta?.watch_dir_enabled)}
+  onOpenAdmin={() => nav.guardedNavigate('/admin')}
   onOpenOffline={() => (offlineOpen = true)}
   onReconnect={library.handleReconnect}
   onOpenSync={() => (syncOpen = true)}
@@ -1059,13 +1115,7 @@
   }}
   onOpenRequests={() => (requestsOpen = true)}
   onOpenAddBook={() => openAddBook()}
-  onOpenLibraries={() => (librariesOpen = true)}
-  onOpenCleanup={() => (organizeOpen = true)}
   onChooseBooks={enterChooseBooks}
-  onOpenJobs={() => (jobsOpen = true)}
-  onOpenUsers={() => (usersOpen = true)}
-  onOpenTokens={() => (tokensOpen = true)}
-  onRescan={library.rescanLibrary}
 />
 
 {#if library.isAdmin}
@@ -1119,38 +1169,6 @@
   onNativeInstall={triggerNativeInstall}
 />
 <EreaderSyncDialog bind:open={syncOpen} onNotify={notify} />
-
-{#if library.isAdmin}
-  <ApiTokensDialog
-    bind:open={tokensOpen}
-    authMode={library.meta?.auth_mode}
-    onNotify={notify}
-  />
-  <LibrariesSheet
-    bind:this={librariesRef}
-    bind:open={librariesOpen}
-    onOpenBook={(slug) => nav.guardedNavigate(`/books/${encodeURIComponent(slug)}`)}
-    onMatchesChanged={(n) => {
-      library.pendingMatches = n;
-    }}
-    onLibraryChanged={library.handleOrganizationChanged}
-    onNotify={notify}
-  />
-  <OrganizeSheet
-    bind:this={organizeRef}
-    bind:open={organizeOpen}
-    activeEnrichJob={library.activeEnrichJob}
-    discoverEnabled={Boolean(library.meta?.discover_enabled)}
-    onLibraryChanged={library.handleOrganizationChanged}
-    onJobCreated={library.upsertJob}
-    onNotify={notify}
-  />
-  <UsersSheet
-    bind:open={usersOpen}
-    currentUserId={library.currentUser?.id || 'default'}
-    onNotify={notify}
-  />
-{/if}
 
 <Toasts items={toasts} hasTabBar={showTabBar} />
 

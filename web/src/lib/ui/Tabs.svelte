@@ -3,6 +3,7 @@
     id: string;
     label: string;
     count?: number;
+    danger?: boolean;
     panelId?: string;
   }
 
@@ -89,7 +90,7 @@
     >
       <span class="vv-tab-label">{item.label}</span>
       {#if item.count !== undefined}
-        <span class="vv-tab-count">{item.count}</span>
+        <span class={['vv-tab-count', { 'vv-tab-count-danger': item.danger }]}>{item.count}</span>
       {/if}
     </button>
   {/each}
@@ -167,6 +168,12 @@
 
   .vv-tab-active .vv-tab-count {
     color: var(--color-ink-secondary);
+  }
+
+  .vv-tab-count-danger,
+  .vv-tab-active .vv-tab-count-danger {
+    color: var(--color-danger);
+    font-weight: var(--weight-semibold);
   }
 
   .vv-tab:focus-visible {

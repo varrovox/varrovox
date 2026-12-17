@@ -232,6 +232,7 @@ export function saveAudioProgress(
     sentenceId?: string;
     positionMs: number;
     finished?: boolean;
+    mode?: 'reading' | 'listening';
   },
   onSaved?: (saved: ProgressRow | null) => void,
   onFinally?: () => void
@@ -243,6 +244,7 @@ export function saveAudioProgress(
       sentence_id: payload.sentenceId || '',
       position_ms: clamped,
       finished: Boolean(payload.finished),
+      mode: payload.mode,
     })
     .then((saved) => {
       onSaved?.(saved);

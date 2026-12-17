@@ -186,7 +186,7 @@ func (s *Server) canUserSeeEvent(u auth.User, ev events.Event) bool {
 		}
 		return false
 	}
-	if ev.Type == "workers_updated" || ev.Type == "library_scan_progress" {
+	if ev.Type == "workers_updated" || ev.Type == "library_scan_progress" || ev.Type == "admin_activity" || ev.Type == "flags_updated" {
 		return u.IsAdmin
 	}
 	if ev.Type == "jobs_cleared" {

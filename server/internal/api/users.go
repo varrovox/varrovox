@@ -75,6 +75,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	externalLibCount := 0
 	pendingMatchesCount := 0
 	missingBooksCount := 0
+	unresolvedFlagsCount := 0
 	if !user.IsAdmin {
 		workerStatus.Remote = nil
 		workerStatus.PID = 0
@@ -89,6 +90,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		if mb, err := s.DB.ListMissingBooks(); err == nil {
 			missingBooksCount = len(mb)
 		}
+		unresolvedFlagsCount, _ = s.DB.CountUnresolvedPronunciationFlags()
 	}
 	llmProvider := ""
 	llmEnabled := false
@@ -114,6 +116,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"auto_publish_m4b":         user.IsAdmin && s.Lib.IsAutoPublishM4BEnabled(s.Cfg.AutoPublishM4B),
 		"discover_enabled":         s.Cfg.IsDiscoverEnabled() && (user.IsAdmin || user.CanDiscover),
 		"pending_requests_count":   pendingRequests,
+		"unresolved_flags_count":   unresolvedFlagsCount,
 		"gutenberg_catalog_count":  gutenbergCount,
 		"auth_mode":                s.Auth.Mode,
 		"current_user":             user,
@@ -134,15 +137,23 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allTags, _ := s.DB.ListAllBookTags()
+	progressStats, _ := s.DB.ListAdminUserProgressStats()
 	type userDTO struct {
 		db.UserRow
-		EnvAdmin bool `json:"env_admin"`
+		EnvAdmin        bool   `json:"env_admin"`
+		InProgressCount int    `json:"in_progress_count"`
+		FinishedCount   int    `json:"finished_count"`
+		LastActivityAt  string `json:"last_activity_at,omitempty"`
 	}
 	out := make([]userDTO, 0, len(users))
 	for _, u := range users {
+		st := progressStats[u.ID]
 		out = append(out, userDTO{
-			UserRow:  u,
-			EnvAdmin: s.Auth.IsEnvAdmin(u.ID) || u.ID == model.DefaultUserID,
+			UserRow:         u,
+			EnvAdmin:        s.Auth.IsEnvAdmin(u.ID) || u.ID == model.DefaultUserID,
+			InProgressCount: st.InProgress,
+			FinishedCount:   st.Finished,
+			LastActivityAt:  st.LastActivityAt,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -263,6 +274,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.clearLiveActivity(id, "")
 	s.Hub.Publish("requests_updated", map[string]any{"user_id": id, "status": "deleted"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -537,12 +537,19 @@ func (s *Server) handleKoboPutState(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		if updated && saved != nil && s.Hub != nil {
-			s.Hub.Publish("progress_updated", map[string]any{
-				"user_id":  u.ID,
-				"slug":     targetBook.Slug,
-				"progress": saved,
-			})
+		if updated && saved != nil {
+			if s.Hub != nil {
+				s.Hub.Publish("progress_updated", map[string]any{
+					"user_id":  u.ID,
+					"slug":     targetBook.Slug,
+					"progress": saved,
+				})
+			}
+			if saved.FinishedAt != "" {
+				s.clearLiveActivity(u.ID, targetBook.Slug)
+			} else {
+				s.recordLiveActivity(u.ID, targetBook.Slug, saved.ChapterFile, saved.PositionMS, saved.Percentage, saved.Device, "reading")
+			}
 		}
 		entID := stEntID
 		if entID == "" {

@@ -47,7 +47,10 @@ test('normalizeNavPath, readNavStamp, and back label helpers handle all routes',
   assert.equal(bookBackLabelForPath('/authors?q=wight'), 'Author');
   assert.equal(bookBackLabelForPath('/collections/world-of-reading'), 'Collection');
   assert.equal(bookBackLabelForPath('/collections?q=40k'), 'Collection');
+  assert.equal(bookBackLabelForPath('/admin'), 'Admin');
+  assert.equal(bookBackLabelForPath('/admin/people'), 'Admin');
 
+  assert.equal(detailBackLabelForPath('/admin/jobs', 'Series'), 'Admin');
   assert.equal(detailBackLabelForPath('/collections/world', 'Series'), 'Collection');
   assert.equal(detailBackLabelForPath('/collections?q=40k', 'Collections'), 'Collections');
   assert.equal(detailBackLabelForPath('/series', 'Series'), 'Series');

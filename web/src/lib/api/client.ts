@@ -1,5 +1,7 @@
 import type {
   ActiveImportState,
+  AdminDashboardResponse,
+  AdminUserActivityResponse,
   AlignmentFile,
   AnnotationRow,
   APITokenInfo,
@@ -712,6 +714,7 @@ export const api = {
       finished_at?: string;
       updated_at?: string;
       only_if_newer?: boolean;
+      mode?: 'reading' | 'listening';
     }
   ) =>
     jsonReq<{ ok: boolean; skipped?: boolean; progress?: ProgressRow | null }>(
@@ -744,6 +747,15 @@ export const api = {
     can_discover?: boolean | null;
   }) => jsonReq<UserRow>('/api/users', 'PUT', u),
   deleteUser: (id: string) => req<{ ok: boolean }>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getAdminDashboard: (opts?: { user_id?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (opts?.user_id) sp.set('user_id', opts.user_id);
+    if (opts?.limit) sp.set('limit', String(opts.limit));
+    const qs = sp.toString();
+    return req<AdminDashboardResponse>(`/api/admin/dashboard${qs ? `?${qs}` : ''}`);
+  },
+  getAdminUserActivity: (userId: string) =>
+    req<AdminUserActivityResponse>(`/api/admin/users/${encodeURIComponent(userId)}/activity`),
 
   discoverSearch: (q: string, signal?: AbortSignal, source?: 'all' | 'gutenberg' | 'openlibrary') => {
     const sp = new URLSearchParams({ q });

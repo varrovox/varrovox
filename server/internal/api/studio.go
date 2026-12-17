@@ -607,6 +607,9 @@ func (s *Server) handleHotfix(w http.ResponseWriter, r *http.Request) {
 
 	if req.SegID != "" {
 		_ = s.DB.ResolveFlagsForSentence(slug, req.SegID)
+		if s.Hub != nil {
+			s.Hub.Publish("flags_updated", map[string]any{"slug": slug})
+		}
 	}
 
 	wantRender := req.Rerender == nil || *req.Rerender

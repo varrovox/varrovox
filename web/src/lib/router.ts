@@ -2,14 +2,35 @@ export const NAV_STATE_KEY = '__vvNav';
 
 export type ShelfTab = 'library' | 'series' | 'authors' | 'collections';
 
+export type AdminTab = 'overview' | 'people' | 'libraries' | 'organize' | 'jobs' | 'system';
+
 export type AppRoute =
   | { name: 'shelf'; tab: ShelfTab }
+  | { name: 'admin'; tab: AdminTab }
   | { name: 'series'; slug: string; manage?: boolean }
   | { name: 'collection'; slug: string; manage?: boolean }
   | { name: 'author'; slug: string; manage?: boolean }
   | { name: 'book'; slug: string; manage?: boolean }
   | { name: 'studio'; slug: string }
   | { name: 'read'; slug: string; file: string; mode?: 'player' };
+
+const ADMIN_TABS: ReadonlySet<AdminTab> = new Set([
+  'overview',
+  'people',
+  'libraries',
+  'organize',
+  'jobs',
+  'system',
+]);
+
+export function parseAdminTab(raw?: string | null): AdminTab {
+  const clean = (raw || '').toLowerCase().trim() as AdminTab;
+  return ADMIN_TABS.has(clean) ? clean : 'overview';
+}
+
+export function adminTabPath(tab: AdminTab): string {
+  return tab === 'overview' ? '/admin' : `/admin/${tab}`;
+}
 
 export function safeDecodeURIComponent(part: string): string {
   try {
@@ -52,6 +73,9 @@ function splitHashSegments(hash: string): string[] {
 
 export function parseRouteHash(hash: string): AppRoute {
   const parts = splitHashSegments(hash);
+  if (parts[0] === 'admin') {
+    return { name: 'admin', tab: parseAdminTab(parts[1]) };
+  }
   if (parts[0] === 'books' && parts[1]) {
     if (parts[2] === 'manage') return { name: 'book', slug: parts[1], manage: true };
     if (parts[2] === 'studio') return { name: 'studio', slug: parts[1] };
@@ -92,6 +116,8 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
   switch (a.name) {
     case 'shelf':
       return b.name === 'shelf' && a.tab === b.tab;
+    case 'admin':
+      return b.name === 'admin' && a.tab === b.tab;
     case 'series':
       return b.name === 'series' && a.slug === b.slug && Boolean(a.manage) === Boolean(b.manage);
     case 'collection':

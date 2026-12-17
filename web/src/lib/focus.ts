@@ -25,7 +25,8 @@ export function pickFocusIndexAfterRemoval(
 export function focusAfterRowRemoval(
   container: HTMLElement | null,
   actionSelector: string,
-  removedIndex: number
+  removedIndex: number,
+  fallbackTarget?: HTMLElement | string | null
 ): boolean {
   if (!container) return false;
   const slots = Array.from(container.querySelectorAll<HTMLElement>(actionSelector));
@@ -48,10 +49,25 @@ export function focusAfterRowRemoval(
     entries[targetIdx].el.focus({ preventScroll: true });
     return true;
   }
+  let explicitFallback: HTMLElement | null = null;
+  if (typeof fallbackTarget === 'string' && fallbackTarget) {
+    explicitFallback =
+      container.querySelector<HTMLElement>(fallbackTarget) ??
+      (typeof document !== 'undefined' ? document.querySelector<HTMLElement>(fallbackTarget) : null);
+  } else if (fallbackTarget instanceof HTMLElement && fallbackTarget.isConnected) {
+    explicitFallback = fallbackTarget;
+  }
   const heading =
+    (explicitFallback && isElementVisibleForFocus(explicitFallback) ? explicitFallback : null) ??
     container.querySelector<HTMLElement>('.vv-dialog-title[tabindex="-1"]') ??
-    container.querySelector<HTMLElement>('dialog[open]');
+    container.querySelector<HTMLElement>('dialog[open]') ??
+    container.querySelector<HTMLElement>('h2[tabindex="-1"], h3[tabindex="-1"], h1[tabindex="-1"]') ??
+    container.closest('main')?.querySelector<HTMLElement>('h1[tabindex="-1"]') ??
+    null;
   if (heading) {
+    if (!heading.hasAttribute('tabindex') && /^H[1-6]$/.test(heading.tagName)) {
+      heading.setAttribute('tabindex', '-1');
+    }
     heading.focus({ preventScroll: true });
     return true;
   }

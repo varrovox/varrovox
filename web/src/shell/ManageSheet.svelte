@@ -1,10 +1,10 @@
 <script lang="ts">
-  import type { RemoteWorkerInfo } from '../lib/api';
   import { Dialog, Icon, ListRow } from '../lib/ui';
 
   interface Props {
     open?: boolean;
     isAdmin: boolean;
+    isDesktop?: boolean;
     authExpired?: boolean;
     sourceUrl?: string;
     showIdentity: boolean;
@@ -16,30 +16,23 @@
     discoverEnabled: boolean;
     pendingRequests: number;
     pendingMatches: number;
-    externalLibrariesCount: number;
+    unresolvedFlags?: number;
     activeJobsCount: number;
     failedJobsCount: number;
-    remoteWorkers: readonly RemoteWorkerInfo[];
-    rescanning: boolean;
-    watchDirEnabled: boolean;
+    onOpenAdmin: () => void;
     onOpenOffline: () => void;
     onReconnect: () => void;
     onOpenSync: () => void;
     onInstall: () => void;
     onOpenRequests: () => void;
     onOpenAddBook: () => void;
-    onOpenLibraries: () => void;
-    onOpenCleanup: () => void;
     onChooseBooks: () => void;
-    onOpenJobs: () => void;
-    onOpenUsers: () => void;
-    onOpenTokens: () => void;
-    onRescan: () => void;
   }
 
   let {
     open = $bindable(false),
     isAdmin,
+    isDesktop = false,
     authExpired = false,
     sourceUrl = 'https://github.com/varrovox/varrovox',
     showIdentity,
@@ -51,28 +44,20 @@
     discoverEnabled,
     pendingRequests,
     pendingMatches,
-    externalLibrariesCount,
+    unresolvedFlags = 0,
     activeJobsCount,
     failedJobsCount,
-    remoteWorkers,
-    rescanning,
-    watchDirEnabled,
+    onOpenAdmin,
     onOpenOffline,
     onReconnect,
     onOpenSync,
     onInstall,
     onOpenRequests,
     onOpenAddBook,
-    onOpenLibraries,
-    onOpenCleanup,
     onChooseBooks,
-    onOpenJobs,
-    onOpenUsers,
-    onOpenTokens,
-    onRescan,
   }: Props = $props();
 
-  let dialogTitle = $derived(isAdmin ? 'Manage' : 'More');
+  let dialogTitle = $derived(isAdmin && !isDesktop ? 'Manage' : 'More');
   let dialogSubtitle = $derived(
     showIdentity && userName ? `${userName} · ${isAdmin ? 'Admin' : 'Reader'}` : undefined
   );
@@ -85,28 +70,7 @@
     /^https?:\/\//i.test(sourceUrl) ? sourceUrl : 'https://github.com/varrovox/varrovox'
   );
 
-  let primaryWorker = $derived(
-    remoteWorkers.length > 0
-      ? remoteWorkers.find((w) => w.state === 'busy') || remoteWorkers[0]
-      : null
-  );
-
-  let workerMeta = $derived.by(() => {
-    if (!primaryWorker) return '';
-    if (primaryWorker.state === 'busy') {
-      return `Ch. ${primaryWorker.active_chapter || '…'}`;
-    }
-    return remoteWorkers.length > 1 ? `${remoteWorkers.length} online` : 'Ready';
-  });
-
-  let librariesMeta = $derived(
-    pendingMatches > 0
-      ? `${pendingMatches} match${pendingMatches === 1 ? '' : 'es'}`
-      : externalLibrariesCount > 0
-        ? `${externalLibrariesCount} folder${externalLibrariesCount === 1 ? '' : 's'}`
-        : ''
-  );
-
+  let attentionCount = $derived(pendingRequests + pendingMatches + unresolvedFlags);
   let requestsMeta = $derived(pendingRequests > 0 ? `${pendingRequests} pending` : '');
   let savedMeta = $derived(`${savedOfflineCount} on this device`);
 
@@ -169,8 +133,33 @@
 
 <Dialog bind:open title={dialogTitle} subtitle={dialogSubtitle}>
   {#if showAdminSections}
+    <section class="qs-sheet-group qs-mobile-admin-group">
+      <h3 class="qs-sheet-group-title">Server</h3>
+      <div class="qs-sheet-rows">
+        <ListRow
+          title="Admin dashboard"
+          subtitle="Activity, people, libraries, jobs and system"
+          onclick={() => run(onOpenAdmin)}
+        >
+          {#snippet leading()}<Icon name="sliders" size="md" />{/snippet}
+          {#snippet trailing()}
+            <span class="qs-trailing">
+              {#if failedJobsCount > 0}
+                <span class="qs-meta-danger">{failedJobsCount} failed</span>
+              {:else if activeJobsCount > 0}
+                <span class="qs-meta-neutral">{activeJobsCount} running</span>
+              {:else if attentionCount > 0}
+                <span class="qs-meta-neutral">{attentionCount} waiting</span>
+              {/if}
+              <Icon name="chevron-right" size="sm" />
+            </span>
+          {/snippet}
+        </ListRow>
+      </div>
+    </section>
+
     <section class="qs-sheet-group">
-      <h3 class="qs-sheet-group-title">Library</h3>
+      <h3 class="qs-sheet-group-title">Quick actions</h3>
       <div class="qs-sheet-rows">
         <ListRow
           title="Add book"
@@ -182,92 +171,11 @@
         </ListRow>
 
         <ListRow
-          title="External libraries"
-          subtitle="Folders, publishing, missing and hidden"
-          onclick={() => run(onOpenLibraries)}
-        >
-          {#snippet leading()}<Icon name="folder" size="md" />{/snippet}
-          {#snippet trailing()}{@render chevronMeta(librariesMeta)}{/snippet}
-        </ListRow>
-
-        <ListRow
-          title="Organize and metadata"
-          subtitle="Covers and cleanup"
-          onclick={() => run(onOpenCleanup)}
-        >
-          {#snippet leading()}<Icon name="organize" size="md" />{/snippet}
-          {#snippet trailing()}{@render chevronMeta()}{/snippet}
-        </ListRow>
-
-        <ListRow
           title="Choose books"
           subtitle="Add several to a series, a collection or a shelf"
           onclick={() => run(onChooseBooks)}
         >
           {#snippet leading()}<Icon name="check" size="md" />{/snippet}
-        </ListRow>
-      </div>
-    </section>
-
-    <section class="qs-sheet-group">
-      <h3 class="qs-sheet-group-title">Server and activity</h3>
-      <div class="qs-sheet-rows">
-        <ListRow title="Activity and jobs" onclick={() => run(onOpenJobs)}>
-          {#snippet leading()}<Icon name="activity" size="md" />{/snippet}
-          {#snippet trailing()}
-            <span class="qs-trailing">
-              {#if activeJobsCount > 0}
-                <span class="qs-meta-neutral">{activeJobsCount} running</span>
-              {/if}
-              {#if activeJobsCount > 0 && failedJobsCount > 0}
-                <span class="qs-meta-sep" aria-hidden="true">·</span>
-              {/if}
-              {#if failedJobsCount > 0}
-                <span class="qs-meta-danger">{failedJobsCount} failed</span>
-              {/if}
-              <Icon name="chevron-right" size="sm" />
-            </span>
-          {/snippet}
-        </ListRow>
-
-        {#if primaryWorker}
-          <ListRow title={primaryWorker.name} onclick={() => run(onOpenJobs)}>
-            {#snippet leading()}<Icon name="server" size="md" />{/snippet}
-            {#snippet trailing()}{@render chevronMeta(workerMeta)}{/snippet}
-          </ListRow>
-        {/if}
-
-        <ListRow
-          title="API tokens"
-          subtitle="Tools and automation"
-          onclick={() => run(onOpenTokens)}
-        >
-          {#snippet leading()}<Icon name="key" size="md" />{/snippet}
-          {#snippet trailing()}{@render chevronMeta()}{/snippet}
-        </ListRow>
-
-        <ListRow
-          title={rescanning ? 'Rescanning…' : 'Rescan library folder'}
-          subtitle={watchDirEnabled ? 'Auto-import on' : undefined}
-          disabled={rescanning}
-          onclick={() => run(onRescan)}
-        >
-          {#snippet leading()}<Icon name="refresh" size="md" />{/snippet}
-        </ListRow>
-      </div>
-    </section>
-
-    <section class="qs-sheet-group">
-      <h3 class="qs-sheet-group-title">People</h3>
-      <div class="qs-sheet-rows">
-        <ListRow title="Family and users" onclick={() => run(onOpenUsers)}>
-          {#snippet leading()}<Icon name="authors" size="md" />{/snippet}
-          {#snippet trailing()}{@render chevronMeta()}{/snippet}
-        </ListRow>
-
-        <ListRow title="Book requests" onclick={() => run(onOpenRequests)}>
-          {#snippet leading()}<Icon name="request" size="md" />{/snippet}
-          {#snippet trailing()}{@render chevronMeta(requestsMeta)}{/snippet}
         </ListRow>
       </div>
     </section>
@@ -332,7 +240,7 @@
     padding-top: 0;
   }
 
-  .qs-sheet-group:last-child {
+  .qs-sheet-group:last-of-type {
     padding-bottom: 0;
     border-bottom: 0;
   }
@@ -364,11 +272,6 @@
     color: var(--color-ink-secondary);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
-  }
-
-  .qs-meta-sep {
-    font-size: var(--text-xs);
-    color: var(--color-ink-tertiary);
   }
 
   .qs-meta-danger {
@@ -406,11 +309,21 @@
     text-decoration: none;
   }
 
+  @media (min-width: 960px) {
+    .qs-mobile-admin-group {
+      display: none;
+    }
+
+    .qs-mobile-admin-group + .qs-sheet-group {
+      padding-top: 0;
+    }
+  }
+
   @media (hover: hover) and (pointer: fine) {
     .qs-sheet-about-link:hover {
       color: var(--color-ink);
       text-decoration: underline;
-      text-underline-offset: 2px;
+      text-underline-offset: var(--underline-offset);
     }
   }
 </style>

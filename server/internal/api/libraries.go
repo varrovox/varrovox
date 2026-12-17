@@ -605,6 +605,7 @@ func (s *Server) handlePruneMissingBooks(w http.ResponseWriter, r *http.Request)
 			skipped++
 			continue
 		}
+		s.clearLiveActivity("", slug)
 		removed++
 	}
 
@@ -633,6 +634,7 @@ func (s *Server) handleHideBook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.clearLiveActivity("", slug)
 	_ = s.DB.PruneStalePendingMatchSuggestions()
 	s.Hub.Publish("library_updated", map[string]string{"slug": "*"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "hidden": true})
