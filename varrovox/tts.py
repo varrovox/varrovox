@@ -519,6 +519,9 @@ class Kokoro:
             if str(self.device).strip().lower().startswith("xpu"):
                 configure_xpu_memory_limits(self.device)
             self.model = KModel(repo_id=REPO).to(self.device).eval()
+            from .torch_kokoro import optimize_torch_kokoro
+
+            optimize_torch_kokoro(self.model, device=self.device)
         self._vocab = self.model.vocab
         if str(self.device).startswith("mps"):
             # PyTorch MPS torch.stft emits -0.0 in imag for DC/Nyquist bins, flipping torch.angle
@@ -572,11 +575,13 @@ class Kokoro:
             pacer.pace(time.monotonic() - t0)
         self._infer_count += 1
         dev_str = str(getattr(self.model, "device", self.device) or self.device or "").strip().lower()
-        # Keep XPU (4 GB discrete cards / Level Zero) and MPS unified-memory allocators bounded
-        # across multi-hour chapters where variable phoneme lengths fragment cached blocks.
+        # Keep XPU (4 GB discrete cards / Level Zero), MPS unified-memory, and CUDA/ROCm
+        # allocators bounded across multi-hour chapters where variable phoneme lengths fragment blocks.
         if dev_str.startswith("xpu") and self._infer_count % 16 == 0:
             clear_device_cache(collect=False)
         elif dev_str.startswith("mps") and self._infer_count % 32 == 0:
+            clear_device_cache(collect=False)
+        elif dev_str.startswith("cuda") and self._infer_count % 64 == 0:
             clear_device_cache(collect=False)
         return audio, pred_dur
 

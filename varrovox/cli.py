@@ -134,7 +134,19 @@ def main(argv=None):
         "--idle-after",
         type=float,
         default=None,
-        help="Seconds of macOS user inactivity before ramping GPU to 100%% speed; 0 = always pace (default: 60, or VARROVOX_IDLE_AFTER)",
+        help="Seconds of desktop user inactivity before ramping GPU to 100%% speed (or resuming --idle-only); 0 = always pace (default: 60, or VARROVOX_IDLE_AFTER)",
+    )
+    s.add_argument(
+        "--pause-on-game",
+        action="store_true",
+        default=None,
+        help="On Linux desktops, pause claiming and immediately yield/unload VRAM when a game or heavy GPU workload starts (or VARROVOX_AGENT_PAUSE_ON_GAME=1)",
+    )
+    s.add_argument(
+        "--idle-only",
+        action="store_true",
+        default=None,
+        help="Pause claiming new chapters and unload VRAM while the desktop user is active (or VARROVOX_AGENT_IDLE_ONLY=1)",
     )
     s.add_argument(
         "--no-low-priority",
@@ -169,6 +181,8 @@ def main(argv=None):
             gpu_duty_cycle=args.gpu_duty_cycle,
             idle_after=args.idle_after,
             low_priority=not args.no_low_priority,
+            pause_on_game=True if args.pause_on_game else None,
+            idle_only=True if args.idle_only else None,
         )
 
     if args.cmd == "extract":

@@ -7,9 +7,15 @@ import gc
 import math
 import os
 import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Callable, TypeVar
 
 from .book import env_get
@@ -26,6 +32,72 @@ DEFAULT_AGENT_IDLE_AFTER_S = 60.0
 _COREGRAPHICS_LOCK = threading.Lock()
 _COREGRAPHICS_FN = None
 _COREGRAPHICS_TRIED = False
+
+_LINUX_IDLE_LOCK = threading.Lock()
+_WAYLAND_IDLE_MONITOR: "_WaylandIdleMonitor | None" = None
+_WAYLAND_IDLE_NEXT_TRY = 0.0
+_DBUS_IDLE_METHOD: str | None = None
+_DBUS_IDLE_PROBED = False
+
+# Process names that indicate an active game or heavy interactive 3D runtime on Linux
+# (deliberately excludes idle launchers like `steam` or `lutris`).
+_GAME_PROCESS_NAMES = frozenset({
+    "gamescope",
+    "gamemoderun",
+    "wine64-preloader",
+    "wine-preloader",
+    "wineserver",
+    "umu-run",
+    "rpcs3",
+    "ryujinx",
+    "yuzu",
+    "suyu",
+    "dolphin-emu",
+    "pcsx2",
+    "pcsx2-qt",
+    "retroarch",
+    "cemu",
+    "ppsspp",
+    "ppssppsdl",
+    "shadps4",
+    "xemu",
+    "citra",
+    "azahar",
+    "melonds",
+    "duckstation-qt",
+})
+
+# Desktop shells, compositors, browsers, and chat apps excluded from the external VRAM heuristic.
+_DESKTOP_VRAM_ALLOWLIST = frozenset({
+    "kwin_wayland",
+    "kwin_x11",
+    "plasmashell",
+    "xwayland",
+    "gnome-shell",
+    "mutter",
+    "sway",
+    "hyprland",
+    "waybar",
+    "firefox",
+    "firefox-bin",
+    "librewolf",
+    "zen-bin",
+    "chromium",
+    "chrome",
+    "brave",
+    "vivaldi-bin",
+    "opera",
+    "electron",
+    "steam",
+    "steamwebhelper",
+    "discord",
+    "vesktop",
+    "slack",
+    "spotify",
+    "code",
+})
+
+DEFAULT_GAME_VRAM_MB = 768.0
 
 # macOS <sys/resource.h> constants for setiopolicy_np
 _IOPOL_TYPE_DISK = 0
@@ -206,6 +278,9 @@ _FATAL_ACCELERATOR_MARKERS = (
     "cuda out of memory",
     "cublas_status_",
     "cudnn_status_",
+    "hip error",
+    "hiperror",
+    "miopen",
     "mps backend out of memory",
     "mtlcommandbuffer",
     "[metal]",
@@ -289,6 +364,495 @@ def macos_user_idle_seconds() -> float | None:
     return None
 
 
+def _wl_pack_str(s: str) -> bytes:
+    raw = s.encode("utf-8") + b"\x00"
+    pad = (-len(raw)) & 3
+    return struct.pack("<I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _wl_msg(obj_id: int, opcode: int, payload: bytes = b"") -> bytes:
+    size = 8 + len(payload)
+    return struct.pack("<II", obj_id, (size << 16) | opcode) + payload
+
+
+def _find_wayland_socket() -> str | None:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not runtime_dir and hasattr(os, "getuid"):
+        cand_dir = f"/run/user/{os.getuid()}"
+        if os.path.isdir(cand_dir):
+            runtime_dir = cand_dir
+    if not runtime_dir:
+        return None
+    wl_disp = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if wl_disp:
+        p = wl_disp if os.path.isabs(wl_disp) else os.path.join(runtime_dir, wl_disp)
+        return p if os.path.exists(p) else None
+    # Auto-discover wayland-0 / wayland-1 for lingered systemd services started before login.
+    try:
+        for name in sorted(os.listdir(runtime_dir)):
+            if name.startswith("wayland-") and not name.endswith(".lock"):
+                p = os.path.join(runtime_dir, name)
+                if os.path.exists(p):
+                    return p
+    except OSError:
+        pass
+    return None
+
+
+class _WaylandIdleMonitor:
+    """Zero-dependency Wayland `ext_idle_notifier_v1` client for continuous desktop idle tracking.
+
+    Works on KDE Plasma 6 (`kwin_wayland`), GNOME 45+ (`mutter`), Sway, Hyprland, and wlroots.
+    Registers notifications at 1s, 60s, and 300s so both continuous post-activity idle time and
+    already-idle sessions on startup are reported accurately without polling or subprocesses.
+    """
+
+    _THRESHOLDS_MS = (1000, 60000, 300000)
+
+    def __init__(self, sock_path: str):
+        self.sock_path = sock_path
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._alive = False
+        self._ready = False
+        self._idle_since: float | None = None
+        self._notif_thresholds: dict[int, float] = {}
+        self._thread: threading.Thread | None = None
+
+    def start(self, *, handshake_timeout_s: float = 1.0) -> bool:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(handshake_timeout_s)
+            sock.connect(self.sock_path)
+            # obj 1 = wl_display: get_registry(new_id=2), sync(new_id=3)
+            sock.sendall(_wl_msg(1, 1, struct.pack("<I", 2)) + _wl_msg(1, 0, struct.pack("<I", 3)))
+
+            buf = b""
+            globals_found: dict[str, tuple[int, int]] = {}
+            done_sync = False
+            deadline = time.monotonic() + handshake_timeout_s
+            while not done_sync:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                r, _, _ = select.select([sock], [], [], rem)
+                if not r:
+                    break
+                chunk = sock.recv(8192)
+                if not chunk:
+                    break
+                buf += chunk
+                while len(buf) >= 8:
+                    obj_id, word = struct.unpack_from("<II", buf, 0)
+                    size = word >> 16
+                    op = word & 0xFFFF
+                    if size < 8 or len(buf) < size:
+                        break
+                    payload = buf[8:size]
+                    buf = buf[size:]
+                    if obj_id == 2 and op == 0 and len(payload) >= 8:
+                        name, slen = struct.unpack_from("<II", payload, 0)
+                        if slen > 0 and 8 + slen <= len(payload):
+                            iface = payload[8 : 8 + slen - 1].decode("utf-8", errors="replace")
+                            ver_off = 8 + ((slen + 3) & ~3)
+                            if ver_off + 4 <= len(payload):
+                                ver = struct.unpack_from("<I", payload, ver_off)[0]
+                                if iface in ("wl_seat", "ext_idle_notifier_v1"):
+                                    globals_found[iface] = (name, ver)
+                    elif obj_id == 3 and op == 0:
+                        done_sync = True
+
+            if "wl_seat" not in globals_found or "ext_idle_notifier_v1" not in globals_found:
+                sock.close()
+                return False
+
+            seat_name, seat_ver = globals_found["wl_seat"]
+            idle_name, idle_ver = globals_found["ext_idle_notifier_v1"]
+            msgs = [
+                _wl_msg(2, 0, struct.pack("<I", seat_name) + _wl_pack_str("wl_seat") + struct.pack("<II", min(seat_ver, 1), 4)),
+                _wl_msg(2, 0, struct.pack("<I", idle_name) + _wl_pack_str("ext_idle_notifier_v1") + struct.pack("<II", min(idle_ver, 1), 5)),
+            ]
+            next_id = 6
+            for ms in self._THRESHOLDS_MS:
+                self._notif_thresholds[next_id] = ms / 1000.0
+                # ext_idle_notifier_v1.get_idle_notification(id, timeout_ms, seat=4)
+                msgs.append(_wl_msg(5, 1, struct.pack("<III", next_id, ms, 4)))
+                next_id += 1
+            sync_id = next_id
+            msgs.append(_wl_msg(1, 0, struct.pack("<I", sync_id)))
+            sock.sendall(b"".join(msgs))
+
+            sync2_done = False
+            deadline2 = time.monotonic() + 0.5
+            while not sync2_done:
+                rem = deadline2 - time.monotonic()
+                if rem <= 0:
+                    break
+                r, _, _ = select.select([sock], [], [], rem)
+                if not r:
+                    break
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sock.close()
+                    return False
+                buf += chunk
+                while len(buf) >= 8:
+                    obj_id, word = struct.unpack_from("<II", buf, 0)
+                    size = word >> 16
+                    op = word & 0xFFFF
+                    if size < 8 or len(buf) < size:
+                        break
+                    buf = buf[size:]
+                    if obj_id == sync_id and op == 0:
+                        sync2_done = True
+                    else:
+                        self._handle_event_locked(obj_id, op, time.monotonic())
+
+            sock.settimeout(None)
+            self._sock = sock
+            self._alive = True
+            self._ready = True
+            t = threading.Thread(
+                target=self._reader_loop,
+                args=(sock, buf),
+                name="varrovox-wayland-idle",
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+            return True
+        except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return False
+
+    def _handle_event_locked(self, obj_id: int, op: int, now: float) -> None:
+        thresh = self._notif_thresholds.get(obj_id)
+        if thresh is None:
+            return
+        if op == 0:  # idled
+            cand = now - thresh
+            if self._idle_since is None or cand < self._idle_since:
+                self._idle_since = cand
+        elif op == 1:  # resumed
+            self._idle_since = None
+
+    def _reader_loop(self, sock: socket.socket, initial_buf: bytes) -> None:
+        buf = initial_buf
+        try:
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                now = time.monotonic()
+                with self._lock:
+                    while len(buf) >= 8:
+                        obj_id, word = struct.unpack_from("<II", buf, 0)
+                        size = word >> 16
+                        op = word & 0xFFFF
+                        if size < 8 or len(buf) < size:
+                            break
+                        buf = buf[size:]
+                        self._handle_event_locked(obj_id, op, now)
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                self._alive = False
+                self._sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    @property
+    def alive(self) -> bool:
+        with self._lock:
+            return self._alive and self._ready
+
+    def idle_seconds(self) -> float | None:
+        with self._lock:
+            if not (self._alive and self._ready):
+                return None
+            if self._idle_since is None:
+                return 0.0
+            return max(0.0, time.monotonic() - self._idle_since)
+
+
+def _dbus_idle_seconds() -> float | None:
+    global _DBUS_IDLE_METHOD, _DBUS_IDLE_PROBED
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return None
+    busctl = shutil.which("busctl")
+    if not busctl:
+        return None
+
+    methods = {
+        "mutter": [
+            busctl, "--user", "call",
+            "org.gnome.Mutter.IdleMonitor",
+            "/org/gnome/Mutter/IdleMonitor/Core",
+            "org.gnome.Mutter.IdleMonitor",
+            "GetIdletime",
+        ],
+        "screensaver": [
+            busctl, "--user", "call",
+            "org.freedesktop.ScreenSaver",
+            "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "GetSessionIdleTime",
+        ],
+    }
+
+    def _query(cmd: list[str]) -> float | None:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode != 0:
+            return None
+        parts = (r.stdout or "").strip().split()
+        if len(parts) >= 2:
+            try:
+                val = float(parts[-1])
+                if math.isfinite(val) and val >= 0.0:
+                    return val / 1000.0
+            except ValueError:
+                pass
+        return None
+
+    if _DBUS_IDLE_METHOD is not None:
+        return _query(methods[_DBUS_IDLE_METHOD])
+    if _DBUS_IDLE_PROBED:
+        return None
+    with _LINUX_IDLE_LOCK:
+        if _DBUS_IDLE_METHOD is not None:
+            return _query(methods[_DBUS_IDLE_METHOD])
+        if _DBUS_IDLE_PROBED:
+            return None
+        for key, cmd in methods.items():
+            res = _query(cmd)
+            if res is not None:
+                _DBUS_IDLE_METHOD = key
+                _DBUS_IDLE_PROBED = True
+                return res
+        _DBUS_IDLE_PROBED = True
+    return None
+
+
+def _xprintidle_seconds() -> float | None:
+    if not os.environ.get("DISPLAY"):
+        return None
+    bin_path = shutil.which("xprintidle")
+    if not bin_path:
+        return None
+    try:
+        r = subprocess.run([bin_path], capture_output=True, text=True, timeout=1.5)
+        if r.returncode == 0 and r.stdout.strip():
+            val = float(r.stdout.strip())
+            if math.isfinite(val) and val >= 0.0:
+                return val / 1000.0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+def linux_user_idle_seconds() -> float | None:
+    """Return seconds since last Linux desktop keyboard/mouse activity, or `None` on headless hosts.
+
+    Tries Wayland `ext_idle_notifier_v1` (KDE Plasma 6, GNOME 45+, Sway, Hyprland) first,
+    then GNOME/FreeDesktop D-Bus idle monitors, then `xprintidle` on X11.
+    """
+    global _WAYLAND_IDLE_MONITOR, _WAYLAND_IDLE_NEXT_TRY
+    if not sys.platform.startswith("linux"):
+        return None
+
+    mon = _WAYLAND_IDLE_MONITOR
+    if mon is not None and mon.alive:
+        return mon.idle_seconds()
+
+    now = time.monotonic()
+    if now >= _WAYLAND_IDLE_NEXT_TRY:
+        sock_path = _find_wayland_socket()
+        if sock_path:
+            with _LINUX_IDLE_LOCK:
+                mon = _WAYLAND_IDLE_MONITOR
+                if mon is not None and mon.alive:
+                    return mon.idle_seconds()
+                if time.monotonic() >= _WAYLAND_IDLE_NEXT_TRY:
+                    cand = _WaylandIdleMonitor(sock_path)
+                    if cand.start():
+                        _WAYLAND_IDLE_MONITOR = cand
+                        return cand.idle_seconds()
+                    _WAYLAND_IDLE_NEXT_TRY = time.monotonic() + 15.0
+        else:
+            _WAYLAND_IDLE_NEXT_TRY = now + 15.0
+
+    dbus_val = _dbus_idle_seconds()
+    if dbus_val is not None:
+        return dbus_val
+    return _xprintidle_seconds()
+
+
+def user_idle_seconds() -> float | None:
+    """Return desktop HID idle seconds on macOS or Linux, or `None` on headless/unsupported hosts."""
+    if sys.platform == "darwin":
+        return macos_user_idle_seconds()
+    if sys.platform.startswith("linux"):
+        return linux_user_idle_seconds()
+    return None
+
+
+def _parse_drm_vram_mb(fdinfo_text: str) -> tuple[str | None, float]:
+    """Parse `(drm_client_id, vram_mb)` from a Linux `/proc/<pid>/fdinfo/<fd>` entry."""
+    client_id: str | None = None
+    vram_mb = 0.0
+    for line in fdinfo_text.splitlines():
+        if line.startswith("drm-client-id:"):
+            client_id = line.split(":", 1)[1].strip()
+        elif line.startswith("drm-memory-vram:"):
+            rest = line.split(":", 1)[1].strip().split()
+            if rest:
+                try:
+                    num = float(rest[0])
+                except ValueError:
+                    continue
+                unit = rest[1].lower() if len(rest) > 1 else "kib"
+                if unit in ("b", "bytes"):
+                    vram_mb = num / (1024.0 * 1024.0)
+                elif unit in ("kb", "kib"):
+                    vram_mb = num / 1024.0
+                elif unit in ("mb", "mib"):
+                    vram_mb = num
+                elif unit in ("gb", "gib"):
+                    vram_mb = num * 1024.0
+    return client_id, vram_mb
+
+
+def _extra_game_process_names() -> frozenset[str]:
+    raw = env_get("GAME_PROCESSES", "").strip()
+    if not raw:
+        return frozenset()
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+def _game_vram_threshold_mb() -> float:
+    raw = env_get("GAME_VRAM_MB", "").strip()
+    if not raw:
+        return DEFAULT_GAME_VRAM_MB
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) and val >= 0.0 else DEFAULT_GAME_VRAM_MB
+    except ValueError:
+        return DEFAULT_GAME_VRAM_MB
+
+
+def detect_active_game(
+    *,
+    proc_root: Path | None = None,
+    extra_names: frozenset[str] | None = None,
+    vram_threshold_mb: float | None = None,
+    self_pid: int | None = None,
+    self_uid: int | None = None,
+) -> str | None:
+    """Return a short reason string if an active game or heavy external GPU workload is running.
+
+    On Linux, inspects `/proc` (zero subprocesses) for:
+    1. Active Steam game wrappers (`reaper` with `SteamLaunch` in cmdline)
+    2. Known game runtimes / Wine / Proton / gamescope / emulator processes
+    3. Any other user-owned non-desktop/non-Varrovox process holding >= `vram_threshold_mb`
+       of DRM VRAM via `/proc/<pid>/fdinfo/*` (catches native Linux games & 3D workloads).
+    """
+    if proc_root is None and not sys.platform.startswith("linux"):
+        return None
+    root = Path(proc_root) if proc_root is not None else Path("/proc")
+    if not root.is_dir():
+        return None
+
+    my_pid = os.getpid() if self_pid is None else int(self_pid)
+    my_uid = (os.getuid() if hasattr(os, "getuid") else -1) if self_uid is None else int(self_uid)
+    names = _GAME_PROCESS_NAMES | (_extra_game_process_names() if extra_names is None else extra_names)
+    vram_limit = _game_vram_threshold_mb() if vram_threshold_mb is None else float(vram_threshold_mb)
+
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return None
+
+    for dent in entries:
+        if not dent.name.isdigit() or not dent.is_dir(follow_symlinks=False):
+            continue
+        pid = int(dent.name)
+        if pid == my_pid:
+            continue
+        pdir = Path(dent.path)
+        try:
+            comm = (pdir / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if not comm:
+            continue
+        comm_l = comm.lower()
+
+        if comm_l in names:
+            return comm
+
+        if comm_l == "reaper":
+            try:
+                cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                cmdline = ""
+            if "SteamLaunch" in cmdline or "steamlaunch" in cmdline.lower():
+                return "steam-game (reaper)"
+
+        if vram_limit <= 0.0 or comm_l in _DESKTOP_VRAM_ALLOWLIST:
+            continue
+        try:
+            st = pdir.stat()
+        except OSError:
+            continue
+        if my_uid >= 0 and st.st_uid != my_uid:
+            continue
+
+        # Skip sibling Varrovox agents/workers so parallel workers never pause each other.
+        if comm_l.startswith("python") or comm_l == "varrovox":
+            try:
+                cmdline = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+                if "varrovox" in cmdline.lower():
+                    continue
+            except OSError:
+                continue
+
+        fdinfo_dir = pdir / "fdinfo"
+        try:
+            fds = list(os.scandir(fdinfo_dir))
+        except OSError:
+            continue
+        seen_clients: dict[str, float] = {}
+        anon_max_mb = 0.0
+        for fd_ent in fds:
+            try:
+                txt = Path(fd_ent.path).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "drm-memory-vram:" not in txt:
+                continue
+            cid, mb = _parse_drm_vram_mb(txt)
+            if cid is not None:
+                if mb > seen_clients.get(cid, 0.0):
+                    seen_clients[cid] = mb
+            elif mb > anon_max_mb:
+                anon_max_mb = mb
+        total_vram_mb = sum(seen_clients.values()) + anon_max_mb
+        if total_vram_mb >= vram_limit:
+            return f"gpu-vram ({comm}: {int(round(total_vram_mb))} MB)"
+
+    return None
+
+
 def lower_process_priority(*, nice: int = 10, low_priority_io: bool = True) -> None:
     """Best-effort CPU nice + macOS disk I/O throttling for background worker daemons."""
     if hasattr(os, "nice") and nice > 0:
@@ -313,7 +877,8 @@ def lower_process_priority(*, nice: int = 10, low_priority_io: bool = True) -> N
 class GPUPacer:
     """Adaptive GPU duty-cycle pacer that yields between compute bursts while a desktop user is active.
 
-    When `idle_after_s > 0`, polls `idle_seconds_fn` (macOS HID idle seconds by default):
+    When `idle_after_s > 0`, polls `idle_seconds_fn` (macOS HID / Linux Wayland/D-Bus idle
+    seconds by default):
     - Active desktop user (`idle_s < idle_after_s`): sleeps `elapsed * (1 - d) / d` (capped at
       `max_sleep_s`) after each GPU burst so `WindowServer` retains smooth GPU and memory-bandwidth
       access without long stutter freezes.
@@ -338,7 +903,7 @@ class GPUPacer:
         self.idle_after_s = validate_idle_after(idle_after_s)
         self.max_sleep_s = max(0.0, float(max_sleep_s))
         self.idle_poll_interval_s = max(0.0, float(idle_poll_interval_s))
-        self._idle_seconds_fn = idle_seconds_fn if idle_seconds_fn is not None else macos_user_idle_seconds
+        self._idle_seconds_fn = idle_seconds_fn if idle_seconds_fn is not None else user_idle_seconds
         self._cancel_event = cancel_event
         self._stop_event = stop_event
         self._sleep_fn = sleep_fn

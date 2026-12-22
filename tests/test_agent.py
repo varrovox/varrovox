@@ -821,5 +821,237 @@ class TestHybridM4BPackaging(unittest.TestCase):
         self.assertEqual(released, [True])
 
 
+class TestLinuxDesktopIdleAndGameGuard(unittest.TestCase):
+    def test_detect_active_game_process_and_vram_heuristics(self):
+        from varrovox.device import detect_active_game
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+
+            def add_proc(pid: int, comm: str, cmdline: str = "", fdinfos: dict[str, str] | None = None):
+                pdir = proc / str(pid)
+                pdir.mkdir(parents=True)
+                (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+                (pdir / "cmdline").write_bytes(cmdline.replace(" ", "\x00").encode("utf-8"))
+                if fdinfos:
+                    fdir = pdir / "fdinfo"
+                    fdir.mkdir()
+                    for name, text in fdinfos.items():
+                        (fdir / name).write_text(text, encoding="utf-8")
+
+            # Idle desktop apps, Reaper DAW (no SteamLaunch), Steam tray, and sibling Varrovox worker
+            add_proc(100, "steam", "/usr/bin/steam")
+            add_proc(101, "reaper", "/usr/bin/reaper project.rpp")
+            add_proc(
+                102,
+                "firefox",
+                "/usr/bin/firefox",
+                {"12": "drm-client-id:\t9\ndrm-memory-vram:\t1200 MiB\n"},
+            )
+            add_proc(
+                103,
+                "python",
+                "/home/u/varrovox/.venv/bin/python -m varrovox.cli agent",
+                {"7": "drm-client-id:\t11\ndrm-memory-vram:\t2400 MiB\n"},
+            )
+            self.assertIsNone(detect_active_game(proc_root=proc, self_pid=999, self_uid=-1))
+
+            # Active Steam game via reaper SteamLaunch
+            add_proc(200, "reaper", "/home/u/.steam/reaper SteamLaunch AppId=1091500 -- game")
+            self.assertEqual(detect_active_game(proc_root=proc, self_pid=999, self_uid=-1), "steam-game (reaper)")
+            (proc / "200" / "comm").write_text("idle\n", encoding="utf-8")
+
+            # Proton / gamescope process
+            add_proc(201, "wine64-preloader", "wine64-preloader game.exe")
+            self.assertEqual(detect_active_game(proc_root=proc, self_pid=999, self_uid=-1), "wine64-preloader")
+            (proc / "201" / "comm").write_text("idle\n", encoding="utf-8")
+
+            # Native Linux game detected via external DRM VRAM (deduplicated across multiple fds)
+            add_proc(
+                202,
+                "factorio",
+                "/opt/factorio/bin/factorio",
+                {
+                    "5": "drm-client-id:\t42\ndrm-memory-vram:\t1536 MiB\n",
+                    "6": "drm-client-id:\t42\ndrm-memory-vram:\t1536 MiB\n",
+                },
+            )
+            res = detect_active_game(proc_root=proc, self_pid=999, self_uid=-1, vram_threshold_mb=768.0)
+            self.assertIsNotNone(res)
+            self.assertIn("factorio", res)
+            self.assertIn("1536 MB", res)
+
+            # Disabling VRAM heuristic skips native VRAM match, while custom extra_names still matches
+            self.assertIsNone(detect_active_game(proc_root=proc, self_pid=999, self_uid=-1, vram_threshold_mb=0.0))
+            self.assertEqual(
+                detect_active_game(proc_root=proc, self_pid=999, self_uid=-1, vram_threshold_mb=0.0, extra_names=frozenset({"factorio"})),
+                "factorio",
+            )
+
+    def test_wayland_idle_monitor_handshake_and_events(self):
+        import socket
+        import struct
+        from varrovox.device import _WaylandIdleMonitor, _wl_msg, _wl_pack_str
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = str(Path(tmp) / "wayland-test")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(1)
+
+            def server_thread():
+                conn, _ = srv.accept()
+                try:
+                    # Read get_registry + sync
+                    conn.recv(4096)
+                    # Advertise wl_seat (name=11) and ext_idle_notifier_v1 (name=21), then sync done (obj=3)
+                    g1 = _wl_msg(2, 0, struct.pack("<I", 11) + _wl_pack_str("wl_seat") + struct.pack("<I", 5))
+                    g2 = _wl_msg(2, 0, struct.pack("<I", 21) + _wl_pack_str("ext_idle_notifier_v1") + struct.pack("<I", 1))
+                    cb1 = _wl_msg(3, 0, struct.pack("<I", 0))
+                    conn.sendall(g1 + g2 + cb1)
+
+                    # Read binds + 3 get_idle_notification calls + sync2 (obj=9)
+                    conn.recv(4096)
+                    # Emit immediate idled on 60s notification (obj=7), then sync2 done (obj=9)
+                    conn.sendall(_wl_msg(7, 0) + _wl_msg(9, 0, struct.pack("<I", 0)))
+
+                    # Brief pause then emit resumed (op=1) on obj=6
+                    time.sleep(0.08)
+                    conn.sendall(_wl_msg(6, 1))
+                    time.sleep(0.15)
+                finally:
+                    conn.close()
+                    srv.close()
+
+            t = threading.Thread(target=server_thread, daemon=True)
+            t.start()
+
+            mon = _WaylandIdleMonitor(sock_path)
+            self.assertTrue(mon.start(handshake_timeout_s=1.0))
+            idle_initial = mon.idle_seconds()
+            self.assertIsNotNone(idle_initial)
+            self.assertGreaterEqual(idle_initial, 59.5)
+
+            # Wait for resumed event -> idle resets to 0.0
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and mon.idle_seconds() != 0.0:
+                time.sleep(0.02)
+            self.assertEqual(mon.idle_seconds(), 0.0)
+            t.join(timeout=1.0)
+
+    def test_process_lease_yields_and_frees_vram_when_game_starts_mid_chapter(self):
+        bundle = _valid_bundle_bytes()
+        failed_payloads: list[dict] = []
+
+        def fake_opener(req, _timeout):
+            path = req.full_url.removeprefix("http://homeserver:8080")
+            if path.endswith("/bundle"):
+                return _FakeHTTPResponse(200, bundle)
+            if path.endswith("/heartbeat"):
+                return _FakeHTTPResponse(200, json.dumps({"ok": True, "cancelled": False}).encode())
+            if path.endswith("/fail"):
+                failed_payloads.append(json.loads(req.data.decode("utf-8")))
+                return _FakeHTTPResponse(200, json.dumps({"ok": True}).encode())
+            raise AssertionError(path)
+
+        client = AgentClient("http://homeserver:8080", "tok", "cachy-1", opener=fake_opener)
+        lease = {
+            "lease_id": "lease-game-yield",
+            "kind": "render",
+            "slug": "demo",
+            "chapter": 1,
+            "chapter_file": "01-ch1.md",
+            "title": "Chapter One",
+            "stem": "01-ch1",
+            "lease_ttl_sec": 60,
+            "bundle_url": "/worker/leases/lease-game-yield/bundle",
+        }
+        pool = _FakePool()
+        released: list[bool] = []
+        pool.release_tts = lambda: released.append(True)
+
+        checks = iter([None, "steam-game (reaper)"])
+
+        def fake_render(_book, _ch, _tts, _lex, seg_index=None, on_chunk=None):
+            assert on_chunk is not None
+            on_chunk(1, 10)  # clear
+            on_chunk(2, 10)  # game launched -> raises LeasePausedError
+            raise AssertionError("should have aborted on game start")
+
+        ok = process_lease(
+            client,
+            pool,
+            lease,
+            use_caffeinate=False,
+            render_fn=fake_render,
+            game_check_fn=lambda: next(checks),
+            game_check_interval=0.0,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(released, [True])
+        self.assertEqual(len(failed_payloads), 1)
+        self.assertTrue(failed_payloads[0]["retryable"])
+        self.assertIn("steam-game (reaper)", failed_payloads[0]["error"])
+
+    def test_run_agent_skips_claim_when_game_or_desktop_active_with_guards(self):
+        claimed: list[bool] = []
+        released: list[bool] = []
+
+        class _FakeClient:
+            base_url = "https://ancient.example:8444"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def claim(self, *args, **kwargs):
+                claimed.append(True)
+                return None
+
+        class _TrackingPool:
+            def __init__(self, *args, **kwargs):
+                self.model = object()
+
+            def release_tts(self):
+                if self.model is not None:
+                    self.model = None
+                    released.append(True)
+
+        # 1. --pause-on-game pauses claiming and immediately unloads model
+        with (
+            mock.patch.object(agent_mod, "AgentClient", _FakeClient),
+            mock.patch.object(agent_mod, "ModelPool", _TrackingPool),
+            mock.patch.object(agent_mod, "detect_active_game", return_value="gamescope"),
+        ):
+            rc = agent_mod.run_agent(
+                "https://ancient.example:8444",
+                "tok",
+                once=True,
+                low_priority=False,
+                pause_on_game=True,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(claimed, [])
+        self.assertEqual(released, [True])
+
+        # 2. --idle-only pauses claiming while desktop user is active (< idle_after)
+        released.clear()
+        with (
+            mock.patch.object(agent_mod, "AgentClient", _FakeClient),
+            mock.patch.object(agent_mod, "ModelPool", _TrackingPool),
+            mock.patch.object(agent_mod, "user_idle_seconds", return_value=12.0),
+        ):
+            rc = agent_mod.run_agent(
+                "https://ancient.example:8444",
+                "tok",
+                once=True,
+                low_priority=False,
+                idle_only=True,
+                idle_after=60.0,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(claimed, [])
+        self.assertEqual(released, [True])
+
+
 if __name__ == "__main__":
     unittest.main()

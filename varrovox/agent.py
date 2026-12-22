@@ -48,9 +48,11 @@ from .device import (
     DEFAULT_MACOS_AGENT_GPU_DUTY_CYCLE,
     GPUPacer,
     clear_device_cache,
+    detect_active_game,
     format_exception,
     is_fatal_accelerator_error,
     lower_process_priority,
+    user_idle_seconds,
     validate_gpu_duty_cycle,
     validate_idle_after,
 )
@@ -76,6 +78,10 @@ class BundleSecurityError(ValueError):
 
 class LeaseCancelledError(Exception):
     """Raised internally to unwind chapter synthesis promptly on server cancel or agent shutdown."""
+
+
+class LeasePausedError(Exception):
+    """Raised internally to yield a chapter lease cleanly when a game or GPU workload starts."""
 
 
 class AgentHTTPError(RuntimeError):
@@ -763,6 +769,8 @@ def process_lease(
     progress_interval: float = 1.5,
     keepalive_interval: float | None = None,
     pacer: GPUPacer | None = None,
+    game_check_fn: Callable[[], str | None] | None = None,
+    game_check_interval: float = 2.0,
 ) -> bool:
     """Execute one claimed chapter render lease end-to-end. Returns True if uploaded cleanly."""
     if not isinstance(lease, dict) or not str(lease.get("lease_id") or "").strip():
@@ -834,11 +842,21 @@ def process_lease(
                 return False
             hb.start()
 
+            last_game_check = 0.0
+
             def on_chunk(done_units: int, total_units: int):
+                nonlocal last_game_check
                 if cancel_ev.is_set():
                     raise LeaseCancelledError("cancelled by server")
                 if stop_ev.is_set():
                     raise LeaseCancelledError("agent shutting down")
+                if game_check_fn is not None:
+                    now_g = time.monotonic()
+                    if last_game_check == 0.0 or (now_g - last_game_check) >= game_check_interval:
+                        last_game_check = now_g
+                        reason = game_check_fn()
+                        if reason:
+                            raise LeasePausedError(reason)
                 if total_units > 0:
                     hb.update_progress(min(100, int(done_units * 100 / total_units)))
 
@@ -917,6 +935,24 @@ def process_lease(
             )
             return True
 
+    except LeasePausedError as exc:
+        hb.stop()
+        try:
+            flush_tts_cache_writes()
+        except Exception:
+            pass
+        _log(f"yielding lease {lease_id[:8]} due to active game/GPU workload ({exc}); freeing GPU memory")
+        try:
+            client.fail(lease_id, f"paused: {exc}", retryable=True)
+        except Exception:
+            pass
+        try:
+            pool.release_tts()
+        except Exception:
+            pass
+        clear_device_cache()
+        return False
+
     except LeaseCancelledError as exc:
         hb.stop()
         if stop_ev.is_set() and not cancel_ev.is_set():
@@ -953,6 +989,10 @@ def process_lease(
         return False
 
 
+def _env_truthy(suffix: str) -> bool:
+    return env_get(suffix, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def run_agent(
     url: str,
     token: str,
@@ -967,6 +1007,8 @@ def run_agent(
     gpu_duty_cycle: float | None = None,
     idle_after: float | None = None,
     low_priority: bool = True,
+    pause_on_game: bool | None = None,
+    idle_only: bool | None = None,
 ) -> int:
     """Run the outbound pull-worker loop until SIGINT/SIGTERM (or one cycle if `once=True`)."""
     if not url:
@@ -978,6 +1020,18 @@ def run_agent(
         lower_process_priority(nice=10, low_priority_io=True)
 
     pacer = resolve_agent_pacer(gpu_duty_cycle=gpu_duty_cycle, idle_after=idle_after)
+    eff_pause_on_game = _env_truthy("AGENT_PAUSE_ON_GAME") if pause_on_game is None else bool(pause_on_game)
+    eff_idle_only = _env_truthy("AGENT_IDLE_ONLY") if idle_only is None else bool(idle_only)
+    if idle_after is not None:
+        eff_idle_after = validate_idle_after(idle_after)
+    else:
+        raw_idle = env_get("IDLE_AFTER", "").strip()
+        eff_idle_after = validate_idle_after(raw_idle) if raw_idle else DEFAULT_AGENT_IDLE_AFTER_S
+    game_check_fn = detect_active_game if eff_pause_on_game else None
+    # Warm up the desktop idle monitor (e.g. Wayland ext_idle_notifier_v1) at daemon start
+    # so an already-idle desktop runs chapter 1 at 100% speed immediately.
+    if (pacer is not None and pacer.idle_after_s > 0.0) or (eff_idle_only and eff_idle_after > 0.0):
+        user_idle_seconds()
 
     wid = (worker_id or "").strip() or default_worker_id()
     wname = (name or "").strip() or default_worker_name()
@@ -1009,16 +1063,24 @@ def run_agent(
     )
     _log(
         f"starting worker_id={wid!r} name={wname!r} url={_redact_url_userinfo(url)} "
-        f"caps={caps} ac_only={ac_only} idle_timeout={int(idle_timeout)}s {pacing_desc}"
+        f"caps={caps} ac_only={ac_only} idle_only={eff_idle_only} pause_on_game={eff_pause_on_game} "
+        f"idle_timeout={int(idle_timeout)}s {pacing_desc}"
     )
 
     last_work_at = time.monotonic()
     backoff_s = 2.0
     was_on_battery = False
+    was_game_paused = False
+    was_active_paused = False
 
     def maybe_release_idle():
         if pool.model is not None and idle_timeout > 0 and (time.monotonic() - last_work_at) >= idle_timeout:
             _log(f"idle for {int(idle_timeout)}s; releasing Kokoro model from memory")
+            pool.release_tts()
+
+    def release_immediately(reason: str):
+        if pool.model is not None:
+            _log(f"{reason}; releasing Kokoro model from memory immediately")
             pool.release_tts()
 
     try:
@@ -1035,6 +1097,39 @@ def run_agent(
             if was_on_battery:
                 _log("AC power restored; resuming chapter claims")
                 was_on_battery = False
+
+            if game_check_fn is not None:
+                game_reason = game_check_fn()
+                if game_reason:
+                    if not was_game_paused:
+                        _log(f"active game/GPU workload detected ({game_reason}); pausing chapter claims")
+                        was_game_paused = True
+                    release_immediately(f"game active ({game_reason})")
+                    if once:
+                        break
+                    stop_event.wait(timeout=10.0)
+                    continue
+                if was_game_paused:
+                    _log("game/GPU workload exited; resuming chapter claims")
+                    was_game_paused = False
+
+            if eff_idle_only and eff_idle_after > 0.0:
+                idle_s = user_idle_seconds()
+                if idle_s is not None and idle_s < eff_idle_after:
+                    if not was_active_paused:
+                        _log(
+                            f"desktop user active (--idle-only; waiting for {int(eff_idle_after)}s idle); "
+                            f"pausing chapter claims"
+                        )
+                        was_active_paused = True
+                    release_immediately("desktop user active (--idle-only)")
+                    if once:
+                        break
+                    stop_event.wait(timeout=10.0)
+                    continue
+                if was_active_paused:
+                    _log("desktop user idle; resuming chapter claims")
+                    was_active_paused = False
 
             try:
                 lease = client.claim(wname, caps, wait_sec=wait_sec)
@@ -1065,7 +1160,14 @@ def run_agent(
                 continue
 
             try:
-                process_lease(client, pool, lease, stop_event=stop_event, pacer=pacer)
+                process_lease(
+                    client,
+                    pool,
+                    lease,
+                    stop_event=stop_event,
+                    pacer=pacer,
+                    game_check_fn=game_check_fn,
+                )
             except Exception as exc:
                 _log(f"unexpected error handling lease: {_redact_text_userinfo(exc)}")
             last_work_at = time.monotonic()

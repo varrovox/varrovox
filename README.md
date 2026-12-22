@@ -103,8 +103,8 @@ uv run varrovox agent \
   --ac-only
 ```
 
-- Uses `caffeinate -i` only while actively rendering on macOS, pauses on battery with `--ac-only` (macOS only; Linux hosts default to always-on), lowers background CPU/disk I/O priority, adaptively paces GPU usage on macOS while you are actively using the machine (`--gpu-duty-cycle 0.45`, ramping back to 100% after `--idle-after 60` seconds of inactivity; pass `--gpu-duty-cycle 1.0` to disable), and unloads Kokoro weights after `--idle-timeout` (default `300s`).
-- A ready-to-edit macOS `launchd` template is included at [contrib/com.varrovox.agent.plist](contrib/com.varrovox.agent.plist).
+- Uses `caffeinate -i` only while actively rendering on macOS, pauses on battery with `--ac-only` (macOS only; Linux hosts default to always-on), lowers background CPU/disk I/O priority, adaptively paces GPU usage while you are actively using a macOS or Linux desktop (via CoreGraphics on macOS and Wayland `ext_idle_notifier_v1` / D-Bus on Linux: `--gpu-duty-cycle 0.45`, ramping back to 100% after `--idle-after 60` seconds of inactivity; pass `--gpu-duty-cycle 1.0` to disable), optionally pauses and immediately yields/unloads VRAM when a game starts (`--pause-on-game`) or whenever you are active at the keyboard (`--idle-only`), and unloads Kokoro weights after `--idle-timeout` (default `300s`).
+- A ready-to-edit macOS `launchd` template is included at [contrib/com.varrovox.agent.plist](contrib/com.varrovox.agent.plist) and a multi-worker Linux `systemd` user-unit template at [contrib/varrovox-agent@.service](contrib/varrovox-agent@.service).
 
 ---
 
@@ -186,6 +186,8 @@ export VARROVOX_DEFAULT_READER_TAGS="kids,family" # optional default shelves for
 | `VARROVOX_WATCH_DIR` | `""` | Inbox folder for automatic ebook/document import |
 | `VARROVOX_EXPORT_M4B_DIR` / `VARROVOX_EXPORT_READALOUD_DIR` | `""` | Outbound eject folders for `.m4b` / Readaloud `.epub` |
 | `VARROVOX_DEVICE` | auto | Force TTS/alignment accelerator (`mlx`, `cuda`, `xpu`, `mps`, `cpu`) |
+| `VARROVOX_TORCH_VOCODER_DTYPE` | `auto` | PyTorch Kokoro vocoder precision (`auto` = `fp16` on ROCm & CUDA sm>=7.0, `fp32` elsewhere; set `fp16`, `bf16`, `fp32`, or `off`) |
+| `VARROVOX_ROCM_CONV_MIOPEN` | `auto` | ROCm MIOpen Conv1d toggle (`auto` disables MIOpen on Conv1d while keeping MIOpen BiLSTMs to avoid per-shape compilation stalls; `0`/`1` to override) |
 | `VARROVOX_XPU_MEMORY_FRACTION` | `0.80` | Intel Arc XPU PyTorch VRAM allocator cap (`0.1`–`1.0`, or `unlimited`/`off` to disable) |
 | `VARROVOX_WORKER_IDLE` | `5m` | Idle timeout before unloading the local Python worker |
 | `VARROVOX_WORKER_TOKEN` | `""` | Shared bearer token enabling `/worker/*` for `varrovox agent` |
