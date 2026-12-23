@@ -7,7 +7,7 @@ COPY web/ ./
 COPY LICENSE THIRD_PARTY_NOTICES.md /src/
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VARROVOX_VERSION=dev
