@@ -10,6 +10,7 @@
     icon?: IconName;
     fullWidth?: boolean;
     href?: string;
+    download?: boolean | string;
     type?: 'button' | 'submit' | 'reset';
     disabled?: boolean;
     busy?: boolean;
@@ -24,6 +25,7 @@
     icon,
     fullWidth = false,
     href,
+    download,
     type = 'button',
     disabled = false,
     busy = false,
@@ -55,6 +57,7 @@
     bind:this={el}
     class={['vv-btn', `vv-btn-${variant}`, { 'vv-btn-full': fullWidth }]}
     {href}
+    download={download === true ? '' : download || undefined}
     aria-label={ariaLabel}
     {title}
     onclick={handleClick}

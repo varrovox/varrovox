@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 
 import type { BookDetail, ChapterStatus } from '../src/lib/api.ts';
 import {
+  bookEPUBDownloadHref,
   buildHeroMetaFacts,
+  computeBookEPUBDownload,
   computeBookFlags,
   computeBookPosition,
   computeChapterAvailability,
@@ -329,6 +331,47 @@ test('computeReaderDownloads returns only reader-available downloads under legac
     computeReaderDownloads(audioOnly).map((r) => r.id),
     ['m4b']
   );
+
+  const missingEpub = makeDetail({
+    summary: { missing: true },
+  });
+  assert.deepEqual(computeReaderDownloads(missingEpub), []);
+});
+
+test('computeBookEPUBDownload and bookEPUBDownloadHref cover online, offline, missing, and audio-only books', () => {
+  assert.equal(bookEPUBDownloadHref('my book/1'), '/api/books/my%20book%2F1/exports/original');
+  assert.equal(computeBookEPUBDownload(null, false).visible, false);
+
+  const epubOnline = computeBookEPUBDownload(makeDetail(), false);
+  assert.equal(epubOnline.visible, true);
+  assert.equal(epubOnline.disabled, false);
+  assert.equal(epubOnline.href, '/api/books/sample-book/exports/original');
+
+  const unextractedExternal = computeBookEPUBDownload(
+    makeDetail({ summary: { origin: 'external', has_epub: true, epub_extracted: false } }),
+    false
+  );
+  assert.equal(unextractedExternal.visible, true);
+  assert.equal(unextractedExternal.disabled, false);
+
+  const epubOffline = computeBookEPUBDownload(makeDetail(), true);
+  assert.equal(epubOffline.visible, true);
+  assert.equal(epubOffline.disabled, true);
+  assert.match(epubOffline.title, /reconnect/i);
+
+  const epubMissing = computeBookEPUBDownload(makeDetail({ summary: { missing: true } }), false);
+  assert.equal(epubMissing.visible, true);
+  assert.equal(epubMissing.disabled, true);
+  assert.match(epubMissing.title, /missing/i);
+
+  const audioOnly = computeBookEPUBDownload(
+    makeDetail({ summary: { has_epub: false, audio_source: 'imported' } }),
+    false
+  );
+  assert.equal(audioOnly.visible, false);
+
+  const legacy = computeBookEPUBDownload(makeDetail({ summary: { is_legacy: true } }), false);
+  assert.equal(legacy.visible, false);
 });
 
 test('finished status and percent trust detail.progress over stale summary.progress copies', () => {

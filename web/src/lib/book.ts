@@ -58,6 +58,13 @@ export interface ReaderDownloadRow {
   href: string;
 }
 
+export interface BookEPUBDownloadState {
+  visible: boolean;
+  disabled: boolean;
+  href: string;
+  title: string;
+}
+
 function isFinishedBook(detail: BookDetail | null): boolean {
   return Boolean(detail?.progress?.finished_at);
 }
@@ -358,6 +365,36 @@ export function computeChapterAvailability(
   };
 }
 
+export function bookEPUBDownloadHref(slug: string): string {
+  return `/api/books/${encodeURIComponent(slug)}/exports/original`;
+}
+
+export function computeBookEPUBDownload(
+  detail: BookDetail | null,
+  isOffline = false
+): BookEPUBDownloadState {
+  if (!detail) {
+    return { visible: false, disabled: true, href: '', title: '' };
+  }
+  const flags = computeBookFlags(detail);
+  if (!flags.hasEPUB) {
+    return { visible: false, disabled: true, href: '', title: '' };
+  }
+  const missing = Boolean(detail.summary.missing);
+  const disabled = isOffline || missing;
+  const title = missing
+    ? 'Ebook file is missing from the library'
+    : isOffline
+      ? 'Reconnect to download this ebook'
+      : 'Download EPUB to this device';
+  return {
+    visible: true,
+    disabled,
+    href: bookEPUBDownloadHref(detail.summary.slug),
+    title,
+  };
+}
+
 export function computeReaderDownloads(detail: BookDetail): ReaderDownloadRow[] {
   const flags = computeBookFlags(detail);
   const slug = encodeURIComponent(detail.summary.slug);
@@ -385,12 +422,12 @@ export function computeReaderDownloads(detail: BookDetail): ReaderDownloadRow[] 
     });
   }
 
-  if (flags.hasEPUB) {
+  if (flags.hasEPUB && !detail.summary.missing) {
     rows.push({
       id: 'original',
       title: 'Original EPUB',
-      subtitle: 'The file you added, unchanged',
-      href: `/api/books/${slug}/exports/original`,
+      subtitle: 'Standard ebook file for any reader app',
+      href: bookEPUBDownloadHref(detail.summary.slug),
     });
   }
 

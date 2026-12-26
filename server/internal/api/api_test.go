@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -857,5 +858,171 @@ func TestRemoveAndClearJobsAPI(t *testing.T) {
 	list, err := srv.DB.ListJobs(50)
 	if err != nil || len(list) != 1 || list[0].ID != "j-active" {
 		t.Fatalf("expected only j-active left, got %+v err=%v", list, err)
+	}
+}
+
+func TestOriginalEPUBDownloadFilenamesAndLazyConvert(t *testing.T) {
+	srv, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	h := srv.Handler()
+
+	seedEPUB := func(slug, title, author string, body []byte) {
+		t.Helper()
+		dir := filepath.Join(srv.Cfg.BooksDir, slug)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "original.epub"), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.DB.UpsertBook(db.BookRow{
+			Slug:    slug,
+			Title:   title,
+			Author:  author,
+			HasEPUB: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertDownload := func(slug, wantFilename string, wantASCIIFallback bool) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/books/"+slug+"/exports/original", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d (%s)", slug, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/epub+zip" {
+			t.Fatalf("%s: expected application/epub+zip, got %q", slug, ct)
+		}
+		if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+			t.Fatalf("%s: expected sandbox CSP, got %q", slug, csp)
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+			t.Fatalf("%s: expected no-store Cache-Control, got %q", slug, cc)
+		}
+		cd := rec.Header().Get("Content-Disposition")
+		if wantASCIIFallback && !strings.Contains(cd, "filename="+slug+".epub") && !strings.Contains(cd, `filename="`+slug+`.epub"`) {
+			t.Fatalf("%s: expected ASCII fallback filename in Content-Disposition %q", slug, cd)
+		}
+		disp, params, err := mime.ParseMediaType(cd)
+		if err != nil {
+			t.Fatalf("%s: parse Content-Disposition %q: %v", slug, cd, err)
+		}
+		if disp != "attachment" || params["filename"] != wantFilename {
+			t.Fatalf("%s: got disposition=%q filename=%q, want attachment %q (raw=%q)", slug, disp, params["filename"], wantFilename, cd)
+		}
+	}
+
+	// 1. Standard ASCII Title + Author (with colon normalized and never "original.epub")
+	seedEPUB("dune-messiah", "Dune: Messiah", "Frank Herbert", []byte("PK\x03\x04dune"))
+	assertDownload("dune-messiah", "Dune - Messiah - Frank Herbert.epub", false)
+
+	// 2. Non-ASCII Unicode title emits both ASCII fallback and RFC 5987 UTF-8 filename*
+	seedEPUB("les-miserables", "Les Misérables", "Victor Hugo", []byte("PK\x03\x04hugo"))
+	assertDownload("les-miserables", "Les Misérables - Victor Hugo.epub", true)
+
+	// 3. Unknown author, duplicate .epub suffix, unsafe characters, Windows reserved name, and long title
+	seedEPUB("hobbit", "The Hobbit.epub", "Unknown", []byte("PK\x03\x04hobbit"))
+	assertDownload("hobbit", "The Hobbit.epub", false)
+
+	seedEPUB("unsafe-chars", "  ../Who: Goes? \"There\"*\r\n", "A/B", []byte("PK\x03\x04unsafe"))
+	assertDownload("unsafe-chars", "Who - Goes There - A-B.epub", false)
+
+	seedEPUB("reserved-book", "CON", "", []byte("PK\x03\x04con"))
+	assertDownload("reserved-book", "reserved-book.epub", false)
+
+	longTitle := strings.Repeat("Chronicle ", 30)
+	seedEPUB("very-long", longTitle, "Jane Doe", []byte("PK\x03\x04long"))
+	recLong := httptest.NewRecorder()
+	h.ServeHTTP(recLong, httptest.NewRequest(http.MethodGet, "/api/books/very-long/exports/original", nil))
+	if recLong.Code != http.StatusOK {
+		t.Fatalf("very-long: expected 200, got %d", recLong.Code)
+	}
+	_, longParams, err := mime.ParseMediaType(recLong.Header().Get("Content-Disposition"))
+	if err != nil {
+		t.Fatalf("very-long: parse Content-Disposition: %v", err)
+	}
+	if !strings.HasSuffix(longParams["filename"], " - Jane Doe.epub") || len(longParams["filename"]) > 190 {
+		t.Fatalf("very-long: expected bounded filename preserving author, got %q (len=%d)", longParams["filename"], len(longParams["filename"]))
+	}
+
+	// 4. External unconverted .azw3 lazily converts to clean-named .epub on /exports/original
+	extRoot := filepath.Join(t.TempDir(), "ebooks")
+	if err := os.MkdirAll(extRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	azwPath := filepath.Join(extRoot, "KindleExport.azw3")
+	if err := os.WriteFile(azwPath, []byte("TPZ3-fake-azw3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.DB.UpsertLibraryRoot(db.LibraryRootRow{
+		ID:      "root-kindle-export",
+		Name:    "Ebooks",
+		Path:    extRoot,
+		Kind:    "ebooks",
+		Enabled: true,
+		Status:  "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.DB.UpsertBook(db.BookRow{
+		Slug:          "kindle-export",
+		Title:         "Kindle Export",
+		Author:        "Jane Doe",
+		Origin:        "external",
+		AudioSource:   "tts",
+		HasEPUB:       true,
+		EpubExtracted: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.DB.UpsertBookSource(db.BookSourceRow{
+		ID:         "src-kindle-export",
+		BookSlug:   "kindle-export",
+		RootID:     "root-kindle-export",
+		MediaKind:  "epub",
+		SourcePath: azwPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fw := srv.Worker.(*fakeWorker)
+	fw.mu.Lock()
+	fw.onExtract = func(srcPath, slug string) (*worker.ExtractResult, error) {
+		dir := filepath.Join(srv.Cfg.BooksDir, slug)
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "original.epub"), []byte("PK\x03\x04converted-azw3"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "segments.json"), []byte(`{"version":1,"segments":[]}`), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "book.toml"), []byte("title = \"Kindle Export\"\nauthor = \"Jane Doe\"\nsource_format = \"azw3\"\n"), 0o644)
+		return &worker.ExtractResult{Slug: slug, BookDir: dir, SourceFormat: "azw3"}, nil
+	}
+	fw.mu.Unlock()
+
+	recAZW := httptest.NewRecorder()
+	h.ServeHTTP(recAZW, httptest.NewRequest(http.MethodGet, "/api/books/kindle-export/exports/original", nil))
+	if recAZW.Code != http.StatusOK {
+		t.Fatalf("kindle-export lazy convert: expected 200, got %d (%s)", recAZW.Code, recAZW.Body.String())
+	}
+	if !bytes.Equal(recAZW.Body.Bytes(), []byte("PK\x03\x04converted-azw3")) {
+		t.Fatalf("kindle-export: expected converted EPUB bytes, got %q", recAZW.Body.String())
+	}
+	_, azwParams, err := mime.ParseMediaType(recAZW.Header().Get("Content-Disposition"))
+	if err != nil || azwParams["filename"] != "Kindle Export - Jane Doe.epub" {
+		t.Fatalf("kindle-export: unexpected Content-Disposition %q (err=%v)", recAZW.Header().Get("Content-Disposition"), err)
+	}
+
+	// 5. Legacy/audio-only book returns 404
+	if err := srv.DB.UpsertBook(db.BookRow{
+		Slug:     "legacy-audio",
+		Title:    "Legacy Audio",
+		IsLegacy: true,
+		HasEPUB:  false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recLegacy := httptest.NewRecorder()
+	h.ServeHTTP(recLegacy, httptest.NewRequest(http.MethodGet, "/api/books/legacy-audio/exports/original", nil))
+	if recLegacy.Code != http.StatusNotFound {
+		t.Fatalf("legacy-audio: expected 404, got %d", recLegacy.Code)
 	}
 }

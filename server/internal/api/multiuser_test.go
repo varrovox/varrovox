@@ -187,6 +187,7 @@ func TestMultiUserRolesShelvesProgressAndAnnotations(t *testing.T) {
 		"/api/books/adult-book",
 		"/api/books/adult-book/audio/01-ch1.m4a",
 		"/api/books/adult-book/segmented.epub",
+		"/api/books/adult-book/exports/original",
 		"/api/books/adult-book/alignment",
 	} {
 		if rec := doReq("kid@family.test", "GET", p, ""); rec.Code != http.StatusNotFound {
@@ -195,6 +196,17 @@ func TestMultiUserRolesShelvesProgressAndAnnotations(t *testing.T) {
 	}
 	if rec := doReq("kid@family.test", "GET", "/api/books/kids-book", ""); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for kid on kids-book, got %d", rec.Code)
+	}
+	if rec := doReq("kid@family.test", "GET", "/api/books/kids-book/exports/original", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for kid downloading permitted kids-book EPUB, got %d %s", rec.Code, rec.Body.String())
+	} else if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "Magic Treehouse - Author.epub") {
+		t.Fatalf("expected clean filename on kids-book EPUB download, got %q", cd)
+	}
+	if rec := doReq("mom@family.test", "GET", "/api/books/adult-book/exports/original", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unrestricted reader downloading adult-book EPUB, got %d", rec.Code)
+	}
+	if rec := doReq("", "GET", "/api/books/kids-book/exports/original", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated EPUB download, got %d", rec.Code)
 	}
 
 	// 5. Role enforcement: readers blocked from admin routes & bulk renders, allowed single-chapter priority render

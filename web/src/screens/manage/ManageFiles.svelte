@@ -180,6 +180,7 @@
                 <Button
                   variant="secondary"
                   href={row.downloadHref}
+                  download
                   ariaLabel={`Download ${row.title}`}
                 >
                   Download
@@ -194,12 +195,17 @@
         <div class="mf-row">
           <div class="mf-copy">
             <p class="mf-title">Original EPUB</p>
-            <p class="mf-meta">The file you added, unchanged</p>
+            <p class="mf-meta">Standard EPUB file</p>
+            {#if detail.summary.missing}
+              <p class="mf-reason">Ebook file is missing from the library</p>
+            {/if}
           </div>
           <div class="mf-actions">
             <Button
               variant="secondary"
               href={files.original.downloadHref}
+              download
+              disabled={Boolean(detail.summary.missing)}
               ariaLabel="Download Original EPUB"
             >
               Download

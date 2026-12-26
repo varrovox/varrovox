@@ -7,6 +7,7 @@
     meta?: string;
     metaMono?: boolean;
     href?: string;
+    download?: boolean | string;
     target?: string;
     rel?: string;
     disabled?: boolean;
@@ -21,6 +22,7 @@
     meta,
     metaMono = false,
     href,
+    download,
     target,
     rel,
     disabled = false,
@@ -82,6 +84,7 @@
       },
     ]}
     {href}
+    download={download === true ? '' : download || undefined}
     {target}
     {rel}
     {onclick}

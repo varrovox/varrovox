@@ -181,7 +181,7 @@
           <h3 id="book-sheet-downloads" class="sheet-group-label">Downloads</h3>
           <div class="sheet-list">
             {#each downloads as row (row.id)}
-              <ListRow title={row.title} subtitle={row.subtitle} href={row.href}>
+              <ListRow title={row.title} subtitle={row.subtitle} href={row.href} download>
                 {#snippet leading()}<Icon name="download" size="md" />{/snippet}
               </ListRow>
             {/each}

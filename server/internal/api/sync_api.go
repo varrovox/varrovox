@@ -11,14 +11,17 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/varrovox/varrovox/server/internal/auth"
 	"github.com/varrovox/varrovox/server/internal/db"
 	"github.com/varrovox/varrovox/server/internal/events"
 	"github.com/varrovox/varrovox/server/internal/fsutil"
+	"github.com/varrovox/varrovox/server/internal/library"
 	"github.com/varrovox/varrovox/server/internal/model"
 )
 
@@ -234,7 +237,144 @@ func (s *Server) releaseConvertWaitSlot(userID string) {
 	}
 }
 
+var (
+	downloadSlashCharsRe = regexp.MustCompile(`[\\/:|]`)
+	downloadStripCharsRe = regexp.MustCompile(`[*?"<>\x00-\x1f\x7f]`)
+	downloadWhitespaceRe = regexp.MustCompile(`\s+`)
+)
+
+const maxDownloadBaseBytes = 180
+
+func cleanDownloadSegment(s string) string {
+	s = strings.TrimSpace(strings.ToValidUTF8(s, ""))
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, ": ", " - ")
+	s = downloadSlashCharsRe.ReplaceAllString(s, "-")
+	s = downloadStripCharsRe.ReplaceAllString(s, "")
+	s = downloadWhitespaceRe.ReplaceAllString(s, " ")
+	s = strings.Trim(s, " .-")
+	if s == "" || s == "." || s == ".." {
+		return ""
+	}
+	return s
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := 0
+	lastSpace := 0
+	for i, r := range s {
+		next := i + utf8.RuneLen(r)
+		if next > maxBytes {
+			break
+		}
+		cut = next
+		if r == ' ' {
+			lastSpace = i
+		}
+	}
+	if lastSpace >= maxBytes/2 {
+		cut = lastSpace
+	}
+	return strings.TrimRight(s[:cut], " .-")
+}
+
+func isWindowsReservedName(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func bookEPUBDownloadFilename(title, author, slug string) string {
+	cleanTitle := cleanDownloadSegment(title)
+	if strings.HasSuffix(strings.ToLower(cleanTitle), ".epub") {
+		cleanTitle = strings.Trim(cleanTitle[:len(cleanTitle)-len(".epub")], " .")
+		if cleanTitle == "." || cleanTitle == ".." {
+			cleanTitle = ""
+		}
+	}
+	cleanAuthor := cleanDownloadSegment(author)
+	if strings.EqualFold(cleanAuthor, "unknown") || strings.EqualFold(cleanAuthor, "unknown author") {
+		cleanAuthor = ""
+	}
+
+	var base string
+	switch {
+	case cleanTitle == "":
+		base = slug
+	case cleanAuthor != "" && !strings.EqualFold(cleanTitle, cleanAuthor):
+		combined := cleanTitle + " - " + cleanAuthor
+		if len(combined) > maxDownloadBaseBytes {
+			if len(cleanAuthor) <= 60 {
+				budget := maxDownloadBaseBytes - len(" - ") - len(cleanAuthor)
+				if shortTitle := truncateUTF8Bytes(cleanTitle, budget); shortTitle != "" {
+					base = shortTitle + " - " + cleanAuthor
+				} else {
+					base = truncateUTF8Bytes(combined, maxDownloadBaseBytes)
+				}
+			} else {
+				base = truncateUTF8Bytes(combined, maxDownloadBaseBytes)
+			}
+		} else {
+			base = combined
+		}
+	default:
+		base = truncateUTF8Bytes(cleanTitle, maxDownloadBaseBytes)
+	}
+
+	base = strings.Trim(base, " .")
+	if base == "" || base == "." || base == ".." || isWindowsReservedName(base) {
+		base = slug
+	}
+	if base == "" || isWindowsReservedName(base) {
+		base += "-ebook"
+	}
+	return base + ".epub"
+}
+
+func isPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func contentDispositionAttachment(filename, fallbackASCII string) string {
+	if isPrintableASCII(filename) {
+		if cd := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); cd != "" {
+			return cd
+		}
+	}
+	utf8CD := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+	asciiCD := mime.FormatMediaType("attachment", map[string]string{"filename": fallbackASCII})
+	if strings.HasPrefix(utf8CD, "attachment; ") && asciiCD != "" {
+		return asciiCD + "; " + strings.TrimPrefix(utf8CD, "attachment; ")
+	}
+	if utf8CD != "" {
+		return utf8CD
+	}
+	return asciiCD
+}
+
 func (s *Server) serveOriginalEPUB(w http.ResponseWriter, r *http.Request, slug string) {
+	if row, rErr := s.DB.GetBook(slug); rErr == nil && row != nil && row.IsLegacy {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("epub not found for %q", slug))
+		return
+	}
 	epubPath, err := s.Lib.ResolveOriginalEPUB(slug)
 	if err != nil || epubPath == "" {
 		// Lazily convert an indexed external non-EPUB ebook (.azw3/.mobi/.fb2) through the job
@@ -344,8 +484,23 @@ ready:
 		writeErr(w, http.StatusNotFound, fmt.Errorf("epub not found for %q", slug))
 		return
 	}
+	var title, author string
+	if book, bErr := s.DB.GetBook(slug); bErr == nil && book != nil {
+		title = book.Title
+		author = book.Author
+	} else if dir, dErr := s.Lib.BookDir(slug); dErr == nil {
+		if cfg, cErr := library.ReadBookToml(filepath.Join(dir, "book.toml")); cErr == nil {
+			title = cfg.Title
+			author = cfg.Author
+		}
+	}
+	downloadName := bookEPUBDownloadFilename(title, author, slug)
 	w.Header().Set("Content-Type", "application/epub+zip")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": slug + ".epub"}))
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("Cache-Control", "private, no-store")
+	if cd := contentDispositionAttachment(downloadName, slug+".epub"); cd != "" {
+		w.Header().Set("Content-Disposition", cd)
+	}
 	http.ServeFile(w, r, epubPath)
 }
 

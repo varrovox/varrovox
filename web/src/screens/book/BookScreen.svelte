@@ -32,6 +32,7 @@
   import { getRouteSignals } from '../../lib/routeSignals';
   import {
     buildHeroMetaFacts,
+    computeBookEPUBDownload,
     computeBookFlags,
     computeBookPosition,
     computeHeroStatus,
@@ -157,6 +158,7 @@
   }
 
   let flags = $derived(computeBookFlags(detail));
+  let epubDownload = $derived(computeBookEPUBDownload(detail, offline.isOffline));
   let position = $derived(computeBookPosition(detail));
   let heroMetaFacts = $derived(detail ? buildHeroMetaFacts(detail) : []);
   let heroGenres = $derived(detail ? parseGenres(detail.summary.genre) : []);
@@ -921,6 +923,19 @@
                   />
                 </span>
               {/if}
+            {/if}
+
+            {#if epubDownload.visible}
+              <Button
+                variant="secondary"
+                icon="download"
+                href={epubDownload.href}
+                download
+                disabled={epubDownload.disabled}
+                title={epubDownload.title}
+              >
+                Download EPUB
+              </Button>
             {/if}
 
             {#if !flags.isFinished}

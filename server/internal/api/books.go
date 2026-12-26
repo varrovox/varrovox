@@ -369,12 +369,15 @@ func (s *Server) handleDownloadExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	format := r.PathValue("format")
+	if format == "original" {
+		s.serveOriginalEPUB(w, r, slug)
+		return
+	}
 	m4bPath, raPath, mp3Dir, err := s.Lib.FindExportPaths(slug)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	dir, _ := s.Lib.BookDir(slug)
 	if format == "mp3" {
 		if mp3Dir == "" {
 			http.NotFound(w, r)
@@ -422,14 +425,6 @@ func (s *Server) handleDownloadExport(w http.ResponseWriter, r *http.Request) {
 		target = m4bPath
 	case "readaloud":
 		target = raPath
-	case "original":
-		if resolved, rErr := s.Lib.ResolveOriginalEPUB(slug); rErr == nil {
-			target = resolved
-		} else if resolved, rErr := s.Lib.ResolveSourceEbook(slug); rErr == nil {
-			target = resolved
-		} else {
-			target = filepath.Join(dir, "original.epub")
-		}
 	default:
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("unknown format %q", format))
 		return
