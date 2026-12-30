@@ -1,0 +1,131 @@
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  overflow-x: clip;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  touch-action: manipulation;
+}
+
+html.qs {
+  font-size: 100%;
+  color-scheme: light dark;
+  scrollbar-gutter: stable;
+  scroll-padding-top: calc(var(--topbar-height) + var(--border-hairline) + var(--safe-top));
+  -webkit-tap-highlight-color: transparent;
+  background: var(--color-bg);
+  color: var(--color-ink);
+}
+
+html.qs body {
+  min-height: 100dvh;
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: var(--leading-normal);
+  accent-color: var(--color-ink);
+  caret-color: var(--color-ink);
+}
+
+/* In standalone PWAs there is no dynamic browser toolbar; 100vh avoids the iOS cold-start
+   100dvh bug that can size the viewport one status-bar height short ("chin gap"). */
+@media (display-mode: standalone) {
+  html.qs body {
+    min-height: 100vh;
+  }
+}
+
+/* Face ID iPhones and Home-Indicator iPads in standalone mode always have a bottom gesture zone;
+   trim duplicate bottom tab padding (48px + 34px + 1px = 83pt native UITabBar height) and keep a
+   safe floor if an iOS build drops safe-area-inset-bottom to 0 on launch/auto-hide. */
+html.ios-standalone-homebar {
+  --tabbar-height: var(--space-12);
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--space-7));
+}
+
+@media (orientation: landscape) {
+  html.ios-standalone-homebar {
+    --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--space-5));
+  }
+}
+
+html.ios-standalone-ipad-homebar {
+  --tabbar-height: var(--space-12);
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--space-5));
+}
+
+html.qs ::selection {
+  background: var(--color-selection);
+}
+
+/* Neutral ink focus ring default for Quiet Shelf controls (zero-specificity root wrapper so component styles win). */
+:where(html.qs) button:focus-visible,
+:where(html.qs) a:focus-visible,
+:where(html.qs) input:focus-visible,
+:where(html.qs) select:focus-visible,
+:where(html.qs) textarea:focus-visible,
+:where(html.qs) summary:focus-visible,
+:where(html.qs) [tabindex]:not([tabindex='-1']):focus-visible {
+  outline: var(--border-indicator) solid var(--color-ink);
+  outline-offset: var(--focus-offset);
+}
+
+/* Pointer-triggered programmatic focus (route headings, Back returns, dialog returns) suppresses the ring; non-interactive programmatic route headings never paint a control box. */
+html.qs [data-vv-pointer-focus]:focus,
+html.qs h1[tabindex='-1']:focus {
+  outline: none;
+}
+
+/* Lock page scroll behind any open Quiet Shelf modal dialog (scrollbar-gutter: stable prevents layout shift). */
+html.qs:has(dialog.vv-dialog[open]) {
+  overflow: hidden;
+}
+
+.sr-only {
+  position: absolute;
+  width: var(--border-hairline);
+  height: var(--border-hairline);
+  padding: 0;
+  margin: calc(var(--border-hairline) * -1);
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}

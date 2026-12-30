@@ -1,0 +1,455 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import type { BookDetail, ChapterStatus } from '../src/lib/api.ts';
+import {
+  bookEPUBDownloadHref,
+  buildHeroMetaFacts,
+  computeBookEPUBDownload,
+  computeBookFlags,
+  computeBookPosition,
+  computeChapterAvailability,
+  computeHeroStatus,
+  computeReaderDownloads,
+  filterBookChapters,
+  isCurrentChapter,
+  isEarlierChapter,
+  primaryBookActionLabel,
+} from '../src/lib/book.ts';
+
+function makeChapter(overrides: Partial<ChapterStatus> = {}): ChapterStatus {
+  return {
+    index: 1,
+    title: 'Chapter One',
+    file: '01-one.md',
+    stem: '01-one',
+    enabled: true,
+    rendered: true,
+    audio_file: 'audio/01-one.m4a',
+    duration_ms: 1055000, // 17:35
+    segments: 42,
+    ...overrides,
+  };
+}
+
+function makeDetail(overrides: {
+  summary?: Partial<BookDetail['summary']>;
+  config?: Partial<BookDetail['config']>;
+  chapters?: ChapterStatus[];
+  progress?: BookDetail['progress'];
+  extra?: Partial<BookDetail>;
+} = {}): BookDetail {
+  const chapters = overrides.chapters ?? [
+    makeChapter({ index: 1, title: 'Opening', file: '01-open.md', audio_file: 'audio/01.m4a' }),
+    makeChapter({ index: 2, title: 'Middle', file: '02-mid.md', audio_file: 'audio/02.m4a' }),
+    makeChapter({ index: 3, title: 'Ending', file: '03-end.md', audio_file: 'audio/03.m4a' }),
+  ];
+  return {
+    summary: {
+      slug: 'sample-book',
+      title: 'Sample Book',
+      subtitle: '',
+      author: 'Jane Doe',
+      year: 2020,
+      genre: 'FIC000000 FICTION / Science Fiction / General',
+      isbn: '',
+      voice: 'bm_lewis',
+      lang: 'b',
+      speed: 1,
+      has_epub: true,
+      is_legacy: false,
+      audio_source: 'tts',
+      has_alignment: true,
+      chapter_count: chapters.length,
+      rendered_chapters: chapters.filter((c) => c.rendered).length,
+      total_duration_ms: 3600000 * 8 + 49 * 60000,
+      scan_unknowns: 0,
+      tags: [],
+      added_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      ...(overrides.summary || {}),
+    },
+    config: {
+      title: 'Sample Book',
+      subtitle: '',
+      author: 'Jane Doe',
+      audio_source: 'tts',
+      year: 2020,
+      genre: 'FIC000000 FICTION / Science Fiction / General',
+      language: 'en',
+      isbn: '',
+      identifiers: [],
+      description: '',
+      cover: '',
+      voice: 'bm_lewis',
+      lang: 'b',
+      speed: 1,
+      lexicons: [],
+      tags: [],
+      pauses: { heading: 0.5, subheading: 0.4, paragraph: 0.4, section: 1.0, chapter_start: 1.0, chapter_end: 1.5 },
+      chapters: [],
+      ...(overrides.config || {}),
+    },
+    chapters,
+    all_scripts: [],
+    progress: overrides.progress ?? null,
+    ...(overrides.extra || {}),
+  };
+}
+
+test('computeBookFlags and primaryBookActionLabel classify book kinds accurately', () => {
+  const synced = computeBookFlags(makeDetail());
+  assert.equal(synced.hasEPUB, true);
+  assert.equal(synced.isImported, false);
+  assert.equal(synced.isAudioOnly, false);
+  assert.equal(synced.isReadyToSync, false);
+  assert.ok(primaryBookActionLabel(makeDetail()));
+
+  // Legacy books have no primary CTA
+  assert.equal(primaryBookActionLabel(makeDetail({ summary: { is_legacy: true } })), null);
+
+  const audioOnly = computeBookFlags(
+    makeDetail({
+      summary: { has_epub: false, audio_source: 'imported', is_legacy: false },
+      config: { audio_source: 'imported' },
+    })
+  );
+  assert.equal(audioOnly.hasEPUB, false);
+  assert.equal(audioOnly.isImported, true);
+  assert.equal(audioOnly.isAudioOnly, true);
+
+  const readyToSync = computeBookFlags(
+    makeDetail({
+      summary: { has_epub: true, has_external_audio: true, has_alignment: false, origin: 'external', epub_extracted: false },
+      extra: { external_audio_tracks: 12 },
+    })
+  );
+  assert.equal(readyToSync.needsExtract, true);
+  assert.equal(readyToSync.isReadyToSync, true);
+
+  const zeroCopy = computeBookFlags(
+    makeDetail({
+      summary: { has_epub: true, has_alignment: true, audio_source: 'imported' },
+      extra: { zero_copy_aligned: true },
+    })
+  );
+  assert.equal(zeroCopy.isZeroCopySynced, true);
+});
+
+test('buildHeroMetaFacts omits empty duration and counts rendered chapters for partial imported EPUBs', () => {
+  assert.equal(buildHeroMetaFacts(makeDetail({ summary: { total_duration_ms: 0 } })).length, 1);
+
+  const partialImported = makeDetail({
+    summary: { audio_source: 'imported', rendered_chapters: 2, total_duration_ms: 3600000, genre: '' },
+    config: { audio_source: 'imported' },
+    chapters: [
+      makeChapter({ index: 1, rendered: true }),
+      makeChapter({ index: 2, rendered: true }),
+      makeChapter({ index: 3, rendered: false }),
+    ],
+  });
+  const facts = buildHeroMetaFacts(partialImported);
+  assert.equal(facts.length, 2);
+  assert.match(facts[1], /\b2\b/);
+  assert.doesNotMatch(facts[1], /\b3\b/);
+});
+
+test('computeHeroStatus enforces status priority (missing > finished > partial TTS > ready-to-sync > synced > text-only)', () => {
+  const now = Date.parse('2026-06-10T12:00:00Z');
+
+  // Missing overrides finished
+  const missingFinished = makeDetail({
+    summary: { missing: true },
+    progress: {
+      book_slug: 'sample-book',
+      chapter_file: '03-end.md',
+      sentence_id: '',
+      position_ms: 0,
+      finished_at: '2026-06-07T12:00:00Z',
+      updated_at: '2026-06-07T12:00:00Z',
+    },
+  });
+  assert.equal(computeHeroStatus(missingFinished, now)?.icon, 'folder');
+
+  // Finished overrides synced
+  const finished = makeDetail({
+    progress: {
+      book_slug: 'sample-book',
+      chapter_file: '03-end.md',
+      sentence_id: '',
+      position_ms: 0,
+      finished_at: '2026-06-07T12:00:00Z',
+      updated_at: '2026-06-07T12:00:00Z',
+    },
+  });
+  assert.equal(computeHeroStatus(finished, now)?.icon, 'check');
+
+  // Partial TTS render surfaces rendered/total counts
+  const midRender = makeDetail({
+    summary: { audio_source: 'tts', rendered_chapters: 1, has_alignment: false },
+    chapters: [
+      makeChapter({ index: 1, rendered: true }),
+      makeChapter({ index: 2, rendered: false }),
+      makeChapter({ index: 3, rendered: false }),
+    ],
+  });
+  assert.match(computeHeroStatus(midRender, now)?.text ?? '', /\b1\b.*\b3\b/);
+
+  // Ready-to-sync vs synced vs text-only
+  const readyToSync = makeDetail({
+    summary: { has_epub: true, has_external_audio: true, has_alignment: false, rendered_chapters: 0 },
+    chapters: [makeChapter({ rendered: false })],
+  });
+  assert.equal(computeHeroStatus(readyToSync, now)?.icon, 'refresh');
+  assert.equal(computeHeroStatus(makeDetail(), now)?.icon, 'headphones');
+
+  const textOnly = makeDetail({
+    summary: { rendered_chapters: 0, has_alignment: false },
+    chapters: [makeChapter({ rendered: false })],
+  });
+  assert.equal(computeHeroStatus(textOnly, now)?.icon, 'library');
+});
+
+test('filterBookChapters, isCurrentChapter, isEarlierChapter, computeBookPosition, and availability', () => {
+  const chapters = [
+    makeChapter({ index: 1, title: 'Prologue', file: '01-pro.md', audio_file: 'audio/01.m4a', rendered: true }),
+    makeChapter({ index: 2, title: 'The Journey', file: '02-jour.md', audio_file: 'audio/02.m4a', rendered: true, duration_ms: 1055000 }),
+    makeChapter({ index: 10, title: 'Afterword', file: '10-aft.md', audio_file: '', rendered: false, duration_ms: 0 }),
+  ];
+
+  assert.deepEqual(
+    filterBookChapters(chapters, '', 'rendered').map((c) => c.index),
+    [1, 2]
+  );
+  assert.deepEqual(
+    filterBookChapters(chapters, '', 'unrendered').map((c) => c.index),
+    [10]
+  );
+  assert.deepEqual(
+    filterBookChapters(chapters, '02', 'all').map((c) => c.index),
+    [2]
+  );
+  assert.deepEqual(
+    filterBookChapters(chapters, 'jour', 'all').map((c) => c.index),
+    [2]
+  );
+
+  const detail = makeDetail({
+    chapters,
+    summary: {
+      chapter_count: 3,
+      progress: {
+        chapter_file: '02-jour.md',
+        chapter_index: 2,
+        chapter_title: 'The Journey',
+        position_ms: 760000,
+        percent: 42,
+        updated_at: '2026-06-01T00:00:00Z',
+      },
+    },
+    progress: {
+      book_slug: 'sample-book',
+      chapter_file: '02-jour.md',
+      sentence_id: 's10',
+      position_ms: 760000, // 12:40
+      updated_at: '2026-06-01T00:00:00Z',
+    },
+  });
+
+  assert.equal(isCurrentChapter(detail, chapters[1]), true);
+  assert.equal(isCurrentChapter(detail, chapters[0]), false);
+  assert.equal(isEarlierChapter(detail, chapters[0]), true);
+  assert.equal(isEarlierChapter(detail, chapters[1]), false);
+  assert.equal(isEarlierChapter(detail, chapters[2]), false);
+
+  const pos = computeBookPosition(detail);
+  assert.ok(pos);
+  assert.equal(pos.chapterIndex, 2);
+  assert.equal(pos.totalChapters, 3);
+  assert.equal(pos.percent, 42);
+  assert.equal(pos.chapterProgressPct, 72);
+  assert.equal(pos.positionMs, 760000);
+  assert.equal(pos.chapterDurationMs, 1055000);
+
+  // Per-chapter offline/online availability
+  const savedSet = new Set(['01.m4a']);
+  const ch1Off = computeChapterAvailability(chapters[0], {
+    isOffline: true,
+    isLegacy: false,
+    hasEPUB: true,
+    hasOfflineRecord: true,
+    savedAudioFiles: savedSet,
+  });
+  assert.equal(ch1Off.savedLocally, true);
+  assert.equal(ch1Off.canListen, true);
+  assert.equal(ch1Off.audioUnavailableOffline, false);
+
+  const ch2Off = computeChapterAvailability(chapters[1], {
+    isOffline: true,
+    isLegacy: false,
+    hasEPUB: false,
+    hasOfflineRecord: true,
+    savedAudioFiles: savedSet,
+  });
+  assert.equal(ch2Off.savedLocally, false);
+  assert.equal(ch2Off.canListen, false);
+  assert.equal(ch2Off.audioUnavailableOffline, true);
+  assert.equal(ch2Off.canOpen, false);
+
+  const ch2EpubOff = computeChapterAvailability(chapters[1], {
+    isOffline: true,
+    isLegacy: false,
+    hasEPUB: true,
+    hasOfflineRecord: true,
+    savedAudioFiles: savedSet,
+  });
+  assert.equal(ch2EpubOff.audioUnavailableOffline, true);
+  assert.equal(ch2EpubOff.canOpen, true); // EPUB text can still open offline
+});
+
+test('computeReaderDownloads returns only reader-available downloads under legacy conditions', () => {
+  const full = makeDetail({
+    extra: { readaloud_path: '/a.epub', m4b_path: '/b.m4b' },
+  });
+  assert.deepEqual(
+    computeReaderDownloads(full).map((r) => r.id),
+    ['readaloud', 'm4b', 'original']
+  );
+
+  const epubOnly = makeDetail();
+  assert.deepEqual(
+    computeReaderDownloads(epubOnly).map((r) => r.id),
+    ['original']
+  );
+
+  const audioOnly = makeDetail({
+    summary: { has_epub: false, audio_source: 'imported' },
+    config: { audio_source: 'imported' },
+    extra: { m4b_path: '/b.m4b', published_m4b: true },
+  });
+  assert.deepEqual(
+    computeReaderDownloads(audioOnly).map((r) => r.id),
+    ['m4b']
+  );
+
+  const missingEpub = makeDetail({
+    summary: { missing: true },
+  });
+  assert.deepEqual(computeReaderDownloads(missingEpub), []);
+});
+
+test('computeBookEPUBDownload and bookEPUBDownloadHref cover online, offline, missing, and audio-only books', () => {
+  assert.equal(bookEPUBDownloadHref('my book/1'), '/api/books/my%20book%2F1/exports/original');
+  assert.equal(computeBookEPUBDownload(null, false).visible, false);
+
+  const epubOnline = computeBookEPUBDownload(makeDetail(), false);
+  assert.equal(epubOnline.visible, true);
+  assert.equal(epubOnline.disabled, false);
+  assert.equal(epubOnline.href, '/api/books/sample-book/exports/original');
+
+  const unextractedExternal = computeBookEPUBDownload(
+    makeDetail({ summary: { origin: 'external', has_epub: true, epub_extracted: false } }),
+    false
+  );
+  assert.equal(unextractedExternal.visible, true);
+  assert.equal(unextractedExternal.disabled, false);
+
+  const epubOffline = computeBookEPUBDownload(makeDetail(), true);
+  assert.equal(epubOffline.visible, true);
+  assert.equal(epubOffline.disabled, true);
+  assert.match(epubOffline.title, /reconnect/i);
+
+  const epubMissing = computeBookEPUBDownload(makeDetail({ summary: { missing: true } }), false);
+  assert.equal(epubMissing.visible, true);
+  assert.equal(epubMissing.disabled, true);
+  assert.match(epubMissing.title, /missing/i);
+
+  const audioOnly = computeBookEPUBDownload(
+    makeDetail({ summary: { has_epub: false, audio_source: 'imported' } }),
+    false
+  );
+  assert.equal(audioOnly.visible, false);
+
+  const legacy = computeBookEPUBDownload(makeDetail({ summary: { is_legacy: true } }), false);
+  assert.equal(legacy.visible, false);
+});
+
+test('finished status and percent trust detail.progress over stale summary.progress copies', () => {
+  const chapters = [
+    makeChapter({ index: 1, title: 'Opening', file: '01-open.md', duration_ms: 600000 }),
+    makeChapter({ index: 2, title: 'Middle', file: '02-mid.md', duration_ms: 600000 }),
+    makeChapter({ index: 3, title: 'Ending', file: '03-end.md', duration_ms: 600000 }),
+  ];
+
+  // Book finished earlier (stale summary.progress), then reopened & read offline (detail.progress updated, no finished_at)
+  const rereadOffline = makeDetail({
+    chapters,
+    summary: {
+      chapter_count: 3,
+      progress: {
+        chapter_file: '03-end.md',
+        chapter_index: 3,
+        chapter_title: 'Ending',
+        position_ms: 600000,
+        percent: 100,
+        finished_at: '2026-06-01T00:00:00Z',
+        updated_at: '2026-06-01T00:00:00Z',
+      },
+    },
+    progress: {
+      book_slug: 'sample-book',
+      chapter_file: '02-mid.md',
+      sentence_id: 's5',
+      position_ms: 120000,
+      updated_at: '2026-06-05T12:00:00Z',
+    },
+  });
+
+  assert.equal(computeBookFlags(rereadOffline).isFinished, false);
+  assert.notEqual(computeHeroStatus(rereadOffline)?.icon, 'check');
+
+  // Stale summary percent (100%) is ignored; without detail.progress.percentage percent is null.
+  const posNoPct = computeBookPosition(rereadOffline);
+  assert.ok(posNoPct);
+  assert.equal(posNoPct.percent, null);
+  assert.equal(posNoPct.chapterIndex, 2);
+
+  // When updated_at differs but detail.progress.percentage is present, use detail.progress.percentage.
+  const rereadWithPct = makeDetail({
+    chapters,
+    summary: rereadOffline.summary,
+    progress: {
+      ...rereadOffline.progress!,
+      percentage: 0.46,
+    },
+  });
+  const posDetailPct = computeBookPosition(rereadWithPct);
+  assert.ok(posDetailPct);
+  assert.equal(posDetailPct.percent, 46);
+
+  // When updated_at matches, summary.progress.percent is used.
+  const syncedTs = makeDetail({
+    chapters,
+    summary: {
+      chapter_count: 3,
+      progress: {
+        chapter_file: '02-mid.md',
+        chapter_index: 2,
+        chapter_title: 'Middle',
+        position_ms: 120000,
+        percent: 51,
+        updated_at: '2026-06-05T12:00:00Z',
+      },
+    },
+    progress: {
+      book_slug: 'sample-book',
+      chapter_file: '02-mid.md',
+      sentence_id: 's5',
+      position_ms: 120000,
+      updated_at: '2026-06-05T12:00:00Z',
+    },
+  });
+  const posMatched = computeBookPosition(syncedTs);
+  assert.ok(posMatched);
+  assert.equal(posMatched.percent, 51);
+});

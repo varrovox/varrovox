@@ -1,0 +1,53 @@
+# Varrovox Linux systemd user-service template (`varrovox-agent@.service`).
+#
+# Supports running 1 or multiple parallel remote render workers on a Linux desktop/GPU host
+# (e.g., 2 parallel workers on an AMD RX 6600 XT + Ryzen 5950X):
+#
+#   1. Store your shared VARROVOX_WORKER_TOKEN in a chmod-600 file:
+#        mkdir -p ~/.config/varrovox
+#        printf '%s\n' '<your-32-byte-token>' > ~/.config/varrovox/worker.token
+#        chmod 600 ~/.config/varrovox/worker.token
+#
+#   2. Copy this template to ~/.config/systemd/user/varrovox-agent@.service and replace:
+#        - %h/projects/varrovox          (path to your varrovox checkout)
+#        - https://YOUR_SERVER_URL       (your Varrovox server LAN/Tailscale/HTTPS URL)
+#        - Uncomment HSA_OVERRIDE_GFX_VERSION / MIOPEN_FIND_MODE below if using AMD RDNA 2 ROCm
+#
+#   3. Enable and start 1 or 2 workers (each instance gets worker ID `<host>-%i`):
+#        systemctl --user daemon-reload
+#        systemctl --user enable --now varrovox-agent@1 varrovox-agent@2
+#
+#   4. Optional: keep running after logout (headless):
+#        loginctl enable-linger "$USER"
+#
+#   5. Check logs:
+#        journalctl --user -u varrovox-agent@1 -u varrovox-agent@2 -f
+
+[Unit]
+Description=Varrovox Remote Render Worker #%i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/varrovox
+Environment=PYTHONUNBUFFERED=1
+# Optional AMD RDNA 2 (e.g., RX 6600 XT / gfx1032) ROCm overrides; uncomment only if needed:
+# Environment=HSA_OVERRIDE_GFX_VERSION=10.3.0
+# Environment=MIOPEN_FIND_MODE=2
+ExecStart=%h/projects/varrovox/.venv/bin/python -m varrovox.cli agent \
+  --url https://YOUR_SERVER_URL \
+  --token-file %h/.config/varrovox/worker.token \
+  --worker-id %H-%i \
+  --name "%H (#%i)" \
+  --gpu-duty-cycle 0.45 \
+  --idle-after 60 \
+  --pause-on-game \
+  --idle-timeout 300
+Nice=10
+IOSchedulingClass=idle
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,216 @@
+# Classical names (Greek, Persian, Egyptian, Scythian) in conventional English pronunciation.
+# Phonemes are misaki British ("b"). espeak, misaki's fallback for unknown words, tends to swallow the
+# final "-es" (-eez) and to misplace stress, so most entries here fix one or both.
+# Misaki symbols: A=eɪ  I=aɪ  Q=əʊ  W=aʊ  Y=ɔɪ ; ˈ primary stress, ˌ secondary (placed before the vowel).
+lang = "b"
+
+Darius = { ph = "dəɹˈIəs", example = "Darius became king of Persia." }
+Xerxes = { ph = "zˈɜːksiːz", example = "Xerxes’ army crossed the Hellespont." }
+Mardonius = { ph = "mɑːdˈQniəs" }
+Cleomenes = { ph = "kliːˈɒmɪniːz", example = "Cleomenes, king of Sparta, refused the bribe." }
+Amasis = { ph = "əmˈAsɪs" }
+Demaratus = { ph = "dˌɛməɹˈɑːtəs" }
+Astyages = { ph = "əstˈIəʤiːz", example = "Astyages dreamt of his daughter." }
+Polycrates = { ph = "pəlˈɪkɹətiːz", example = "Polycrates of Samos threw his ring into the sea." }
+Spartiates = { ph = "spˈɑːtɪˌAts" }
+Spartiate = { ph = "spˈɑːtɪˌAt" }
+Aristagoras = { ph = "ˌaɹɪstˈaɡəɹəs" }
+Aegina = { ph = "iːʤˈInə", example = "The Aeginetans sailed from Aegina." }
+Aeginetans = { ph = "ˌiːʤɪnˈiːtənz" }
+Aeginetan = { ph = "ˌiːʤɪnˈiːtən" }
+Histiaeus = { ph = "hˌɪstiˈiːəs" }
+Harpagus = { ph = "hˈɑːpəɡəs" }
+Lacedaemon = { ph = "lˌasɪdˈiːmən" }
+Miltiades = { ph = "mɪltˈIədiːz", example = "Miltiades commanded at Marathon." }
+Smerdis = { ph = "smˈɜːdɪs" }
+Leonidas = { ph = "liːˈɒnɪdəs", example = "Leonidas held the pass at Thermopylae." }
+Plataea = { ph = "plətˈiːə" }
+Plataeans = { ph = "plətˈiːənz" }
+Otanes = { ph = "ˈɒtəniːz" }
+Leotychidas = { ph = "lˌiːQtˈɪkɪdəs" }
+Periander = { ph = "pˌɛɹiˈandə" }
+Democedes = { ph = "dˌɛməsˈiːdiːz" }
+Oroetes = { ph = "ɒɹˈiːtiːz" }
+Ariston = { ph = "əɹˈɪstən" }
+Prexaspes = { ph = "pɹɛksˈaspiːz" }
+Artabanus = { ph = "ˌɑːtəbˈAnəs" }
+Artaphrenes = { ph = "ˌɑːtəfɹˈiːniːz" }
+Gyges = { ph = "ʤˈIʤiːz", example = "Gyges saw the queen of Lydia." }
+Eurybiades = { ph = "jˌʊəɹɪbˈIədiːz" }
+Psammetichus = { ph = "samˈɛtɪkəs" }
+Megabazus = { ph = "mˌɛɡəbˈAzəs" }
+Alyattes = { ph = "ˌaliˈatiːz" }
+Pisistratidae = { ph = "pˌIsɪstɹˈatɪdiː" }
+Gelon = { ph = "ʤˈiːlɒn" }
+Apries = { ph = "ˈApɹiːz" }
+Arcesilaus = { ph = "ˌɑːsɛsɪlˈAəs" }
+Asopus = { ph = "əsˈQpəs" }
+Hystaspes = { ph = "hɪstˈaspiːz" }
+Artabazus = { ph = "ˌɑːtəbˈAzəs" }
+Massagetae = { ph = "məsˈaʤɪtiː" }
+Massagetan = { ph = "məsˈaʤɪtən" }
+Anaxandridas = { ph = "ˌanəksˈandɹɪdəs" }
+Psammenitus = { ph = "samɪnˈItəs" }
+Amyntas = { ph = "əmˈɪntəs" }
+Masistes = { ph = "məsˈɪstiːz" }
+Cyreneans = { ph = "sˌIɹɪnˈiːənz" }
+Cyrenean = { ph = "sˌIɹɪnˈiːən" }
+Abydus = { ph = "əbˈIdəs" }
+Aristodamus = { ph = "ˌaɹɪstˈɒdəməs" }
+Mycale = { ph = "mˈɪkəli" }
+Megacles = { ph = "mˈɛɡəkliːz" }
+Tegea = { ph = "tˈiːʤiə" }
+Pactyes = { ph = "pˈaktɪiːz" }
+Borysthenes = { ph = "bɒɹˈɪsθɪniːz" }
+Alcmaeonidae = { ph = "ˌalkmiːˈɒnɪdiː" }
+Alcmaeon = { ph = "alkmˈiːən" }
+"Saïs" = { ph = "sˈAɪs" }
+Candaules = { ph = "kandˈɔːliːz", example = "Candaules was in love with his own wife." }
+Cyaxares = { ph = "sIˈaksəɹiːz" }
+Amompharetus = { ph = "ˌaməmfəɹˈiːtəs" }
+Artayctes = { ph = "ɑːtˈAktiːz" }
+Abdera = { ph = "abdˈɪəɹə" }
+Hydarnes = { ph = "hIdˈɑːniːz" }
+Aristeas = { ph = "ˌaɹɪstˈiːəs" }
+Doriscus = { ph = "dɒɹˈɪskəs" }
+Athos = { ph = "ˈaθɒs" }
+Trachis = { ph = "tɹˈAkɪs" }
+Deioces = { ph = "dˈiːəsiːz" }
+Tarentum = { ph = "təɹˈɛntəm" }
+Maeetis = { ph = "miːˈiːtɪs" }
+Issedones = { ph = "ɪsˈɛdəniːz" }
+Scyles = { ph = "sˈIliːz" }
+Hecataeus = { ph = "hˌɛkətˈiːəs" }
+Atossa = { ph = "ətˈɒsə" }
+Phocis = { ph = "fˈQsɪs" }
+Onesilus = { ph = "ɒnˈɛsɪləs" }
+Halys = { ph = "hˈAlɪs" }
+Ninus = { ph = "nˈInəs" }
+Pallene = { ph = "pəlˈiːni" }
+Araxes = { ph = "əɹˈaksiːz" }
+"Tanaïs" = { ph = "tˈanəɪs" }
+Chalcidians = { ph = "kalsˈɪdiənz" }
+Adeimantus = { ph = "ˌadImˈantəs" }
+Protesilaus = { ph = "pɹˌɒtɛsɪlˈAəs" }
+Isagoras = { ph = "Isˈaɡəɹəs" }
+Nasamones = { ph = "nˌasəmˈQniːz" }
+Rhodopis = { ph = "ɹQdˈQpɪs" }
+Aeaces = { ph = "ˈiːəsiːz" }
+Hypanis = { ph = "hˈɪpənɪs" }
+Andros = { ph = "ˈandɹɒs" }
+Pheretime = { ph = "fəɹˈɛtɪmi" }
+Hegesistratus = { ph = "hˌɛʤɪsˈɪstɹətəs" }
+Cimon = { ph = "sˈImən" }
+Datis = { ph = "dˈAtɪs" }
+Cithaeron = { ph = "sɪθˈɪəɹən" }
+Tomyris = { ph = "tˈɒmɪɹɪs" }
+Mycerinus = { ph = "mˌɪsəɹˈInəs" }
+Troezen = { ph = "tɹˈiːzən" }
+Megabyzus = { ph = "mˌɛɡəbˈIzəs" }
+Megabates = { ph = "mˌɛɡəbˈAtiːz" }
+Ecbatana = { ph = "ɛkbˈatənə" }
+Etearchus = { ph = "ˌɛtiˈɑːkəs" }
+Melampus = { ph = "mɪlˈampəs" }
+Phanes = { ph = "fˈAniːz" }
+Achaemenes = { ph = "əkˈiːmɪniːz" }
+Procles = { ph = "pɹˈɒkliːz" }
+Intaphrenes = { ph = "ˌɪntəfɹˈiːniːz" }
+Oebares = { ph = "iːbˈɑːɹiːz" }
+akinakes = { ph = "əkˈɪnəkiːz" }
+Therans = { ph = "θˈɪəɹənz" }
+Peneius = { ph = "pɪnˈiːəs" }
+Artayntes = { ph = "ɑːtˈAntiːz" }
+Aphetae = { ph = "ˈafɪtiː" }
+Hippoclides = { ph = "hˌɪpəklˈIdiːz", example = "Hippoclides doesn’t care." }
+"Eëtion" = { ph = "iːˈɛtiən" }
+Cnidians = { ph = "nˈɪdiənz" }
+Artembares = { ph = "ˌɑːtɛmbˈɑːɹiːz" }
+Tisamenus = { ph = "tɪsˈamɪnəs" }
+Aryandes = { ph = "ˌaɹiˈandiːz" }
+Orchomenus = { ph = "ɔːkˈɒmɪnəs" }
+Mitrobates = { ph = "mˌɪtɹəbˈAtiːz" }
+Tritantaechmes = { ph = "tɹˌItəntˈiːkmiːz" }
+Octamasades = { ph = "ˌɒktəməsˈAdiːz" }
+Priene = { ph = "pɹIˈiːni" }
+Scione = { ph = "sIˈQni" }
+Mandane = { ph = "mandˈAni" }
+Phraortes = { ph = "fɹAˈɔːtiːz" }
+Amestris = { ph = "əmˈɛstɹɪs" }
+Artachaees = { ph = "ˌɑːtəkˈiːiːz" }
+Stesagoras = { ph = "stɛsˈaɡəɹəs" }
+Telines = { ph = "tɛlˈIniːz" }
+Sciathos = { ph = "skˈIəθɒs" }
+Teos = { ph = "tˈiːɒs" }
+Matiene = { ph = "mˌatiˈiːni" }
+
+# Added for Plutarch, Greek Lives
+Agesilaus = { ph = "əʤˌɛsɪlˈAəs", example = "Agesilaus became king of Sparta." }
+Nicias = { ph = "nˈɪsiəs", example = "Nicias led the expedition to Sicily." }
+Callisthenes = { ph = "kəlˈɪsθɪniːz" }
+Agis = { ph = "ˈAʤɪs" }
+Gylippus = { ph = "ʤIlˈɪpəs" }
+Tissaphernes = { ph = "tˌɪsəfˈɜːniːz" }
+Epaminondas = { ph = "ɪpˌamɪnˈɒndəs", example = "Epaminondas defeated the Spartans at Leuctra." }
+Clitus = { ph = "klˈItəs" }
+Archidamus = { ph = "ˌɑːkɪdˈAməs" }
+Stesimbrotus = { ph = "stˌɛsɪmbɹˈQtəs" }
+Cleon = { ph = "klˈiːɒn" }
+Parmenio = { ph = "pɑːmˈiːniQ" }
+Hephaestion = { ph = "hɪfˈiːstiən", example = "Alexander mourned Hephaestion." }
+Nectanebis = { ph = "nˌɛktənˈiːbɪs" }
+Timaeus = { ph = "tImˈiːəs" }
+Lamachus = { ph = "lˈaməkəs" }
+Sphodrias = { ph = "sfˈQdɹiəs" }
+Antipater = { ph = "antˈɪpətə" }
+Andocides = { ph = "andˈɒsɪdiːz" }
+Hyperbolus = { ph = "hIpˈɜːbələs" }
+Chaeronea = { ph = "kˌɛɹənˈiːə" }
+Lycurgan = { ph = "lIkˈɜːɡən" }
+Elpinice = { ph = "ˌɛlpɪnˈIsi" }
+Heraclides = { ph = "hˌɛɹəklˈIdiːz" }
+Phrynichus = { ph = "fɹˈɪnɪkəs" }
+Spithridates = { ph = "spˌɪθɹɪdˈAtiːz" }
+Lucullus = { ph = "luːkˈʌləs" }
+Eurymedon = { ph = "jʊəɹˈɪmɪdən" }
+Onesicritus = { ph = "ˌɒnɪsˈɪkɹɪtəs" }
+Philistus = { ph = "fɪlˈɪstəs" }
+Hermippus = { ph = "hɜːmˈɪpəs" }
+Bucephalas = { ph = "bjuːsˈɛfələs", example = "Alexander tamed the horse Bucephalas." }
+Eurotas = { ph = "jʊəɹˈQtəs" }
+Antalcidas = { ph = "antˈalsɪdəs" }
+Lysimachus = { ph = "lIsˈɪməkəs" }
+Phoebidas = { ph = "fˈiːbɪdəs" }
+Cleonymus = { ph = "kliːˈɒnɪməs" }
+Anaxarchus = { ph = "ˌanəksˈɑːkəs" }
+Nearchus = { ph = "niːˈɑːkəs" }
+Cratinus = { ph = "kɹətˈInəs" }
+Catana = { ph = "kˈatənə" }
+Calanus = { ph = "kˈalənəs" }
+Coriolanus = { ph = "kˌɒɹiəlˈAnəs" }
+Critias = { ph = "kɹˈɪtiəs" }
+Timocreon = { ph = "tImˈɒkɹiən" }
+Diodorus = { ph = "dˌIədˈɔːɹəs" }
+Rhoesaces = { ph = "ɹˈiːsəkiːz" }
+Mantinea = { ph = "mˌantɪnˈiːə" }
+Tolmides = { ph = "tˈɒlmɪdiːz" }
+Cleandridas = { ph = "kliːˈandɹɪdəs" }
+Hermocrates = { ph = "hɜːmˈɒkɹətiːz" }
+Conon = { ph = "kˈQnɒn" }
+Tithraustes = { ph = "tɪθɹˈɔːstiːz" }
+Sinope = { ph = "sɪnˈQpi" }
+Anytus = { ph = "ˈanɪtəs" }
+Hipparete = { ph = "hɪpˈaɹɪtiː" }
+Mindarus = { ph = "mˈɪndəɹəs" }
+Anticrates = { ph = "antˈɪkɹətiːz" }
+Peucestas = { ph = "pjuːsˈɛstəs" }
+Gaugamela = { ph = "ɡˌɔːɡəmˈiːlə" }
+Taygetus = { ph = "tAˈɪʤɪtəs" }
+Charilaus = { ph = "kˌaɹɪlˈAəs" }
+Archelaus = { ph = "ˌɑːkɪlˈAəs" }
+Nicogenes = { ph = "nIkˈɒʤɪniːz" }
+Theramenes = { ph = "θəɹˈamɪniːz" }
+Astyochus = { ph = "əstˈIəkəs" }
+Stateira = { ph = "stətˈIɹə" }
+Hermolaus = { ph = "hˌɜːməlˈAəs" }
+Polydectes = { ph = "pˌɒlɪdˈɛktiːz" }
+Dion = { ph = "dˈIən" }

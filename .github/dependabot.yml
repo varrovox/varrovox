@@ -1,0 +1,50 @@
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/server"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    ignore:
+      # TypeScript 7.x is not yet compatible with svelte-check 4.x.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      # Svelte 5.62+ deprecates {@const} across 42 files; upgrade alongside `npx sv migrate const`.
+      - dependency-name: "svelte"
+        versions: [">= 5.62.0"]
+
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    ignore:
+      # PyTorch 2.16 removed torch.jit.script, breaking curated_transformers (via spacy).
+      - dependency-name: "torch"
+        versions: [">= 2.16.0"]
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    ignore:
+      # Preserve Ubuntu 24.04 Intel Arc Small-BAR driver pins and Python 3.12 (<3.13) constraint.
+      - dependency-name: "ubuntu"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
