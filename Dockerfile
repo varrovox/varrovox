@@ -7,7 +7,7 @@ COPY web/ ./
 COPY LICENSE THIRD_PARTY_NOTICES.md /src/
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VARROVOX_VERSION=dev
@@ -23,7 +23,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
         -ldflags="-s -w -X github.com/varrovox/varrovox/server/internal/version.Version=${VARROVOX_VERSION}" \
         -o /out/vv ./cmd/vv
 
-FROM alpine:3.24 AS server-only
+FROM alpine:3.25 AS server-only
 LABEL org.opencontainers.image.source="https://github.com/varrovox/varrovox" \
       org.opencontainers.image.url="https://varrovox.com" \
       org.opencontainers.image.licenses="AGPL-3.0-only"

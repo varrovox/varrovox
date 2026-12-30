@@ -11,7 +11,7 @@
 #   2. Copy this template to ~/.config/systemd/user/varrovox-agent@.service and replace:
 #        - %h/projects/varrovox          (path to your varrovox checkout)
 #        - https://YOUR_SERVER_URL       (your Varrovox server LAN/Tailscale/HTTPS URL)
-#        - Adjust or remove HSA_OVERRIDE_GFX_VERSION / MIOPEN_FIND_MODE if not using AMD RDNA 2 ROCm
+#        - Uncomment HSA_OVERRIDE_GFX_VERSION / MIOPEN_FIND_MODE below if using AMD RDNA 2 ROCm
 #
 #   3. Enable and start 1 or 2 workers (each instance gets worker ID `<host>-%i`):
 #        systemctl --user daemon-reload
@@ -32,9 +32,9 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/projects/varrovox
 Environment=PYTHONUNBUFFERED=1
-# AMD RDNA 2 (e.g., RX 6600 XT / gfx1032) ROCm overrides; remove for NVIDIA CUDA or RDNA 3/4
-Environment=HSA_OVERRIDE_GFX_VERSION=10.3.0
-Environment=MIOPEN_FIND_MODE=2
+# Optional AMD RDNA 2 (e.g., RX 6600 XT / gfx1032) ROCm overrides; uncomment only if needed:
+# Environment=HSA_OVERRIDE_GFX_VERSION=10.3.0
+# Environment=MIOPEN_FIND_MODE=2
 ExecStart=%h/projects/varrovox/.venv/bin/python -m varrovox.cli agent \
   --url https://YOUR_SERVER_URL \
   --token-file %h/.config/varrovox/worker.token \

@@ -68,7 +68,7 @@ The compiled Svelte SPA embedded in `varrovox-server` bundles the following libr
 - **`espeak-ng`** (system package in `local-worker` container) — GPL-3.0-or-later (`https://github.com/espeak-ng/espeak-ng`)
 - **`num2words`** — LGPL-2.1-or-later (`https://github.com/savoirfairelinux/num2words`)
 - **`FFmpeg`** (external CLI binary in container images) — GPL-3.0-or-later (Debian `local-worker` build) / GPL-2.0-or-later & LGPL-2.1-or-later (Alpine `server-only` build) (`https://ffmpeg.org`)
-- **Container base OS packages (`alpine:3.24` / `python:3.12-slim` Debian):** Standard unmodified base OS packages (including `busybox` GPL-2.0-only in Alpine and GNU/Debian runtime packages).
+- **Container base OS packages (`alpine:3.25` / `python:3.12-slim` Debian):** Standard unmodified base OS packages (including `busybox` GPL-2.0-only in Alpine and GNU/Debian runtime packages).
 - **Optional Apple Silicon local backend (not bundled in containers):** `mlx` / `mlx-metal` (MIT) and `mlx-audio` (MIT; pulls in `miniaudio` MIT, `sounddevice` MIT/PortAudio, `scipy` BSD-3-Clause, and `sentencepiece` Apache-2.0).
 
 ### Corresponding Source Availability & Written Offer (Published Container Images)

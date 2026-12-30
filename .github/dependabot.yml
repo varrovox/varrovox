@@ -15,12 +15,19 @@ updates:
       # TypeScript 7.x is not yet compatible with svelte-check 4.x.
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
+      # Svelte 5.62+ deprecates {@const} across 42 files; upgrade alongside `npx sv migrate const`.
+      - dependency-name: "svelte"
+        versions: [">= 5.62.0"]
 
   - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # PyTorch 2.16 removed torch.jit.script, breaking curated_transformers (via spacy).
+      - dependency-name: "torch"
+        versions: [">= 2.16.0"]
 
   - package-ecosystem: "docker"
     directory: "/"

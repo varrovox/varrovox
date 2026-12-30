@@ -61,6 +61,7 @@ test-py:
 	$(PYTHON) -m unittest \
 		tests.test_worker \
 		tests.test_agent \
+		tests.test_torch_kokoro \
 		tests.test_roman \
 		tests.test_prep \
 		tests.test_align \
