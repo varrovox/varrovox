@@ -82,6 +82,7 @@ build-site:
 	rm -rf .cloudflare/output/v1
 	mkdir -p .cloudflare/output/v1/workers/default/bundle
 	cp -R site .cloudflare/output/v1/workers/default/assets
+	find .cloudflare/output/v1/workers/default/assets -name '.DS_Store' -delete
 	cp site-worker.mjs .cloudflare/output/v1/workers/default/bundle/index.mjs
 	node -e 'import fs from "node:fs"; import cfg from "./cloudflare.config.ts"; const w = cfg.worker; fs.writeFileSync(".cloudflare/output/v1/config.json", JSON.stringify({ producer: { name: w.name, version: "1.0.0" }, buildContext: { isPreview: false } }) + "\n"); const out = { name: w.name, compatibilityDate: w.compatibilityDate, env: w.env, assets: w.assets, domains: w.domains, ...(w.observability ? { observability: w.observability } : {}), manifest: { type: "complete", mainModule: "index.mjs", modules: { "index.mjs": { type: "esm" } } } }; fs.writeFileSync(".cloudflare/output/v1/workers/default/worker.config.json", JSON.stringify(out) + "\n");'
 

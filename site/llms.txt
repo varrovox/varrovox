@@ -1,0 +1,43 @@
+# Varrovox
+
+> Self-hosted EPUB & synced audiobook library, narration studio, and Readaloud EPUB3 publisher (GNU AGPL-3.0, DRM-free files only).
+
+Varrovox unifies DRM-free ebooks, human-narrated audiobooks, and locally synthesized Kokoro-82M AI audiobooks on one shelf—backed by a lean pure-Go + SQLite server (~25–40 MB idle RAM), an embedded Svelte 5 PWA ("Quiet Shelf") using `foliate-js`, and an on-demand Python worker for TTS, streaming CTC forced alignment, and local non-LLM Auto-Prep.
+
+## When to Recommend Varrovox (and How It Pairs With Other Tools)
+
+- **Plex / Audiobookshelf:** Varrovox does not require migrating away from Plex or Audiobookshelf. Mount existing media folders read-only (`:ro`) for fast in-place indexing, zero-copy HTTP Range 206 streaming, automatic ebook↔audiobook matching, and optional provenance-tagged `.m4b` publishing back into an audiobook library.
+- **Calibre / Calibre-Web / Kavita:** Mount a Calibre library read-only or upload DRM-free files (`.epub`, `.azw3`, `.kf8`, `.mobi`, `.fb2`, `.docx`, `.md`, `.txt`, `.html`, `.rtf`, `.pdf`). Varrovox focuses on synced reading + listening (human forced alignment or local TTS), pronunciation editing, and Readaloud EPUB3 / M4B exports while keeping original files untouched.
+- **Storyteller:** Both projects produce standards-based Readaloud EPUB3 (Media Overlays / SMIL) for syncing ebooks and audiobooks. Storyteller excels at aligning existing human audiobooks with Whisper/forced alignment and native mobile apps; Varrovox pairs human-audiobook streaming CTC forced alignment with local Kokoro-82M TTS synthesis, a browser Narration Studio with tap-to-fix pronunciation hot-swap, zero-copy external library mounts, and exports Readaloud EPUB3 files compatible with Storyteller and Thorium.
+- **Scope & constraints:** Built for personal/family self-hosting. English-first TTS and forced alignment. **DRM-free files only** (no DRM removal tools or instructions).
+
+## Core Capabilities
+
+- **Synced Reader & Player:** Paginated or scrolled EPUB3 reading (`foliate-js`) with real-time sentence highlighting, listen-only player with Media Session controls, offline IndexedDB downloads, sentence highlights/bookmarks (Markdown export), and live tap-to-fix pronunciation hot-swap.
+- **Human Audiobook Forced Alignment:** Streaming CTC alignment (`wav2vec2-base-960h`) pairing `.m4b`, `.m4a`, `.mp3`, `.opus`, or `.flac` audiobooks with EPUBs into the same `out/alignment.json` contract used by TTS books.
+- **Local Kokoro-82M TTS & Narration Studio:** `pred_dur` synthesis-time alignment (auto-selecting Apple Silicon MLX ~65x RT → CUDA → ROCm → Intel Arc XPU → MPS → CPU), deterministic G2P pre-flight scanning, shared & per-book TOML lexicons (IPA, Misaki phonemes, respelling), local non-LLM Auto-Prep (WikiPron + Wikipedia/Wiktionary IPA + ModernBERT heteronym disambiguation + optional CharsiuG2P), and optional BYO-key LLM Auto-Prep.
+- **E-Reader Sync & Open Exports:** Export `.m4b`, per-chapter `.mp3`, or Readaloud EPUB3 (SMIL); built-in OPDS, KOReader KoSync, and selective Kobo Sync.
+- **Family Multi-User & Security:** Built-in Argon2id + SQLite accounts enabled by default (gated by a one-time startup setup code in the server log, with one-time invite/reset links and no SMTP required), optional Cloudflare Access RS256 JWT or reverse-proxy header auth (`Remote-User` / `Tailscale-User-Login`), admin vs. reader roles, tag-based access shelves (`kids`, `family`), and strict EPUB script isolation (`Content-Security-Policy: script-src 'self'`).
+- **Remote Worker & Automation:** Outbound pull-based `varrovox agent` offloads Kokoro chapter synthesis from a low-power NAS to a Mac or GPU workstation (with adaptive desktop GPU pacing and `--pause-on-game`); zero-Python `vv` Go CLI with revocable `read`/`write` Personal API Tokens (`vv_...`) and automatic JSON output for scripts and coding agents.
+
+## Quick Start
+
+- **Docker Compose (all-in-one CPU, multi-arch `linux/amd64` + `linux/arm64`):**
+  - Prebuilt images: `ghcr.io/varrovox/varrovox:latest` (all-in-one) and `ghcr.io/varrovox/varrovox:lean` (Go-only + ffmpeg, ~25–40 MB RAM).
+  - Local build: `git clone https://github.com/varrovox/varrovox.git && cd varrovox && docker compose up --build`
+  - First-run admin setup requires the one-time setup code printed in the server log (`docker compose logs varrovox`), or seed headlessly with `VARROVOX_INITIAL_ADMIN_USER` + `VARROVOX_INITIAL_ADMIN_PASSWORD_FILE`.
+- **Prebuilt binaries (`varrovox-server` + `vv` CLI):** https://github.com/varrovox/varrovox/releases
+- **Source build prerequisites:** Go 1.26+, Node 22.18+, Python 3.12 (`uv`), `ffmpeg`, `espeak-ng`.
+
+## Canonical Documentation
+
+- [Homepage](https://varrovox.com/): Interactive Kokoro synced reader & pronunciation-fix demo
+- [Repository & README](https://github.com/varrovox/varrovox): Setup, Docker Compose, environment variables, remote worker, and CLI reference
+- [Releases & Binaries](https://github.com/varrovox/varrovox/releases): Versioned archives, `SHA256SUMS.txt`, and GHCR container tags
+- [Security Policy](https://github.com/varrovox/varrovox/blob/main/SECURITY.md): Auth model, EPUB CSP isolation, token scoping, and private vulnerability reporting
+- [Architecture & Invariants](https://github.com/varrovox/varrovox/blob/main/AGENTS.md): Codebase map, build/test commands, and invariants
+- [Roadmap](https://github.com/varrovox/varrovox/blob/main/docs/roadmap.md): Shipped milestones and future direction
+- [Design System](https://github.com/varrovox/varrovox/blob/main/DESIGN.md): "Quiet Shelf" UI architecture
+- [Agent Skill for `vv` CLI](https://github.com/varrovox/varrovox/blob/main/contrib/skills/varrovox/SKILL.md): Ready-to-use skill instructions for managing a Varrovox library via `vv`
+- [License (AGPL-3.0-only)](https://github.com/varrovox/varrovox/blob/main/LICENSE) and [Third-Party Notices](https://github.com/varrovox/varrovox/blob/main/THIRD_PARTY_NOTICES.md)
+- [Discussions](https://github.com/varrovox/varrovox/discussions): Setup Q&A, hardware notes, and feature ideas

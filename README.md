@@ -27,6 +27,12 @@ Varrovox unifies DRM-free ebooks, human-narrated audiobooks, and locally synthes
 - **Eject Anywhere & E-Reader Sync:** Original files stay immutable and book state lives in plain files on disk. Export standard `.m4b`, per-chapter `.mp3`, or **Readaloud EPUB3 (Media Overlays / SMIL)** for Thorium and Storyteller; built-in **OPDS**, **KOReader KoSync**, and **selective Kobo Sync**.
 - **Family Multi-User & Automation:** Built-in username/email + password accounts enabled by default (Argon2id + SQLite sessions, first-run setup wizard, one-time family invite/reset links with no SMTP required), optional Cloudflare Access RS256 JWT or Authelia/Authentik/Tailscale reverse-proxy header auth, admin vs. reader roles, private per-user progress/annotations, tag-based access shelves (`kids`, `family`), household book requests, and the **`vv` control CLI** backed by scoped Personal API Tokens (`vv_...`).
 
+### How Varrovox Pairs With Other Self-Hosted Tools
+
+- **Plex & Audiobookshelf:** Varrovox does not require migrating your existing media server. Mount Plex or Audiobookshelf folders read-only (`:ro`) for fast in-place indexing, zero-copy streaming, automatic ebook↔audiobook matching, and optional provenance-tagged `.m4b` publishing back into your audiobook library.
+- **Calibre / Calibre-Web / Kavita:** Point Varrovox at a Calibre library read-only or import DRM-free files directly. Where ebook managers focus on cataloging and reading, Varrovox focuses on unified reading + listening (human audiobook forced alignment or local Kokoro-82M TTS), pronunciation editing, and synced Readaloud EPUB3 / `.m4b` exports—while leaving original files untouched.
+- **Storyteller:** Both projects support standards-based **Readaloud EPUB3** (Media Overlays / SMIL) for syncing ebooks with audiobooks. Storyteller focuses on aligning existing human audiobooks and offers dedicated mobile apps; Varrovox combines streaming CTC forced alignment with local Kokoro-82M synthesis, a browser Narration studio with live tap-to-fix pronunciation hot-swap, zero-copy external library mounts, and exports Readaloud EPUB3 files you can open in Storyteller or Thorium.
+
 ---
 
 ## Quick Start

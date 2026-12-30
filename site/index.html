@@ -37,6 +37,37 @@
     <link rel="icon" href="/icon-180.png" sizes="180x180" type="image/png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png" />
     <link rel="stylesheet" href="/styles.css" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Varrovox",
+        "url": "https://varrovox.com/",
+        "description": "Self-hosted EPUB and synced audiobook library, narration studio, and Readaloud EPUB3 publisher for DRM-free books.",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Linux, macOS, Docker",
+        "softwareVersion": "0.1.0",
+        "license": "https://www.gnu.org/licenses/agpl-3.0.en.html",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "codeRepository": "https://github.com/varrovox/varrovox",
+        "downloadUrl": "https://github.com/varrovox/varrovox/releases",
+        "screenshot": "https://varrovox.com/assets/og-image.png",
+        "featureList": [
+          "Unified library for DRM-free ebooks, human audiobooks, and local Kokoro-82M TTS",
+          "Zero-copy read-only mounting for Plex, Audiobookshelf, and Calibre folders",
+          "Streaming CTC forced alignment for human-narrated audiobooks",
+          "Synced foliate-js EPUB3 reader with live tap-to-fix pronunciation hot-swap",
+          "Open exports to M4B, MP3, and Readaloud EPUB3 (Media Overlays / SMIL)",
+          "OPDS, KOReader KoSync, and selective Kobo Sync",
+          "Built-in multi-user family authentication, remote render worker, and vv control CLI"
+        ]
+      }
+    </script>
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
